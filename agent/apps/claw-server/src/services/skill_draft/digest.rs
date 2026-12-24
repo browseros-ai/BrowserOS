@@ -607,7 +607,6 @@ mod tests {
             },
             dispatches,
             screenshot_dispatch_ids: vec![],
-            start_event: None,
             end_event: None,
         }
     }

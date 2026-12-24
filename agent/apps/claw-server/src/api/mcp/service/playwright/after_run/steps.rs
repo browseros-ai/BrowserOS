@@ -1161,7 +1161,6 @@ mod tests {
                 },
                 dispatches: vec![parent, child],
                 screenshot_dispatch_ids: vec![],
-                start_event: None,
                 end_event: None,
             };
             let facts = HashMap::from([(

@@ -1215,6 +1215,11 @@ async fn retired_rest_routes_are_unmounted() -> anyhow::Result<()> {
         ("POST", "/recordings/tabs/1/events"),
         ("GET", "/audit/replays/session-1"),
         ("GET", "/audit/replays/session-1/meta"),
+        ("GET", "/v1/sessions"),
+        ("GET", "/v1/sessions/session-1"),
+        ("GET", "/v1/sessions/session-1/recording"),
+        ("GET", "/v1/sessions/session-1/screencast"),
+        ("GET", "/v1/sessions/session-1/video"),
     ];
     routes.push(("GET", retired_browser_tab_preview.as_str()));
     routes.push(("GET", retired_dispatch_screenshot.as_str()));
@@ -2143,6 +2148,30 @@ async fn live_projection_keeps_a_long_call_active_with_stale_or_unreadable_tabs(
         );
     }
     assert!(fixture.primary.finish_dispatch(&call).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_search_matches_the_reported_client_name() -> anyhow::Result<()> {
+    let app = test_app().await?;
+    // Both dispatches carry the same display label. Only the start row knows the client name.
+    app.state
+        .audit_log
+        .record_session_start(
+            "first",
+            "codex-research-browserclaw",
+            "codex",
+            "Codex",
+            "acme-wire",
+            "1",
+        )
+        .await?;
+    seed_dispatch(&app, "first").await?;
+    seed_dispatch(&app, "second").await?;
+
+    let list = get_json(&app, "/api/v1/sessions?search=acme-wire").await?;
+    assert_eq!(list["items"][0]["sessionId"], "first");
+    assert!(list["items"].get(1).is_none());
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use crate::{
     analytics::{AnalyticsService, AnalyticsSink},
-    api::{hosted, http},
+    api::http,
     config::Config,
     db::{
         AuditLog, DATABASE_FILENAME, Database, MigrationOutcome, RecordingIndex, SessionTabLedger,
@@ -77,8 +77,7 @@ pub struct AppState {
     /// Per-tab viewport modes; hosted only, so desktop page geometry is never touched.
     pub viewports: Option<Arc<browseros_core::viewport::Viewports>>,
     pub visuals: Arc<SessionVisualService>,
-    /// Live screencast and video of session tabs for the hosted `/v1` API; idle (no browser
-    /// connection, no captures) until someone watches.
+    /// Captures session tabs only while the cockpit watches them on `/api/v1/screencasts`.
     pub capture: Arc<CaptureHub>,
     pub cockpit: Arc<CockpitQuery>,
     pub help: Arc<crate::services::help::HelpRegistry>,
@@ -593,13 +592,7 @@ fn resolve_user_home_with(mut lookup: impl FnMut(&str) -> Option<OsString>) -> A
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let mut router = http::router(state.clone());
-    // `/v1` is the hosted API: published to the backend that runs a hosted neo, and absent on
-    // desktop, where a person is at the browser and the cockpit is the way in.
-    if state.config.mode.is_hosted() {
-        router = router.merge(hosted::router());
-    }
-    router
+    http::router(state.clone())
         .with_state(state)
         .layer(middleware::from_fn(http::request_context))
 }
