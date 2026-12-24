@@ -203,7 +203,7 @@ mod tests {
     async fn the_group_id_reaches_the_rendered_text_for_the_callers_own_tabs() -> anyhow::Result<()>
     {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "list" }))
                 .await?;
         let identity = call.identity.as_ref().unwrap_or_else(|| unreachable!());
         call.state
@@ -247,7 +247,7 @@ mod tests {
     async fn annotates_all_tabs_in_three_ownership_buckets_and_prunes_stale_claims()
     -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "list" }))
                 .await?;
         let transport = crate::api::mcp::test_support::ProfileConnection::new();
         // Include a fourth global page; the result below projects a different order.
@@ -364,9 +364,9 @@ mod tests {
 
     #[tokio::test]
     async fn projected_listing_prunes_only_after_fresh_global_inventory() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, hosted_tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, pipeline_call};
         use std::sync::atomic::Ordering;
-        let call = hosted_tool_call("tabs", json!({"action":"list"})).await?;
+        let call = pipeline_call("tabs", json!({"action":"list"})).await?;
         let transport = ProfileConnection::new();
         let browser = browseros_core::BrowserSession::new(
             transport.clone(),
@@ -419,7 +419,7 @@ mod tests {
     #[tokio::test]
     async fn empty_tabs_list_keeps_the_ts_empty_state() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "list" }))
                 .await?;
         let result = ToolResult::text("all tabs", Some(json!({ "pages": [] })));
         let annotated = apply(ToolEffectContext {

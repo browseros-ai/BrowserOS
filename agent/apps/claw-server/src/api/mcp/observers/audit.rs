@@ -377,7 +377,7 @@ mod tests {
     #[tokio::test]
     async fn records_ordinary_errors_and_cancellations() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "list" }))
                 .await?;
         let failed = ToolResult::error("failed");
         apply(ToolObserverContext {
@@ -443,7 +443,7 @@ mod tests {
     #[tokio::test]
     async fn local_tool_uses_the_shared_mixed_content_estimator() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "list" }))
                 .await?;
         let session = &call
             .identity
@@ -500,7 +500,7 @@ mod tests {
     #[tokio::test]
     async fn local_tool_rows_are_stamped_with_their_start() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "list" }))
                 .await?;
         let session = &call
             .identity
@@ -550,7 +550,7 @@ mod tests {
 
     #[tokio::test]
     async fn event_bounds_variable_size_fields_before_submission() -> anyhow::Result<()> {
-        let mut call = crate::api::mcp::test_support::hosted_tool_call(
+        let mut call = crate::api::mcp::test_support::pipeline_call(
             "tabs",
             json!({ "value": "x".repeat(9000) }),
         )
@@ -609,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn sensitive_dispatch_redacts_args_and_skips_screenshot() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "act",
             json!({ "page": 1, "kind": "fill", "ref": "e1", "value": "hunter2" }),
         )
@@ -639,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn credential_early_failure_redacts_password_without_runtime_hints() -> anyhow::Result<()>
     {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "credentials",
             json!({
                 "action":"fill", "page":1, "username":"synthetic-user",
@@ -665,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn card_early_failure_redacts_card_without_runtime_hints() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "payment_cards",
             json!({
                 "action":"fill", "page":1,
@@ -743,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_credential_script_redacts_parent_source_and_suppresses_preview()
     -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "run",
             json!({
                 "code":"await browser.credentials({action:'add',password:'synthetic-run-secret'});"
@@ -764,7 +764,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_script_is_sensitive_even_before_the_bridge_runs() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call("run", json!({
+        let call = crate::api::mcp::test_support::pipeline_call("run", json!({
             "code":"await sleep(99999); await browser.credentials({action:'add',password:'synthetic-unreached-secret'});"
         })).await?;
         let result = ToolResult::error("cancelled before execution");
@@ -778,7 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_dispatch_keeps_its_value_and_screenshot() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "act",
             json!({ "page": 1, "kind": "fill", "ref": "e1", "value": "london" }),
         )

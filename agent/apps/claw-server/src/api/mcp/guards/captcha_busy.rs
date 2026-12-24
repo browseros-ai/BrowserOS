@@ -25,7 +25,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         api::mcp::test_support::hosted_tool_call,
-        config::ServerMode,
         services::captcha::{
             CaptchaService,
             config::{CAPSOLVER_KEY_FILE_ENV, CaptchaConfig},
@@ -40,7 +39,7 @@ pub(crate) mod tests {
             CaptchaConfig::from_lookup(|name| {
                 (name == CAPSOLVER_KEY_FILE_ENV).then(|| file.path().to_string_lossy().into_owned())
             }),
-            ServerMode::Hosted,
+            call.state.config.mode,
         );
         anyhow::ensure!(call.state.captcha.is_some(), "service disabled");
         Ok(())

@@ -2,7 +2,7 @@ use crate::{
     AppState,
     api::mcp::{
         guards::person_control,
-        test_support::{hosted_tool_call, tool_call_with_behavior},
+        test_support::{hosted_tool_call, pipeline_behavior, tool_call_with_behavior},
     },
     config::{Behavior, ServerMode},
     ids::{DispatchId, SessionId},
@@ -16,19 +16,20 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-// Hosted deployments can enable the overlay even though it defaults to off.
 fn behavior_with_overlay() -> Behavior {
     Behavior {
         working_overlay: true,
-        ..Behavior::defaults(ServerMode::Hosted)
+        ..pipeline_behavior()
     }
 }
 
-async fn state_with_overlay() -> anyhow::Result<AppState> {
+// Only the hosted catalog interrupts dispatches and queues notices on takeover.
+// Desktop routes takeover to the SDK instead.
+async fn state_with_overlay(mode: ServerMode) -> anyhow::Result<AppState> {
     let call = tool_call_with_behavior(
         "act",
         json!({ "page": 1, "kind": "click", "ref": "e1" }),
-        ServerMode::Hosted,
+        mode,
         behavior_with_overlay(),
     )
     .await?;
@@ -60,7 +61,7 @@ async fn the_rollout_switch_and_the_setting_both_gate_the_overlay() -> anyhow::R
         hosted_tool_call("act", json!({ "page": 1, "kind": "click", "ref": "e1" })).await?;
     assert!(!hosted.state.page_hold.enabled());
 
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Hosted).await?;
     assert!(page_hold(&state).enabled());
     state
         .agent_settings
@@ -75,7 +76,7 @@ async fn the_rollout_switch_and_the_setting_both_gate_the_overlay() -> anyhow::R
 
 #[tokio::test]
 async fn taking_over_stops_the_call_and_ends_the_hold_without_a_wait() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Hosted).await?;
     let session = state
         .sessions
         .lookup(&owner())
@@ -126,7 +127,7 @@ async fn taking_over_stops_the_call_and_ends_the_hold_without_a_wait() -> anyhow
 
 #[tokio::test]
 async fn a_take_over_between_actions_refuses_the_next_change_once() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Hosted).await?;
     let page = PageId(2);
     page_hold(&state)
         .seed(page.clone(), &owner(), HoldPhase::Between, &[])
@@ -191,7 +192,7 @@ async fn a_taken_over_page_refuses_one_change_and_never_a_read() -> anyhow::Resu
 
 #[tokio::test]
 async fn a_finished_session_lets_go_of_only_its_own_pages() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Hosted).await?;
     let other = SessionId::new("s2");
     page_hold(&state)
         .seed(PageId(5), &owner(), HoldPhase::Working, &[])
@@ -237,7 +238,7 @@ async fn second_session(state: &AppState) -> Arc<crate::services::sessions::Sess
 
 #[tokio::test]
 async fn taking_over_a_shared_page_stops_every_agent_on_it() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Hosted).await?;
     let first = state
         .sessions
         .lookup(&owner())
@@ -279,7 +280,7 @@ async fn taking_over_a_shared_page_stops_every_agent_on_it() -> anyhow::Result<(
 
 #[tokio::test]
 async fn turning_the_overlay_off_drops_every_hold_and_notice() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Hosted).await?;
     page_hold(&state)
         .seed(PageId(10), &owner(), HoldPhase::Working, &[])
         .await;
@@ -309,7 +310,7 @@ async fn turning_the_overlay_off_drops_every_hold_and_notice() -> anyhow::Result
 
 #[tokio::test]
 async fn a_finished_call_lets_go_of_every_page_it_held() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Desktop).await?;
     let script = DispatchId::new();
     let other = DispatchId::new();
     page_hold(&state)
@@ -346,7 +347,7 @@ async fn a_finished_call_lets_go_of_every_page_it_held() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_finishing_agent_leaves_a_page_another_agent_is_acting_on() -> anyhow::Result<()> {
-    let state = state_with_overlay().await?;
+    let state = state_with_overlay(ServerMode::Desktop).await?;
     let second = second_session(&state).await;
     let page = PageId(14);
     page_hold(&state)

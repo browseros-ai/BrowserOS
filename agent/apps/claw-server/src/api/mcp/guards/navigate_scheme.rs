@@ -41,7 +41,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_trimmed_javascript_scheme_with_ts_text() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "navigate",
             json!({ "url": "  JaVaScRiPt:alert(1)" }),
         )

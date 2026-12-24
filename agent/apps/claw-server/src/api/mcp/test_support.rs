@@ -36,26 +36,41 @@ pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolC
     tool_call_in_mode(tool_name, raw_args, ServerMode::Desktop).await
 }
 
-/// Catalog tests use the hosted server.
-pub async fn hosted_tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
-    tool_call_in_mode(tool_name, raw_args, ServerMode::Hosted).await
+/// Keep tab placement explicit and the working overlay off unless a pipeline test opts in.
+pub fn pipeline_behavior() -> Behavior {
+    Behavior {
+        tab_grouping: TabGrouping::Explicit,
+        working_overlay: false,
+        ..Behavior::default()
+    }
 }
 
-/// Hosted defaults to explicit placement. A host can opt in to automatic session groups.
-pub async fn grouped_hosted_tool_call(
-    tool_name: &str,
-    raw_args: Value,
-) -> anyhow::Result<ToolCall> {
+pub async fn pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
     tool_call_with_behavior(
         tool_name,
         raw_args,
-        ServerMode::Hosted,
+        ServerMode::Desktop,
+        pipeline_behavior(),
+    )
+    .await
+}
+
+pub async fn grouped_pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
+    tool_call_with_behavior(
+        tool_name,
+        raw_args,
+        ServerMode::Desktop,
         Behavior {
             tab_grouping: TabGrouping::Automatic,
-            ..Behavior::defaults(ServerMode::Hosted)
+            ..pipeline_behavior()
         },
     )
     .await
+}
+
+/// Only for assertions that depend on the hosted catalog or server policy.
+pub async fn hosted_tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
+    tool_call_in_mode(tool_name, raw_args, ServerMode::Hosted).await
 }
 
 /// Provides desktop SDK state for host tests. The ToolCall itself is still a catalog call.
