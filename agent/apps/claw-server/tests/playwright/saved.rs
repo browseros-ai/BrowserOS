@@ -281,6 +281,77 @@ async fn native_hold_survives_server_restart_for_both_cameras() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn restoring_a_protected_loader_withholds_both_cameras_even_during_capture()
+-> anyhow::Result<()> {
+    let h = DesktopHarness::start(world(), true).await?;
+    let session = h.connect("restored-document").await?;
+    let tab = open(&h, &session).await?;
+    assert_eq!(value(&h, &session, SAVED_LOGIN).await?["status"], "filled");
+    document(&h, Some("clean"));
+    pictured(&h, &session, tab).await?;
+
+    // Return to the protected document after the preview has been admitted.
+    let (entered, release) = h.cdp.hold_next("Page.captureScreenshot");
+    let (photo, restored) = tokio::join!(h.state.visuals.capture(&session, Some(tab)), async {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+        document(&h, Some("initial"));
+        release.notify_one();
+        Ok::<_, anyhow::Error>(())
+    });
+    restored?;
+    assert!(photo?.is_none());
+    h.cdp.clear_calls();
+    assert!(
+        h.state
+            .visuals
+            .capture(&session, Some(tab))
+            .await?
+            .is_none()
+    );
+    let before = rows(&h, &session)
+        .await?
+        .into_iter()
+        .map(|r| r.id)
+        .max()
+        .unwrap_or_default();
+    value(&h, &session, "await page.mouse.wheel(0, 10); return true").await?;
+    assert!(h.cdp.calls("Page.captureScreenshot").is_empty());
+
+    // Repeat the mid-capture restore on the independent replay camera.
+    document(&h, Some("clean"));
+    let (entered, release) = h.cdp.hold_next("Page.captureScreenshot");
+    value(&h, &session, "await page.mouse.wheel(0, 10); return true").await?;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+    document(&h, Some("initial"));
+    h.cdp.clear_calls();
+    release.notify_one();
+    let through = rows(&h, &session)
+        .await?
+        .into_iter()
+        .map(|r| r.id)
+        .max()
+        .unwrap_or_default();
+    // Fence this job with a later picture after it checks the restored loader.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.cdp.calls("Page.getFrameTree").is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    document(&h, Some("later"));
+    pictured(&h, &session, tab).await?;
+    let private: Vec<_> = rows(&h, &session)
+        .await?
+        .into_iter()
+        .filter(|r| r.id > before && r.id <= through && r.tool_name == "input.scroll")
+        .collect();
+    assert_eq!(private.len(), 2);
+    assert!(private.iter().all(|row| !row.has_screenshot));
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cannot_dispatch_a_fill_without_a_durable_hold() -> anyhow::Result<()> {
     let h = DesktopHarness::start(world(), true).await?;
     let session = h.connect("failed-hold").await?;

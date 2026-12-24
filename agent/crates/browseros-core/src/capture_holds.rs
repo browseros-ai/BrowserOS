@@ -21,6 +21,7 @@ const MAX_PROTECTED_DOCUMENTS_PER_TAB: usize = 16;
 type Documents = HashMap<TabId, ProtectedDocuments>;
 
 #[derive(Clone, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct ProtectedDocuments {
     #[serde(default)]
     documents: HashSet<DocumentId>,
@@ -69,7 +70,7 @@ pub struct CaptureHolds {
     held: Arc<Mutex<Documents>>,
     // One process owns native writes for the directory. Other processes remain
     // read-only cameras and may acquire the lock later when the owner exits.
-    authority: Mutex<Option<File>>,
+    authority: Arc<Mutex<Option<File>>>,
     // Updated under the map lock, read without waiting for disk by a camera
     // that already has its pixels.
     generation: AtomicU64,
@@ -140,8 +141,11 @@ fn decode(bytes: &[u8]) -> Option<Documents> {
                 .collect::<Documents>()
         })
         .filter(|held| {
-            held.values()
-                .all(|entry| entry.whole_tab || entry.documents.iter().all(|id| valid_document(id)))
+            held.values().all(|entry| {
+                entry.whole_tab
+                    || (!entry.documents.is_empty()
+                        && entry.documents.iter().all(|id| valid_document(id)))
+            })
         })
 }
 
@@ -171,6 +175,7 @@ fn acquire_authority(directory: &Path) -> io::Result<File> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(directory.join(LOCK_FILE))?;
     file.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
     Ok(file)
@@ -203,7 +208,7 @@ impl CaptureHolds {
         Self {
             storage: Storage::Directory(directory.to_owned()),
             held: Arc::new(Mutex::new(held)),
-            authority: Mutex::new(authority),
+            authority: Arc::new(Mutex::new(authority)),
             ..Self::default()
         }
     }
@@ -213,6 +218,7 @@ impl CaptureHolds {
     /// racing a newer hold. A failed write leaves the old state intact.
     async fn commit(
         &self,
+        authority: OwnedMutexGuard<Option<File>>,
         mut held: OwnedMutexGuard<Documents>,
         next: Documents,
     ) -> io::Result<()> {
@@ -225,6 +231,9 @@ impl CaptureHolds {
             Storage::Directory(directory) => {
                 let directory = directory.clone();
                 tokio::task::spawn_blocking(move || {
+                    // A cancelled caller must not release the OS lock or let
+                    // another hold read stale disk state before this rename.
+                    let _authority = authority;
                     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
                     serde_json::to_writer(&mut file, &next)?;
                     file.as_file().sync_all()?;
@@ -239,7 +248,7 @@ impl CaptureHolds {
     }
 
     pub(crate) async fn hold(&self, tab: TabId, document: DocumentId) -> io::Result<()> {
-        let mut authority = self.authority.lock().await;
+        let mut authority = self.authority.clone().lock_owned().await;
         let persisted = match &self.storage {
             Storage::Directory(directory) => {
                 if authority.is_none() {
@@ -257,7 +266,7 @@ impl CaptureHolds {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let mut next = held.clone();
         add_document(&mut next, tab, document);
-        self.commit(held, next).await
+        self.commit(authority, held, next).await
     }
 
     async fn read_documents(&self) -> Option<Documents> {
@@ -273,13 +282,13 @@ impl CaptureHolds {
         if next == *documents {
             return;
         }
-        let authority = self.authority.lock().await;
+        let authority = self.authority.clone().lock_owned().await;
         if authority.is_none() {
             return;
         }
         let held = self.held.clone().lock_owned().await;
         if *held == *documents {
-            let _ = self.commit(held, next).await;
+            let _ = self.commit(authority, held, next).await;
         }
     }
 
@@ -301,14 +310,19 @@ impl CaptureHolds {
                 document: None,
             });
         }
-        let open_tabs: HashSet<_> = browser
-            .pages
-            .list()
+        // The page catalog filters extension and developer URLs. A tab
+        // visiting one of those can still navigate back to a held document.
+        // Only a complete native tab listing can establish tab closure.
+        let listing = browser
+            .cdp("Browser.getTabs", serde_json::json!({}), None)
             .await
-            .ok()?
-            .into_iter()
-            .map(|page| page.tab_id)
-            .collect();
+            .ok()?;
+        let open_tabs: HashSet<TabId> = listing
+            .get("tabs")?
+            .as_array()?
+            .iter()
+            .map(|tab| serde_json::from_value(tab.get("tabId")?.clone()).ok())
+            .collect::<Option<_>>()?;
         let pruned = prune_closed_tabs(&documents, &open_tabs);
         if pruned != documents {
             self.prune_closed(&documents, &open_tabs).await;
@@ -352,7 +366,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(FILE);
         let browser = BrowserSession::new(TestConnection::new([]), BrowserSessionHooks::default());
-        for damaged in ["{", r#"{"1":"frame:"}"#] {
+        for damaged in [
+            "{",
+            r#"{"1":"frame:"}"#,
+            r#"{"1":{}}"#,
+            r#"{"1":[]}"#,
+            r#"{"1":{"missing":"loader"}}"#,
+        ] {
             tokio::fs::write(&path, damaged).await?;
             let holds = CaptureHolds::open(dir.path()).await;
             assert!(holds.permit(&browser, TabId(2), PageId(7)).await.is_none());
@@ -363,23 +383,25 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_document_stays_protected_after_another_document_was_seen() {
-        let mut held = decode(br#"{"2":"main:document-a"}"#).expect("legacy hold record");
+    fn a_restored_document_stays_protected_after_another_document_was_seen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut held = decode(br#"{"2":"main:document-a"}"#).ok_or("legacy hold record")?;
 
         assert!(protects(&held, TabId(2), "main:document-a"));
         assert!(!protects(&held, TabId(2), "main:document-b"));
 
         // Visiting B does not erase A. A later back/restore to A is still held.
         add_document(&mut held, TabId(2), "main:document-b".into());
-        let held = decode(&serde_json::to_vec(&held).expect("encode document history"))
-            .expect("restore document history");
+        let held = decode(&serde_json::to_vec(&held)?).ok_or("restore document history")?;
         assert!(protects(&held, TabId(2), "main:document-a"));
         assert!(protects(&held, TabId(2), "main:document-b"));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn stdio_first_keeps_http_camera_available_and_sharing_holds() {
-        let dir = tempfile::tempdir().expect("temporary directory");
+    async fn stdio_first_keeps_http_camera_available_and_sharing_holds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
         let first = CaptureHolds::open(dir.path()).await;
         let second = CaptureHolds::open(dir.path()).await;
         let browser = BrowserSession::new(TestConnection::new([]), BrowserSessionHooks::default());
@@ -388,7 +410,7 @@ mod tests {
         let camera_permit = second
             .permit(&browser, TabId(3), PageId(7))
             .await
-            .expect("unprotected tab remains capturable");
+            .ok_or("unprotected tab remains capturable")?;
         assert!(camera_permit.valid(&browser, PageId(7)).await);
         assert!(
             second
@@ -396,32 +418,25 @@ mod tests {
                 .await
                 .is_err()
         );
-        first
-            .hold(TabId(2), "main:document-a".into())
-            .await
-            .unwrap();
-        let shared = second.read_documents().await.expect("read owner's hold");
+        first.hold(TabId(2), "main:document-a".into()).await?;
+        let shared = second.read_documents().await.ok_or("read owner's hold")?;
         assert!(protects(&shared, TabId(2), "main:document-a"));
 
-        first
-            .hold(TabId(3), "main:document-c".into())
-            .await
-            .unwrap();
+        first.hold(TabId(3), "main:document-c".into()).await?;
         assert!(!camera_permit.valid(&browser, PageId(7)).await);
 
         drop(first);
-        second
-            .hold(TabId(2), "main:document-b".into())
-            .await
-            .unwrap();
-        let shared = second.read_documents().await.expect("read updated holds");
+        second.hold(TabId(2), "main:document-b".into()).await?;
+        let shared = second.read_documents().await.ok_or("read updated holds")?;
         assert!(protects(&shared, TabId(2), "main:document-a"));
         assert!(protects(&shared, TabId(2), "main:document-b"));
+        Ok(())
     }
 
     #[test]
-    fn capture_is_discarded_when_a_protected_document_returns() {
-        let held = decode(br#"{"2":["main:document-a"]}"#).expect("document history");
+    fn capture_is_discarded_when_a_protected_document_returns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let held = decode(br#"{"2":["main:document-a"]}"#).ok_or("document history")?;
         assert!(!permit_document_still_valid(
             &held,
             TabId(2),
@@ -434,6 +449,7 @@ mod tests {
             Some("main:document-b"),
             Some("main:document-b"),
         ));
+        Ok(())
     }
 
     #[test]
@@ -444,6 +460,28 @@ mod tests {
         }
         assert!(held[&TabId(2)].whole_tab);
         assert!(protects(&held, TabId(2), "main:unknown-document"));
+    }
+
+    #[tokio::test]
+    async fn a_tab_excluded_from_the_page_catalog_can_still_restore_a_held_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let peer = TestConnection::new([(
+            "Browser.getTabs",
+            serde_json::json!({"tabs":[
+                {"tabId":2,"url":"chrome-extension://test/page"},
+                {"tabId":3,"url":"https://shop.test/"}
+            ]}),
+        )]);
+        let browser = BrowserSession::new(peer, BrowserSessionHooks::default());
+        let dir = tempfile::tempdir()?;
+        let holds = CaptureHolds::open(dir.path()).await;
+        holds.hold(TabId(2), "main:held".into()).await?;
+        holds.hold(TabId(4), "main:closed".into()).await?;
+        assert!(holds.permit(&browser, TabId(3), PageId(7)).await.is_some());
+        let held = holds.read_documents().await.ok_or("missing holds")?;
+        assert!(protects(&held, TabId(2), "main:held"));
+        assert!(!held.contains_key(&TabId(4)));
+        Ok(())
     }
 
     #[test]

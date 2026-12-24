@@ -143,7 +143,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.fillCredential",
-        description: "({ page, credentialId }) → { status, filledFields, ... }. Fill without submitting. Instead of credentialId, username and password fill without saving. Prefer saved ids. Never return or log a secret.",
+        description: "({ page, credentialId }) → { status, filledFields, ... }. Fill without submitting. Instead of credentialId, username and password fill without saving. Prefer saved ids. Only one server process per data directory can fill saved logins and cards. Never return or log a secret.",
         tool: "credentials",
         gate: Some(Gate::Native(NativeFeature::Credentials)),
         handler: Handler::Saved("fill"),
@@ -167,7 +167,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.fillPaymentCard",
-        description: "({ page, cardId }) → { status, filledFields, missingFields, ... }. Fill without paying. Instead of cardId, card fills without saving. Leave verification and missing fields to the person. Prefer saved ids. Never return or log a secret.",
+        description: "({ page, cardId }) → { status, filledFields, missingFields, ... }. Fill without paying. Instead of cardId, card fills without saving. Leave verification and missing fields to the person. Prefer saved ids. Only one server process per data directory can fill saved logins and cards. Never return or log a secret.",
         tool: "payment_cards",
         gate: Some(Gate::Native(NativeFeature::PaymentCards)),
         handler: Handler::Saved("fill"),
