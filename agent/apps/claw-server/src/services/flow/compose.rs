@@ -192,7 +192,10 @@ mod tests {
         },
         getByRole: () => ({
           elementHandles: async () => [{
-            $: async () => ({ innerText: async () => 'The book' }),
+            getAttribute: async () => 'button',
+            $: async (selector) => selector.startsWith('xpath=self::') ? null :
+                { innerText: async () => 'The book', $: async () => ({}) },
+            $$: async () => [],
             click: async () => {
               if (blocked) throw { code: 'read_only_run', delivery: 'not_sent' }
               events.push(['click', 'book'])

@@ -36,6 +36,7 @@ fn control_facts_ignore_controls_and_popups_without_expanded_state() -> anyhow::
         JSON.stringify([
             _describeControl.call(controlsOnly, 'button', 'Save', false, false),
             _describeControl.call(expanded, 'button', 'Details', false, false),
+            _describeControl.call(new HTMLButtonElement({'aria-expanded':'bogus'}), 'button', 'Save', false, false),
         ])
         "#,
     ]
@@ -45,6 +46,7 @@ fn control_facts_ignore_controls_and_popups_without_expanded_state() -> anyhow::
     let facts: Vec<Value> = serde_json::from_str(&result)?;
     assert!(facts[0]["expanded"].is_null());
     assert_eq!(facts[1]["expanded"], false);
+    assert!(facts[2]["expanded"].is_null());
     Ok(())
 }
 
@@ -416,7 +418,7 @@ fn form_replies(on_focus: &str) -> anyhow::Result<Vec<Value>> {
             matches(selector) { return selector.startsWith('input,') }
             getRootNode() { return root }
             getAttribute() { return null }
-            hasAttribute(key) { return key === 'formmethod' }
+            hasAttribute(key) { return key === 'formmethod' || key === 'formaction' }
             focus() { root.activeElement = this
         "#,
         on_focus,
@@ -432,7 +434,7 @@ fn form_replies(on_focus: &str) -> anyhow::Result<Vec<Value>> {
             get innerText() { return items.join('\n') },
             querySelectorAll: selector => selector === "*" ? [] : [{...visible, children:items.map(innerText => ({...visible, innerText}))}]}
         const field = Object.assign(new HTMLInputElement(), {form, type:'text'})
-        const image = Object.assign(new HTMLInputElement(), {form, type:'image', formMethod:'post', alt:'Continue'})
+        const image = Object.assign(new HTMLInputElement(), {form, type:'image', formMethod:'post', formAction:'https://example.test/pay', alt:'Continue'})
         const other = Object.assign(new HTMLInputElement(), {form, type:'submit', formMethod:'get'})
         form.elements = [field, other]
         const foreign = Object.assign(new HTMLInputElement(), other, {form:null})
@@ -447,6 +449,7 @@ fn form_replies(on_focus: &str) -> anyhow::Result<Vec<Value>> {
     let result = Context::full(&runtime)?.with(|ctx| ctx.eval::<String, _>(script))?;
     let replies: Vec<Value> = serde_json::from_str(&result)?;
     assert_eq!(replies[0]["form"]["method"], "post");
+    assert_eq!(replies[0]["form"]["action"], "https://example.test/pay");
     assert_eq!(replies[0]["form"]["submitName"], "Continue");
     Ok(replies)
 }
@@ -569,6 +572,7 @@ async fn focus_cannot_add_an_item_redirect_enter_or_change_method() -> anyhow::R
         "items.push('Extra')",
         "root.activeElement = other",
         "image.formMethod = 'get'",
+        "image.formAction = 'https://example.test/elsewhere'",
     ] {
         enter(change, true, false).await?;
     }

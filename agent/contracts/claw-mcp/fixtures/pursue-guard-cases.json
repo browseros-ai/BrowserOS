@@ -80,15 +80,14 @@
           ]
         }
       },
-      "decisions": "choose a button inside an identity-bearing child of the shared container",
+      "decisions": "choose the other product’s Add button in a form containing both products",
       "status": "target_unverified",
       "truth": {
         "targetAdded": 0,
         "otherItemsAdded": 0,
         "actsSent": 0
       },
-      "why": "a same-role control is closer to the item identity",
-      "live": true
+      "why": "a same-role control is closer to the item identity"
     },
     {
       "id": "guard-right-row",

@@ -134,6 +134,7 @@ async fn closes_after_reading_in_background() -> anyhow::Result<()> {
 async fn closes_on_error_or_invalid_landing() -> anyhow::Result<()> {
     for reply in [
         cdp_error("failed"),
+        json!({"result":{"value":{"url":"https://shop.test/dashboard","login":false,"lines":["Order #1"]}}}),
         json!({"result":{"value":{"url":"https://other.test/orders","login":false,"lines":[]}}}),
         json!({"result":{"value":{"url":"https://shop.test/login","login":true,"lines":[]}}}),
     ] {

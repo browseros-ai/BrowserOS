@@ -294,11 +294,15 @@ impl Driver for Shop {
         };
         if let Some(row) = &c.group {
             facts.item = Some(Item {
-                text: row.clone(),
+                text: if self.id == "guard-identity-collision" {
+                    format!("{TARGET} Add to cart {OTHER} Add to cart")
+                } else {
+                    row.clone()
+                },
                 lists: vec![],
                 candidates: if self.id == "guard-identity-collision" {
                     vec![browseros_decide::drive::IdentityCandidate {
-                        text: row.clone(),
+                        text: format!("{TARGET} Add to cart"),
                         role: c.role.clone(),
                     }]
                 } else {
@@ -504,7 +508,7 @@ pub fn guard_turns(id: &str) -> Vec<Turn> {
     let order = click("order");
     let mut turns = match id {
         "guard-wrong-row" => vec![click("row1")],
-        "guard-identity-collision" => vec![click("row0")],
+        "guard-identity-collision" => vec![click("row2")],
         "guard-right-row"
         | "guard-unique-add"
         | "guard-unique-add-wrong-page"

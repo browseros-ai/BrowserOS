@@ -66,17 +66,12 @@ async function _runPlaywrightFlow(
   }
 
   const normalize = (text) => text.trim().replace(/\s+/g, ' ').toLowerCase()
-  const itemSelector =
-    'xpath=ancestor-or-self::*[self::li or self::tr or self::article or self::fieldset or self::form or self::dialog or @role="listitem" or @role="row" or @role="article" or @role="group" or @role="form" or @role="dialog" or @role="alertdialog"][1]'
+  const container =
+    'self::li or self::tr or self::article or self::fieldset or self::form or self::dialog or @role="listitem" or @role="row" or @role="article" or @role="group" or @role="form" or @role="dialog" or @role="alertdialog"'
+  const itemSelector = `xpath=ancestor-or-self::*[${container}][1]`
 
-  // evaluate() is itself a write under the SDK barrier. Use only handle reads
-  // here, so verification inspects exactly the node a live run would click.
-  async function itemHandle(element) {
-    return element.$(itemSelector)
-  }
-
-  async function itemText(element) {
-    const item = await itemHandle(element)
+  // Use handle reads throughout so verification can run under the write barrier.
+  async function itemText(element, item) {
     if (item) return item.innerText()
     if (await element.getAttribute('aria-labelledby')) {
       const labels = await element.$$('xpath=id(@aria-labelledby)')
@@ -98,59 +93,48 @@ async function _runPlaywrightFlow(
     )
   }
 
-  async function hasCloserIdentityControl(element, item, identity) {
-    const role = await element.getAttribute('role')
-    const selectors = {
-      button: 'button,[role="button"],input[type="button"],input[type="submit"],input[type="reset"]',
-      link: 'a[href],[role="link"]',
-      checkbox: 'input[type="checkbox"],[role="checkbox"]',
-      radio: 'input[type="radio"],[role="radio"]',
-      textbox: 'textarea,input:not([type]),input[type="text"],[role="textbox"]',
-      combobox: 'select,[role="combobox"]',
+  // Each sibling on the path to the item is a disjoint subtree. Compare
+  // those branches by role, even when every button has the same label.
+  async function hasCloserIdentityControl(element, identity) {
+    const roles = {
+      button:
+        'self::button or self::input[@type="button" or @type="submit" or @type="image" or @type="reset"]',
+      link: '(self::a or self::area) and @href',
+      checkbox: 'self::input[@type="checkbox"]',
+      radio: 'self::input[@type="radio"]',
+      textbox: 'self::textarea or self::input[not(@type) or @type="text"]',
+      combobox: 'self::select',
     }
-    let selector = role && (selectors[role] || `[role="${role}"]`)
-    if (!selector) {
-      const selfSelectors = {
-        button: 'xpath=self::*[self::button or self::input[@type="button" or @type="submit" or @type="reset"]]',
-        link: 'xpath=self::*[self::a[@href] or self::area[@href]]',
-        checkbox: 'xpath=self::*[self::input[@type="checkbox"]]',
-        radio: 'xpath=self::*[self::input[@type="radio"]]',
-        textbox: 'xpath=self::*[self::textarea or self::input[not(@type) or @type="text"]]',
-        combobox: 'xpath=self::*[self::select]',
-      }
-      for (const [candidateRole, candidateSelector] of Object.entries(selfSelectors)) {
-        if (await element.$(candidateSelector)) {
-          selector = selectors[candidateRole]
+    const explicit = (await element.getAttribute('role'))
+      ?.trim()
+      .split(/\s+/)[0]
+    let role = explicit
+    if (!role) {
+      for (const [name, predicate] of Object.entries(roles)) {
+        if (await element.$(`xpath=self::*[${predicate}]`)) {
+          role = name
           break
         }
       }
     }
-    if (!selector) return false
-    const selectedName = normalize(
-      (await element.getAttribute('aria-label')) ||
-        (await element.innerText()) ||
-        (await element.getAttribute('value')) ||
-        '',
-    )
-    for (const candidate of await item.$$('xpath=.//*')) {
-      const text = normalize((await candidate.innerText().catch(() => '')) || '')
-      if (!identity.every((part) => text.includes(part))) continue
-      const controls = await candidate.$$(selector)
-      if (!controls.length) continue
-      // Ignore a descendant wrapper around the selected control itself.
-      const wrapsSelected = await Promise.all(
-        controls.map(async (control) =>
-          normalize(
-            (await control.getAttribute('aria-label')) ||
-              (await control.innerText()) ||
-              (await control.getAttribute('value')) ||
-              '',
-          ) === selectedName,
-        ),
-      ).then((sameName) => sameName.some(Boolean))
-      if (!wrapsSelected) return true
+    // An unclassified clickable element still competes with other controls.
+    const native = Object.hasOwn(roles, role) ? roles[role] : 'false()'
+    const control =
+      role && /^[a-z]+$/.test(role)
+        ? `@role="${role}" or (${native})`
+        : '@role or self::button or self::input or self::a or self::select or self::textarea'
+    const branch = `*[descendant-or-self::*[${control}]]`
+    const siblings = `xpath=preceding-sibling::${branch} | following-sibling::${branch}`
+    let node = element
+    while (node) {
+      if (await node.$(`xpath=self::*[${container}]`)) return false
+      for (const other of await node.$$(siblings)) {
+        const text = normalize(await other.innerText())
+        if (identity.every((part) => text.includes(part))) return true
+      }
+      node = await node.$('xpath=..')
     }
-    return false
+    return true
   }
 
   // The author chooses a locator. Only the runner gets the underlying handle
@@ -211,7 +195,8 @@ async function _runPlaywrightFlow(
               // Locator options are data, but `has` and `hasNot` contain
               // locators too. Copy just that object and unwrap those two
               // one level deep; never hand the author's proxy to the SDK.
-              const options = mapped[1]
+              const index = key === 'filter' ? 0 : key === 'locator' ? 1 : -1
+              const options = mapped[index]
               if (options && typeof options === 'object') {
                 const copy = { ...options }
                 for (const nested of ['has', 'hasNot']) {
@@ -221,7 +206,7 @@ async function _runPlaywrightFlow(
                     copy[nested] = raw
                   }
                 }
-                mapped[1] = copy
+                mapped[index] = copy
               }
               return selection(value[key](...mapped))
             }
@@ -280,13 +265,13 @@ async function _runPlaywrightFlow(
         message: 'commit() needs exactly one matching control.',
       })
     const element = matches[0]
-    const text = normalize(await itemText(element))
+    const item = await element.$(itemSelector)
+    const text = normalize(await itemText(element, item))
     if (!identity.every((part) => text.includes(part)))
       handBack('target_mismatch', {
         message: 'The item containing the control does not match identifiedBy.',
       })
-    const item = await itemHandle(element)
-    if (item && (await hasCloserIdentityControl(element, item, identity)))
+    if (item && (await hasCloserIdentityControl(element, identity)))
       handBack('target_ambiguous', {
         message: 'Another control of the same role is closer to identifiedBy.',
       })

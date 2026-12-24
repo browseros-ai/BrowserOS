@@ -45,7 +45,7 @@ fn every_loop_case_has_a_goal() {
         assert!(ids.insert(case["id"].as_str().unwrap()));
         assert_ne!(case["level"], "server");
     }
-    assert_eq!(ids.len(), 57);
+    assert_eq!(ids.len(), 59);
 }
 
 #[tokio::test]

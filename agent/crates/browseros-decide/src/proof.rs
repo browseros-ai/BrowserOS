@@ -289,17 +289,21 @@ impl Guard {
                 .as_ref()
                 .filter(|f| f.is_submit || enter)
                 .map(|f| f.id.clone()),
-            submission: facts.form.as_ref().and_then(|form| {
-                let page = Url::parse(&facts.url).ok()?;
-                Some(format!(
-                    "{}{}|{}|{}|{}",
-                    page.origin().ascii_serialization(),
-                    page.path(),
-                    form.id,
-                    form.action,
-                    form.method.to_ascii_lowercase(),
-                ))
-            }),
+            submission: facts
+                .form
+                .as_ref()
+                .filter(|f| f.is_submit || enter)
+                .and_then(|form| {
+                    let page = Url::parse(&facts.url).ok()?;
+                    Some(format!(
+                        "{}{}|{}|{}|{}",
+                        page.origin().ascii_serialization(),
+                        page.path(),
+                        form.id,
+                        form.action,
+                        form.method.to_ascii_lowercase(),
+                    ))
+                }),
             enter,
         };
         if self.sent.iter().any(|prev| {

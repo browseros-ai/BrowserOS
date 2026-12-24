@@ -77,12 +77,13 @@ const SHOP: &str = r#"
         if (blocked) throw { code: 'read_only_run', delivery: 'not_sent', toString: () => 'read_only_run' }
         events.push(title)
     }
-    const locator = titles => ({
-        raw: true,
+    const frame = {}
+    const locator = (titles, owner = frame) => ({
+        _frame: owner,
         getByRole: () => locator(titles),
         filter: options => {
-            if (options.has && !options.has.raw) throw Error('has locator proxy leaked')
-            if (options.hasNot && !options.hasNot.raw) throw Error('hasNot locator proxy leaked')
+            if (options.has && options.has._frame !== frame) throw Error('has requires same frame')
+            if (options.hasNot && options.hasNot._frame !== frame) throw Error('hasNot requires same frame')
             return options.hasText ? locator(titles.filter(t => t === options.hasText)) : locator(titles)
         },
         nth: i => locator(titles.slice(i, i + 1)),
@@ -90,27 +91,22 @@ const SHOP: &str = r#"
         elementHandles: async () => {
             const result = titles.map(title => ({
                 $: async selector => {
+                    const item = {
+                        innerText: async () => (collision ? 'Book Add Extra' : title.toUpperCase().replace(/ /g, '   ')) + ' Add to cart',
+                        $: async () => item,
+                    }
+                    if (selector === 'xpath=..') return item
                     if (selector.startsWith('xpath=self::')) return selector.includes('self::button') ? {} : null
                     if (!selector.includes('ancestor-or-self') || !selector.endsWith('[1]')) throw Error('nearest item')
-                    return ownName ? null : {
-                        innerText: async () => title.toUpperCase().replace(/ /g, '   ') + ' Add to cart',
-                        $$: async nested => {
-                            if (nested !== 'xpath=.//*' || !collision) return []
-                            return [{
-                                innerText: async () => title,
-                                $$: async role => role.includes('button') ? [{
-                                    getAttribute: async key => key === 'aria-label' ? 'Remove other' : null,
-                                    innerText: async () => 'Remove other',
-                                }] : []
-                            }]
-                        }
-                    }
+                    return ownName ? null : item
                 },
                 getAttribute: async key => {
                     if (key === 'aria-labelledby' && title === 'Fresh Mint') return 'brand flavour'
                     return key === 'aria-label' ? (title === 'Fresh Mint' ? 'Add' : title) : null
                 },
                 $$: async selector => {
+                    if (selector.startsWith('xpath=preceding-sibling::') && selector.includes('self::button'))
+                        return collision ? [{innerText: async () => 'Book Add to cart'}] : []
                     if (selector !== 'xpath=id(@aria-labelledby)') throw Error('expected label lookup')
                     return title.split(' ').map(part => ({innerText: async () => part}))
                 },
@@ -121,7 +117,7 @@ const SHOP: &str = r#"
         }
     })
     const page = {
-        locator: () => locator(rows),
+        locator: (key, opts) => opts ? locator(rows).filter(opts) : locator(rows, key === 'foreign' ? {} : frame),
         getByRole: () => locator(rows),
         click: async () => write('unchecked'),
     }
@@ -146,10 +142,12 @@ async fn scripted(
 async fn nested_locator_options_are_copied_and_unwrapped() -> anyhow::Result<()> {
     let doc = shop_flow(
         r#"async ({page, inputs, commit}) => {
-            const target = page.locator('article').filter({
+            const opts = Object.freeze({ has: page.getByRole('button') })
+            const target = page.locator('article', opts).filter({
                 has: page.getByRole('button'),
                 hasNot: page.getByRole('link'),
             })
+            if (typeof opts.has._frame !== 'function') throw Error('raw handle exposed')
             await commit(target.getByRole('button'), {identifiedBy: [inputs.title]})
         }"#,
         CONFIRM,
@@ -162,14 +160,42 @@ async fn nested_locator_options_are_copied_and_unwrapped() -> anyhow::Result<()>
 }
 
 #[tokio::test]
+async fn nested_locators_retain_frame_checks_and_the_write_barrier() -> anyhow::Result<()> {
+    for (key, selector, expected) in [
+        ("has", "foreign", "exception"),
+        ("hasNot", "foreign", "exception"),
+        ("has", "same", "commit_required"),
+    ] {
+        let src = format!(
+            r#"async ({{page, commit}}) => {{
+            const opts = {{ {key}: page.locator('{selector}') }}
+            page.locator('article').filter(opts)
+            await opts.{key}.click()
+        }}"#
+        );
+        let ran = scripted(
+            &shop_flow(&src, CONFIRM),
+            &Map::new(),
+            Mode::Live,
+            &json!(["Mint"]),
+            false,
+        )
+        .await?;
+        assert_eq!(ran["result"]["kind"], expected, "{ran}");
+        assert_eq!(ran["events"], json!([]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn identified_item_with_a_closer_same_role_control_is_refused() -> anyhow::Result<()> {
-    let doc = shop_flow(SCOPED, CONFIRM);
-    let inputs = Map::from_iter([("title".into(), json!("Mint"))]);
+    let doc = shop_flow(POSITION, CONFIRM);
+    let inputs = Map::from_iter([("title".into(), json!("Book"))]);
     let ran = scripted_cart(
         &doc,
         &inputs,
         Mode::Live,
-        &json!(["Mint"]),
+        &json!(["Book", "Extra"]),
         false,
         &json!([]),
         true,
