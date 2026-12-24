@@ -328,6 +328,16 @@ impl Guard {
                 )));
             }
         }
+        if item.candidates.iter().any(|candidate| {
+            candidate.role == activation.role
+                && ids
+                    .iter()
+                    .all(|id| compact(&candidate.text).contains(&compact(id)))
+        }) {
+            return Err(unverified(
+                "another control of the same role is closer to identifiedBy".into(),
+            ));
+        }
         let named = |line: &String| {
             let line = compact(line);
             ids.iter().any(|id| line.contains(&compact(id)))

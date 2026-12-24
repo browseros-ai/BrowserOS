@@ -22,6 +22,17 @@ function _describeControl(role, name, enter, requireFocus) {
   const compact = (s) => s.replace(/\s+/g, ' ').trim()
   const visible = (el) =>
     el.getClientRects().length && getComputedStyle(el).visibility === 'visible'
+  const roleOf = (el) => {
+    const explicit = el.getAttribute('role')?.trim().split(/\s+/)[0]
+    if (explicit) return explicit
+    if (el.matches('button,input[type=button],input[type=submit],input[type=reset]')) return 'button'
+    if (el.matches('a[href],area[href]')) return 'link'
+    if (el.matches('input[type=checkbox]')) return 'checkbox'
+    if (el.matches('input[type=radio]')) return 'radio'
+    if (el.matches('textarea,input:not([type])')) return 'textbox'
+    if (el.matches('select')) return 'combobox'
+    return null
+  }
   // A single-button form belongs to its row. Text outside the item list
   // (for example a subtotal) is useful context but never another item.
   const containers =
@@ -53,7 +64,19 @@ function _describeControl(role, name, enter, requireFocus) {
               (child.innerText || '').trim().split(/\n+/).map(compact),
             ),
         )
-      item = { text, lists }
+      const candidates = []
+      const wantedRole = roleOf(this) || role
+      for (const node of box.querySelectorAll('*')) {
+        // A closer identity container must be separate from the selected
+        // control; an ancestor around that control is not a competing row.
+        if (node.contains(this)) continue
+        const candidateText = compact(node.innerText || '')
+        if (!candidateText) continue
+        const controls = [node, ...node.querySelectorAll('*')]
+        if (controls.some((control) => roleOf(control) === wantedRole))
+          candidates.push({ text: candidateText, role: wantedRole })
+      }
+      item = { text, lists, candidates }
       break
     }
     box = box.parentElement?.closest(containers)

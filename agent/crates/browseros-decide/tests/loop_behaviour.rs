@@ -338,6 +338,7 @@ impl Driver for Fake {
             item: Some(Item {
                 text: "Sample product".into(),
                 lists: vec![],
+                candidates: vec![],
             }),
             ..Default::default()
         })

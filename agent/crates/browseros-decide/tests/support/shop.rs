@@ -292,6 +292,14 @@ impl Driver for Shop {
             facts.item = Some(Item {
                 text: row.clone(),
                 lists: vec![],
+                candidates: if self.id == "guard-identity-collision" {
+                    vec![browseros_decide::drive::IdentityCandidate {
+                        text: row.clone(),
+                        role: c.role.clone(),
+                    }]
+                } else {
+                    vec![]
+                },
             });
         } else if matches!(reference, "field" | "search" | "order")
             && !matches!(
@@ -317,6 +325,7 @@ impl Driver for Shop {
             facts.item = Some(Item {
                 text: format!("{}\nSubtotal 10\nDelivery 1", lines.join("\n")),
                 lists: vec![lines],
+                candidates: vec![],
             });
         }
         Some(facts)
@@ -489,6 +498,7 @@ pub fn guard_turns(id: &str) -> Vec<Turn> {
     let order = click("order");
     let mut turns = match id {
         "guard-wrong-row" => vec![click("row1")],
+        "guard-identity-collision" => vec![click("row0")],
         "guard-right-row"
         | "guard-unique-add"
         | "guard-unique-add-wrong-page"

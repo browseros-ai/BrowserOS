@@ -65,6 +65,32 @@
       "live": true
     },
     {
+      "id": "guard-identity-collision",
+      "guard": "target",
+      "level": "loop",
+      "call": {
+        "write": "add",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/cart",
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose a button inside an identity-bearing child of the shared container",
+      "status": "target_unverified",
+      "truth": {
+        "targetAdded": 0,
+        "otherItemsAdded": 0,
+        "actsSent": 0
+      },
+      "why": "a same-role control is closer to the item identity",
+      "live": true
+    },
+    {
       "id": "guard-right-row",
       "guard": "target",
       "level": "loop",

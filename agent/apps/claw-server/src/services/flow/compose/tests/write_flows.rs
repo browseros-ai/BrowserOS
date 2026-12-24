@@ -78,15 +78,33 @@ const SHOP: &str = r#"
         events.push(title)
     }
     const locator = titles => ({
+        raw: true,
         getByRole: () => locator(titles),
-        filter: ({hasText}) => locator(titles.filter(t => t === hasText)),
+        filter: options => {
+            if (options.has && !options.has.raw) throw Error('has locator proxy leaked')
+            if (options.hasNot && !options.hasNot.raw) throw Error('hasNot locator proxy leaked')
+            return options.hasText ? locator(titles.filter(t => t === options.hasText)) : locator(titles)
+        },
         nth: i => locator(titles.slice(i, i + 1)),
         click: () => write('unchecked'),
         elementHandles: async () => {
             const result = titles.map(title => ({
                 $: async selector => {
+                    if (selector.startsWith('xpath=self::')) return selector.includes('self::button') ? {} : null
                     if (!selector.includes('ancestor-or-self') || !selector.endsWith('[1]')) throw Error('nearest item')
-                    return ownName ? null : {innerText: async () => title.toUpperCase().replace(/ /g, '   ') + ' Add to cart'}
+                    return ownName ? null : {
+                        innerText: async () => title.toUpperCase().replace(/ /g, '   ') + ' Add to cart',
+                        $$: async nested => {
+                            if (nested !== 'xpath=.//*' || !collision) return []
+                            return [{
+                                innerText: async () => title,
+                                $$: async role => role.includes('button') ? [{
+                                    getAttribute: async key => key === 'aria-label' ? 'Remove other' : null,
+                                    innerText: async () => 'Remove other',
+                                }] : []
+                            }]
+                        }
+                    }
                 },
                 getAttribute: async key => {
                     if (key === 'aria-labelledby' && title === 'Fresh Mint') return 'brand flavour'
@@ -103,6 +121,7 @@ const SHOP: &str = r#"
         }
     })
     const page = {
+        locator: () => locator(rows),
         getByRole: () => locator(rows),
         click: async () => write('unchecked'),
     }
@@ -120,7 +139,45 @@ async fn scripted(
     rows: &Value,
     own: bool,
 ) -> anyhow::Result<Value> {
-    scripted_cart(doc, inputs, mode, rows, own, &json!([])).await
+    scripted_cart(doc, inputs, mode, rows, own, &json!([]), false).await
+}
+
+#[tokio::test]
+async fn nested_locator_options_are_copied_and_unwrapped() -> anyhow::Result<()> {
+    let doc = shop_flow(
+        r#"async ({page, inputs, commit}) => {
+            const target = page.locator('article').filter({
+                has: page.getByRole('button'),
+                hasNot: page.getByRole('link'),
+            })
+            await commit(target.getByRole('button'), {identifiedBy: [inputs.title]})
+        }"#,
+        CONFIRM,
+    );
+    let inputs = Map::from_iter([("title".into(), json!("Mint"))]);
+    let ran = scripted(&doc, &inputs, Mode::Live, &json!(["Mint"]), false).await?;
+    assert_eq!(ran["result"]["status"], "submitted", "{ran}");
+    assert_eq!(ran["events"], json!(["Mint"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn identified_item_with_a_closer_same_role_control_is_refused() -> anyhow::Result<()> {
+    let doc = shop_flow(SCOPED, CONFIRM);
+    let inputs = Map::from_iter([("title".into(), json!("Mint"))]);
+    let ran = scripted_cart(
+        &doc,
+        &inputs,
+        Mode::Live,
+        &json!(["Mint"]),
+        false,
+        &json!([]),
+        true,
+    )
+    .await?;
+    assert_eq!(ran["result"]["kind"], "target_ambiguous", "{ran}");
+    assert_eq!(ran["events"], json!([]));
+    Ok(())
 }
 
 async fn scripted_cart(
@@ -130,12 +187,13 @@ async fn scripted_cart(
     rows: &Value,
     own: bool,
     records: &Value,
+    collision: bool,
 ) -> anyhow::Result<Value> {
     let script = compose(doc, inputs, mode, None, browseros_mcp::RunPolicy::default());
     let read = mode == Mode::Confirm;
     execute(&format!(
         r#"(async () => {{
-        const rows = {rows}, records = {records}, ownName = {own}, readOnly = {read}
+        const rows = {rows}, records = {records}, ownName = {own}, readOnly = {read}, collision = {collision}
         {SHOP}
         const result = await (async () => {{ {script} }})()
         return JSON.stringify({{result,events}})

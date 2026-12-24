@@ -71,8 +71,12 @@ async function _runPlaywrightFlow(
 
   // evaluate() is itself a write under the SDK barrier. Use only handle reads
   // here, so verification inspects exactly the node a live run would click.
+  async function itemHandle(element) {
+    return element.$(itemSelector)
+  }
+
   async function itemText(element) {
-    const item = await element.$(itemSelector)
+    const item = await itemHandle(element)
     if (item) return item.innerText()
     if (await element.getAttribute('aria-labelledby')) {
       const labels = await element.$$('xpath=id(@aria-labelledby)')
@@ -92,6 +96,61 @@ async function _runPlaywrightFlow(
       (await element.getAttribute('title')) ||
       ''
     )
+  }
+
+  async function hasCloserIdentityControl(element, item, identity) {
+    const role = await element.getAttribute('role')
+    const selectors = {
+      button: 'button,[role="button"],input[type="button"],input[type="submit"],input[type="reset"]',
+      link: 'a[href],[role="link"]',
+      checkbox: 'input[type="checkbox"],[role="checkbox"]',
+      radio: 'input[type="radio"],[role="radio"]',
+      textbox: 'textarea,input:not([type]),input[type="text"],[role="textbox"]',
+      combobox: 'select,[role="combobox"]',
+    }
+    let selector = role && (selectors[role] || `[role="${role}"]`)
+    if (!selector) {
+      const selfSelectors = {
+        button: 'xpath=self::*[self::button or self::input[@type="button" or @type="submit" or @type="reset"]]',
+        link: 'xpath=self::*[self::a[@href] or self::area[@href]]',
+        checkbox: 'xpath=self::*[self::input[@type="checkbox"]]',
+        radio: 'xpath=self::*[self::input[@type="radio"]]',
+        textbox: 'xpath=self::*[self::textarea or self::input[not(@type) or @type="text"]]',
+        combobox: 'xpath=self::*[self::select]',
+      }
+      for (const [candidateRole, candidateSelector] of Object.entries(selfSelectors)) {
+        if (await element.$(candidateSelector)) {
+          selector = selectors[candidateRole]
+          break
+        }
+      }
+    }
+    if (!selector) return false
+    const selectedName = normalize(
+      (await element.getAttribute('aria-label')) ||
+        (await element.innerText()) ||
+        (await element.getAttribute('value')) ||
+        '',
+    )
+    for (const candidate of await item.$$('xpath=.//*')) {
+      const text = normalize((await candidate.innerText().catch(() => '')) || '')
+      if (!identity.every((part) => text.includes(part))) continue
+      const controls = await candidate.$$(selector)
+      if (!controls.length) continue
+      // Ignore a descendant wrapper around the selected control itself.
+      const wrapsSelected = await Promise.all(
+        controls.map(async (control) =>
+          normalize(
+            (await control.getAttribute('aria-label')) ||
+              (await control.innerText()) ||
+              (await control.getAttribute('value')) ||
+              '',
+          ) === selectedName,
+        ),
+      ).then((sameName) => sameName.some(Boolean))
+      if (!wrapsSelected) return true
+    }
+    return false
   }
 
   // The author chooses a locator. Only the runner gets the underlying handle
@@ -147,10 +206,25 @@ async function _runPlaywrightFlow(
           if (String(key).startsWith('_')) return invalid
           if (typeof value[key] !== 'function') return selection(value[key])
           if (selectors.has(key))
-            return (...args) =>
-              selection(
-                value[key](...args.map((arg) => targets.get(arg) ?? arg)),
-              )
+            return (...args) => {
+              const mapped = args.map((arg) => targets.get(arg) ?? arg)
+              // Locator options are data, but `has` and `hasNot` contain
+              // locators too. Copy just that object and unwrap those two
+              // one level deep; never hand the author's proxy to the SDK.
+              const options = mapped[1]
+              if (options && typeof options === 'object') {
+                const copy = { ...options }
+                for (const nested of ['has', 'hasNot']) {
+                  if (copy[nested] !== undefined) {
+                    const raw = targets.get(copy[nested])
+                    if (!raw) return invalid()
+                    copy[nested] = raw
+                  }
+                }
+                mapped[1] = copy
+              }
+              return selection(value[key](...mapped))
+            }
           if (reads.has(key)) return (...args) => value[key](...args)
           return invalid
         },
@@ -210,6 +284,11 @@ async function _runPlaywrightFlow(
     if (!identity.every((part) => text.includes(part)))
       handBack('target_mismatch', {
         message: 'The item containing the control does not match identifiedBy.',
+      })
+    const item = await itemHandle(element)
+    if (item && (await hasCloserIdentityControl(element, item, identity)))
+      handBack('target_ambiguous', {
+        message: 'Another control of the same role is closer to identifiedBy.',
       })
     if (Date.now() >= deadline) handBack('time_cap')
     if (live) committed = 'unknown'

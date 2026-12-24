@@ -185,7 +185,7 @@ async fn every_loop_guard() {
         evidence(&shop, &result, reply);
         count += 1;
     }
-    assert_eq!((count, positive), (38, 12));
+    assert_eq!((count, positive), (39, 12));
 }
 
 #[tokio::test]

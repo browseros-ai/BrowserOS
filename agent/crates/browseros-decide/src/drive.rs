@@ -134,6 +134,15 @@ pub struct Form {
 pub struct Item {
     pub text: String,
     pub lists: Vec<Vec<String>>,
+    #[serde(default)]
+    pub candidates: Vec<IdentityCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityCandidate {
+    pub text: String,
+    pub role: String,
 }
 
 /// The browser, as one decision needs it.

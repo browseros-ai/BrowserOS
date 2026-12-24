@@ -89,6 +89,7 @@ async fn invoke(
             outcome.writes,
             PageReads::default(),
             outcome.confirmed_by.as_deref(),
+            outcome.observed_by.as_deref(),
         ),
         Err(reply) => reply,
     };
