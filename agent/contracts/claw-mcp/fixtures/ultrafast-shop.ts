@@ -25,7 +25,7 @@ import { items } from './write-safety-cases.json'
 
 export type { ShopLayout, ShopState } from './ultrafast-shop-state'
 
-export interface UltrafastShop {
+export interface UltrafastShop extends AsyncDisposable {
   origin: string
   url(path: string): string
   state: ShopState
@@ -387,6 +387,9 @@ export async function startUltrafastShop(
     reset() {
       writeRequests = 0
       state = freshState()
+    },
+    async [Symbol.asyncDispose]() {
+      await this.stop()
     },
     async stop() {
       await server.stop(true)

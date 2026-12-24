@@ -415,3 +415,23 @@ for (const scenario of cases) {
     )
   }
 }
+
+for (const stage of ['startup', 'shutdown']) {
+  test(`shop releases its port on server ${stage} failure`, async () => {
+    let port = 0
+    const run = async () => {
+      await using shop = await startUltrafastShop()
+      port = Number(new URL(shop.origin).port)
+      if (stage === 'startup') throw new Error('startup')
+      try {
+        expect((await fetch(shop.url('/checkout'))).ok).toBe(true)
+      } finally {
+        await Promise.reject(new Error('shutdown'))
+      }
+    }
+    await expect(run()).rejects.toThrow(stage)
+    expect(port).toBeGreaterThan(0)
+    await using replacement = await startUltrafastShop({ port })
+    expect(Number(new URL(replacement.origin).port)).toBe(port)
+  })
+}

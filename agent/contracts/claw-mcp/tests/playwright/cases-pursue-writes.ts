@@ -25,7 +25,7 @@ export const pursueWriteCase = (id: string): ContractCase => ({
     const add = id === 'guard-wrong-row'
     const setup = guard?.setup
     await using decisions = shopDecisions(add)
-    const shop = await startUltrafastShop()
+    await using shop = await startUltrafastShop()
     const server = await startPursueServer(ctx.browser.cdpPort, decisions.port)
     const sessions: McpSession[] = []
     try {
@@ -132,7 +132,6 @@ export const pursueWriteCase = (id: string): ContractCase => ({
     } finally {
       await Promise.allSettled(sessions.map((session) => session.close()))
       await server.stop()
-      await shop.stop()
     }
   },
 })
