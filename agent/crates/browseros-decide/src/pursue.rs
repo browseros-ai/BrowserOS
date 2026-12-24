@@ -986,6 +986,7 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
         if proof_act {
             pending = Some(tokio::time::Instant::now() + guard.budget);
         }
+        let mut stalled = None;
         if changed {
             run.unchanged = 0;
             // A control was set aside because the move was not worth making on
@@ -1017,14 +1018,7 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
             } else {
                 run.circling += 1;
                 if run.circling >= crate::run::CIRCLING_LIMIT {
-                    return end(
-                        &run,
-                        Status::Stalled(Stuck::GoingInCircles),
-                        after.or(Some(view)),
-                        &space,
-                        trail,
-                        goal_met,
-                    );
+                    stalled = Some(Stuck::GoingInCircles);
                 }
             }
         } else {
@@ -1036,17 +1030,20 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
             if run.retire_last() {
                 run.unchanged = 0;
             } else if run.unchanged >= STALL_LIMIT {
-                return end(
-                    &run,
-                    Status::Stalled(Stuck::NothingChanged),
-                    after.or(Some(view)),
-                    &space,
-                    trail,
-                    goal_met,
-                );
+                stalled = Some(Stuck::NothingChanged);
             }
         }
         last = after.or(Some(view));
+        if let Some(reason) = stalled {
+            // A loop limit stops new decisions, but the last input can still
+            // settle within its original evidence window.
+            if let Some(until) = pending
+                && let Some(line) = guard.poll(driver, until).await
+            {
+                return confirmed(&run, last, &space, trail, goal_met, line);
+            }
+            return end(&run, Status::Stalled(reason), last, &space, trail, goal_met);
+        }
     }
 }
 

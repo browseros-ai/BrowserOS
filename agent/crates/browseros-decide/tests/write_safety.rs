@@ -524,3 +524,43 @@ async fn definitive_not_sent_clears_reservation_and_reports_new_record_as_observ
         Some(baseline.as_slice())
     );
 }
+
+#[tokio::test]
+async fn last_step_in_a_loop_drains_confirmation_without_sending_again() {
+    for delivers in [true, false] {
+        let mut shop = shop_order();
+        shop.delay = Duration::from_millis(40);
+        if !delivers {
+            shop.behaviour = "toast_only".into();
+        }
+        let mut run = Run::new("place the order", Default::default());
+        // The shop moves from fingerprint 1 to 2 on this click. Both
+        // positions have already been visited on earlier laps.
+        run.standing_somewhere_new(2);
+        run.circling = browseros_decide::run::CIRCLING_LIMIT - 1;
+        run.closest = 1.0;
+        let journal = JournalSpy::default();
+        let outcome = advance_verified(
+            &Script(vec![click("order")].into()),
+            &shop,
+            None::<&NoWriter>,
+            run,
+            proof_order(),
+            CONFIRM_BUDGET / SPEED,
+            &journal,
+        )
+        .await;
+        assert_eq!(shop.truth()["actsSent"], 1);
+        assert_eq!(journal.begins.get(), 1);
+        assert_eq!(journal.not_sent.get(), 0);
+        if delivers {
+            let line = format!("Order #2: {TARGET}");
+            assert_eq!(outcome.confirmed_by.as_deref(), Some(line.as_str()));
+            assert_eq!(shop.truth()["newOrders"], 1);
+        } else {
+            assert_eq!(outcome.status.as_str(), "going_in_circles");
+            assert!(outcome.confirmed_by.is_none());
+            assert_eq!(shop.truth()["newOrders"], 0);
+        }
+    }
+}
