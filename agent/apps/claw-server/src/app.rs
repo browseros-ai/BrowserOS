@@ -354,7 +354,7 @@ impl AppState {
         let takeovers = register_takeovers(&sessions, help.clone());
         let page_hold = PageHoldService::new(
             config.behavior.working_overlay,
-            Some(takeovers),
+            takeovers,
             agent_settings.clone(),
             sessions.clone(),
             browser.clone(),

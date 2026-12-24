@@ -1355,7 +1355,7 @@ mod tests {
     async fn targeted_successors_and_old_aliases_keep_latest_intent_after_restart()
     -> anyhow::Result<()> {
         use crate::api::mcp::test_support::ProfileConnection;
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let (_, old) = service
             .resolve_modern_session(None, None, None)
@@ -1408,7 +1408,7 @@ mod tests {
     #[tokio::test]
     async fn targeted_stop_refuses_every_alias_after_restart() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::ProfileConnection;
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let (_, old) = service
             .resolve_modern_session(None, None, None)
@@ -1452,7 +1452,7 @@ mod tests {
     async fn legacy_idle_successor_inherits_target_but_stop_starts_a_separate_task()
     -> anyhow::Result<()> {
         use crate::api::mcp::test_support::ProfileConnection;
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let transport = SessionId::new("synthetic-legacy-transport");
         let first = service
@@ -1522,7 +1522,7 @@ mod tests {
         // rmcp turns a None subscription filter into JSON-RPC -32601 for subscriptions/listen,
         // which its streamable-http transport maps to a 404 that kills the connection. Accepting
         // the capability-supported subset opens the stream instead.
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let requested = SubscriptionFilter::builder().tools_list_changed().build();
         let accepted = service.accepted_subscription_filter(&requested);
@@ -1564,7 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn modern_session_reuses_returned_handles_and_never_honors_client_ids()
     -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         let (first, minted) = service
@@ -1605,7 +1605,7 @@ mod tests {
     #[tokio::test]
     async fn minting_retries_live_retired_reserved_and_persisted_handle_collisions()
     -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         for value in ["00000001", "00000002"] {
             service
@@ -1648,7 +1648,7 @@ mod tests {
     #[tokio::test]
     async fn minting_repeated_collisions_fails_without_reusing_a_live_session() -> anyhow::Result<()>
     {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let before = call.state.sessions.count().await;
         let result = service
@@ -1661,7 +1661,7 @@ mod tests {
 
     #[tokio::test]
     async fn modern_calls_still_accept_existing_full_uuid_handles() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let legacy = SessionId::new("11111111-2222-4333-8444-555555555555");
         let original = service
@@ -1682,7 +1682,7 @@ mod tests {
     /// such call minted a session of its own, so one question became a burst.
     #[tokio::test]
     async fn a_stopped_handle_refuses_instead_of_minting() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let (_, handle) = service
@@ -1713,7 +1713,7 @@ mod tests {
     /// produce the burst by persistence alone.
     #[tokio::test]
     async fn a_stopped_handle_refuses_every_time_it_is_presented() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let (_, handle) = service
@@ -1742,7 +1742,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_handle_yields_one_successor_however_often_it_is_resent() -> anyhow::Result<()>
     {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let (_, handle) = service
@@ -1777,7 +1777,7 @@ mod tests {
     /// moves from sequential to concurrent.
     #[tokio::test]
     async fn concurrent_calls_on_one_closed_handle_converge() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = std::sync::Arc::new(ClawMcpService::new(call.state.clone()));
 
         let (_, handle) = service
@@ -1849,7 +1849,7 @@ mod tests {
     #[tokio::test]
     async fn a_handle_this_server_never_minted_still_resolves_to_one_session() -> anyhow::Result<()>
     {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let before = call.state.sessions.count().await;
 
@@ -1882,7 +1882,7 @@ mod tests {
     /// guesses which session a caller meant, which is what keeps this deterministic.
     #[tokio::test]
     async fn no_handle_at_all_starts_something_new_every_time() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let mut minted = std::collections::BTreeSet::new();
@@ -1918,7 +1918,7 @@ mod tests {
     /// reconnects.
     #[tokio::test]
     async fn a_legacy_connection_recovers_after_its_session_is_stopped() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let transport = SessionId::new("mcp-transport-abc");
 
@@ -1961,7 +1961,7 @@ mod tests {
 
     #[tokio::test]
     async fn modern_session_adopts_the_inline_client_name() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         // A stateless client that sends inline clientInfo is named after it, so its
@@ -2123,7 +2123,7 @@ mod tests {
 
     #[tokio::test]
     async fn declared_identity_and_reported_product_remain_distinct() -> anyhow::Result<()> {
-        let call = pipeline_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         let (declared, _) = service
@@ -2262,8 +2262,7 @@ mod tests {
     #[tokio::test]
     async fn a_connected_agent_hears_when_ultrafast_skills_turn_on() -> anyhow::Result<()> {
         use tokio::io::AsyncBufReadExt;
-        let call =
-            crate::api::mcp::test_support::desktop_playwright_call("tabs", json!({})).await?;
+        let call = crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
         let state = call.state.clone();
         let (client, transport) = tokio::io::duplex(64 * 1024);
         let running =
@@ -2304,8 +2303,7 @@ mod tests {
     #[tokio::test]
     async fn a_skill_from_a_task_is_nudged_until_its_flow_verifies() -> anyhow::Result<()> {
         use crate::services::skills::{CreateSkill, FromTask, SkillOrigin};
-        let call =
-            crate::api::mcp::test_support::desktop_playwright_call("tabs", json!({})).await?;
+        let call = crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
         let state = call.state.clone();
         state.ultrafast.set(true);
         let service = ClawMcpService::new(state.clone());

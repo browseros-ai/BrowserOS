@@ -6,7 +6,7 @@ use std::time::Duration;
 async fn image_retrieval_accepts_four_mib_and_keeps_larger_parts_readable_as_chunks()
 -> anyhow::Result<()> {
     use base64::Engine;
-    use browseros_mcp::{ToolExecution, execute_tool};
+    use browseros_mcp::tools::read_output::read;
     let directory = tempfile::tempdir()?;
     let store = OutputStore::new(directory.path().join("outputs"), "session");
     for size in [3 * 1024 * 1024, 4 * 1024 * 1024, 4 * 1024 * 1024 + 1] {
@@ -18,12 +18,7 @@ async fn image_retrieval_accepts_four_mib_and_keeps_larger_parts_readable_as_chu
             .finish(&json!({"done":true}))
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing image output"))?;
-        let result = execute_tool(
-            &browseros_mcp::tools::read_output::definition(),
-            json!({"outputId": output.id, "part":"capture.png"}),
-            ToolExecution::Outputs(&store),
-        )
-        .await;
+        let result = read(json!({"outputId": output.id, "part":"capture.png"}), &store).await;
         if size <= 4 * 1024 * 1024 {
             let result = result.map_err(|error| anyhow::anyhow!(error.to_string()))?;
             let image = result
@@ -37,10 +32,9 @@ async fn image_retrieval_accepts_four_mib_and_keeps_larger_parts_readable_as_chu
                 result.is_err(),
                 "oversized image should require chunked retrieval"
             );
-            let chunk = execute_tool(
-                &browseros_mcp::tools::read_output::definition(),
+            let chunk = read(
                 json!({"outputId": output.id, "part":"capture.png", "encoding":"base64", "limit":1024}),
-                ToolExecution::Outputs(&store),
+                &store,
             ).await.map_err(|error| anyhow::anyhow!(error.to_string()))?;
             let value = chunk
                 .structured_content
@@ -449,9 +443,8 @@ async fn retention_preserves_unrelated_mount_directories_and_rejects_relative_ro
 }
 
 #[tokio::test]
-async fn output_tool_runs_without_browser_dependencies_and_supports_content_only_clients()
--> anyhow::Result<()> {
-    use browseros_mcp::{ToolExecution, execute_tool};
+async fn output_reader_supports_content_only_clients() -> anyhow::Result<()> {
+    use browseros_mcp::tools::read_output::read;
     let directory = tempfile::tempdir()?;
     let store = OutputStore::new(directory.path().join("outputs"), "session");
     store
@@ -461,10 +454,9 @@ async fn output_tool_runs_without_browser_dependencies_and_supports_content_only
         .finish(&json!({"ok":true}))
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing output"))?;
-    let result = execute_tool(
-        &browseros_mcp::tools::read_output::definition(),
+    let result = read(
         json!({"outputId": output.id, "part":"document.txt", "limit":8}),
-        ToolExecution::Outputs(&store),
+        &store,
     )
     .await
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -482,10 +474,9 @@ async fn output_tool_runs_without_browser_dependencies_and_supports_content_only
     )?;
     assert_eq!(metadata["nextOffset"], 6);
     assert!(text.text.contains("hello "));
-    let binary = execute_tool(
-        &browseros_mcp::tools::read_output::definition(),
+    let binary = read(
         json!({"outputId": output.id,"part":"document.txt","encoding":"base64","limit":8}),
-        ToolExecution::Outputs(&store),
+        &store,
     )
     .await
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -502,14 +493,5 @@ async fn output_tool_runs_without_browser_dependencies_and_supports_content_only
             .ok_or_else(|| anyhow::anyhow!("missing binary metadata"))?
     );
     assert_eq!(displayed["data"], "aGVsbG8g8J8=");
-    assert!(matches!(
-        execute_tool(
-            &browseros_mcp::tools::snapshot::definition(),
-            json!({"page":1}),
-            ToolExecution::Outputs(&store)
-        )
-        .await,
-        Err(browseros_mcp::framework::ToolError::BrowserRequired)
-    ));
     Ok(())
 }

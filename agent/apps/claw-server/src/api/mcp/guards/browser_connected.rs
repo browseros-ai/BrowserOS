@@ -9,7 +9,7 @@ use tracing::warn;
 /// to give the same answer. Both defer to one helper for that reason.
 pub fn guard(call: &ToolCall) -> BoxFuture<'_, Option<ToolResult>> {
     Box::pin(async move {
-        if call.browser_session.is_some() || !call.tool().requires_browser() {
+        if call.browser_session.is_some() {
             return None;
         }
         let down_for = call.state.browser.link_status().await.down_for;
@@ -51,7 +51,7 @@ mod tests {
     #[tokio::test]
     async fn a_link_that_never_connected_says_retry_and_may_mention_starting() -> anyhow::Result<()>
     {
-        let call = crate::api::mcp::test_support::pipeline_call("tabs", json!({})).await?;
+        let call = crate::api::mcp::test_support::pipeline_call("navigate", json!({})).await?;
         let result = guard(&call)
             .await
             .unwrap_or_else(|| ToolResult::error("the guard must reject without a session"));

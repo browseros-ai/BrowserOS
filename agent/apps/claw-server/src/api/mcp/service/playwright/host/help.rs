@@ -100,7 +100,7 @@ async fn human_help_translates_native_tab_ids_and_returns_them_after_resolution(
 /// note and clears the entry so the agent resumes exactly once.
 #[tokio::test]
 async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state.clone());
     let started = service
         .ensure_session_started(SessionId::new("mcp-help-resolved"))

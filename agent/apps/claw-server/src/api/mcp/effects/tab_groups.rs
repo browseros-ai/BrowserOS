@@ -1,10 +1,7 @@
 use crate::{
     api::mcp::{
-        dispatch::{
-            CreatedPageCapture, ToolCall, ToolEffect, ToolEffectContext, ToolIdentity,
-            result_page_id,
-        },
-        naming::{desired_group_title, is_session_group_candidate, session_group_title},
+        dispatch::{ToolCall, ToolEffect, ToolEffectContext, ToolIdentity},
+        naming::{desired_group_title, session_group_title},
         timeouts::TAB_GROUP_OPERATION,
     },
     ids::ConvoId,
@@ -32,144 +29,25 @@ use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-/// Whether this server groups pages the agent did not place itself.
-///
-/// Explicit grouping is enforced here, at the two entry points every server-made group comes
-/// through: this effect (every dispatched call) and
-/// [`run_tab_group_work`], which the script hook also spawns. Nothing else records a session
-/// group, so with both closed the session never has one, and the rest falls away on its own:
-/// core gets no default group to open pages into, renames have no group to retitle, and
-/// retention has nothing to collapse or close. An agent's own `groupId` placement is core's
-/// and still works.
-fn groups_automatically(call: &ToolCall) -> bool {
-    call.state.config.behavior.tab_grouping.is_automatic()
-}
-
-/// Creates or joins the durable tab group for a successful `tabs new` call.
+/// Pursue moves use an existing page. Refresh its group without delaying
+/// the action. The SDK passes newly claimed pages directly to run_tab_group_work.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
     Box::pin(async move {
-        if context.result.is_error || !groups_automatically(context.call) {
-            return Ok(None);
+        if !context.result.is_error
+            && context
+                .call
+                .state
+                .config
+                .behavior
+                .tab_grouping
+                .is_automatic()
+            && context.call.identity.is_some()
+            && context.call.browser_session.is_some()
+        {
+            drop(spawn_tab_group_work(context.call.clone(), None));
         }
-        if context.call.identity.is_none() || context.call.browser_session.is_none() {
-            return Ok(None);
-        }
-        let created = if context.call.flags.new_page {
-            match result_page_id(context.result) {
-                Some(page_id) => created_page(context.call, page_id).await,
-                None => None,
-            }
-        } else {
-            None
-        };
-        // Computed before the group work is spawned, because that work creates this
-        // session's own group and the listing would then report it as a candidate
-        // the agent should consider reusing.
-        let notice = own_group_candidates_notice(&context).await;
-        // Detach browser-group synchronization so cosmetic/durable grouping cannot
-        // delay the tool response. Failed creation capture skips all group writes;
-        // existing-page calls can still synchronize their already captured view.
-        if !context.call.flags.new_page || created.is_some() {
-            drop(spawn_tab_group_work(context.call.clone(), created));
-        }
-        Ok(notice.map(|notice| append_notice(context.result, notice)))
+        Ok(None)
     })
-}
-
-/// Names the open groups already titled for this client, on the one call that is
-/// about to start another one.
-///
-/// The instructions and the tool descriptions both tell an agent to reuse its
-/// group, and a live client skipped them anyway and opened a duplicate for a task
-/// it already had a group for. Those texts are read before the work starts and
-/// ask the agent to carry an id across the interruption that just made it forget;
-/// this arrives in the result of the call that makes the mistake, with the ids in
-/// hand, so recovering needs no memory of the earlier session at all.
-///
-/// Only a note. Nothing is refused and nothing is reassigned: the agent asked for
-/// a new page and gets one, in a new group, exactly as before.
-async fn own_group_candidates_notice(context: &ToolEffectContext<'_>) -> Option<String> {
-    if !context.call.flags.new_page {
-        return None;
-    }
-    // A session that already has a group is mid-task, not reconnecting, and one
-    // that named a group is already doing the thing this note would ask for.
-    if context.call.default_tab_group_id.is_some() {
-        return None;
-    }
-    if context
-        .call
-        .raw_args
-        .get("groupId")
-        .and_then(Value::as_str)
-        .is_some_and(|group| !group.trim().is_empty())
-    {
-        return None;
-    }
-    let identity = context.call.identity.as_ref()?;
-    let browser = context.call.view.as_ref()?;
-    let candidates = open_groups(browser, context.call.output_files.clone())
-        .await?
-        .into_iter()
-        .filter(|(_, title)| is_session_group_candidate(&identity.session, title))
-        .map(|(group_id, title)| format!("{title} (id {group_id})"))
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "note: a new tab group is being started for this session. These open groups have a matching client prefix and may be \
-         earlier tasks: {}. If you are \
-         continuing one of them, pass its id as groupId on tabs action=\"new\" and your pages go \
-         there instead. Existing tabs keep their actual ownership; a known group also recovers its task binding.",
-        candidates.join("; ")
-    ))
-}
-
-/// Every open group as `(id, title)`, or `None` when the listing cannot be read.
-///
-/// Silent on failure on purpose: a note that names no groups, or invents the
-/// absence of them, is worse than no note.
-async fn open_groups(
-    browser: &BrowserView,
-    output_files: OutputFileAccess,
-) -> Option<Vec<(String, String)>> {
-    let result = dispatch_tab_groups(
-        cached_tab_groups_tool(),
-        browser,
-        CancellationToken::new(),
-        output_files,
-        json!({ "action": "list" }),
-    )
-    .await
-    .ok()?;
-    Some(
-        result
-            .structured_content
-            .as_ref()?
-            .get("groups")?
-            .as_array()?
-            .iter()
-            .filter_map(|group| {
-                Some((
-                    group.get("groupId").and_then(Value::as_str)?.to_string(),
-                    group
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                ))
-            })
-            .collect(),
-    )
-}
-
-/// Adds the note as an extra text block, leaving the original content untouched so
-/// a caller parsing the first block is unaffected.
-fn append_notice(result: &ToolResult, notice: String) -> ToolResult {
-    let mut annotated = result.clone();
-    annotated.content.push(ContentBlock::text(notice));
-    annotated
 }
 
 /// Actual creation destination recorded before the asynchronous grouping handoff.
@@ -179,46 +57,13 @@ pub struct CreatedPage {
     pub window_id: Option<WindowId>,
 }
 
-pub(crate) async fn created_page(call: &ToolCall, page_id: u32) -> Option<CreatedPage> {
-    // The shared registry can reconcile another incarnation while ownership or
-    // response work awaits. Core validates this candidate against the creating
-    // view's immutable receipt; the registry alone cannot prove creation identity.
-    let info = call
-        .browser_session
-        .as_ref()?
-        .pages
-        .get_info(PageId(page_id))
-        .await?;
-    // Derive before any detached work: capturing at callback entry would adopt a
-    // reconnect's epoch for an unbound call. Core carries this expectation through
-    // awaited admission and the final transport publication for every group write.
-    let view = call.view.as_ref()?.with_expected_created_page(&info).ok()?;
-    let pinned_window = view.binding().and_then(pinned_window);
-    let created = CreatedPage {
-        page_id,
-        window_id: info.window_id,
-    };
-    call.created_page_snapshots.lock().await.insert(
-        page_id,
-        CreatedPageCapture {
-            page: info,
-            view,
-            pinned_window,
-        },
-    );
-    Some(created)
-}
-
 fn spawn_tab_group_work(call: ToolCall, created: Option<CreatedPage>) -> JoinHandle<()> {
     tokio::spawn(run_tab_group_work(call, created))
 }
 
-/// Ensures the calling agent's tab group exists and, when `page_id` is set,
-/// places that page in it. Shared by the tab-groups effect and the code-mode
-/// script hook so a page a script opens joins the agent's group the same way a
-/// `tabs new` page does.
+/// Update the session group or place a newly claimed SDK page in it.
 pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPage>) {
-    if !groups_automatically(&call) {
+    if !call.state.config.behavior.tab_grouping.is_automatic() {
         return;
     }
     let (Some(identity), Some(browser)) = (call.identity.as_ref(), call.view.as_ref()) else {
@@ -290,75 +135,6 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
     let Some(CreatedPage { page_id, .. }) = created else {
         return;
     };
-    // Named groups are placement/correlation, not an ownership claim. Reusing
-    // a user's or another task's group must leave its existing tabs and cleanup
-    // responsibilities with their actual owner.
-    let named_group = call
-        .raw_args
-        .get("groupId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|group| !group.is_empty())
-        .map(str::to_string);
-    let named_requested = named_group.is_some();
-    if let Some(requested) = named_group
-        && group_pages_if_open(browser, &requested, call.output_files.clone())
-            .await
-            .is_some()
-    {
-        let borrowed = !call
-            .state
-            .targets
-            .owns_group(&call.session_id, &requested)
-            .await;
-        ownership
-            .update_group(&identity.ownership_key, |group| {
-                group.group_ref = Some(requested);
-                group.borrowed = borrowed;
-                group.window_id = created.and_then(|page| page.window_id);
-            })
-            .await;
-        ensure_agent_tab_group_unlocked(
-            &call,
-            tab_groups,
-            browser,
-            &ownership,
-            &operation_cancel,
-            page_id,
-        )
-        .await;
-        return;
-    }
-    // A named group that is not open falls through as though none had been
-    // named, straight to the session's own group. Letting it reach the
-    // reconciliation below cleared the session's working reference, because the
-    // page had landed outside it, and a second group with the same title was
-    // then minted for one task.
-    if named_requested {
-        ensure_agent_tab_group_unlocked(
-            &call,
-            tab_groups,
-            browser,
-            &ownership,
-            &operation_cancel,
-            page_id,
-        )
-        .await;
-        return;
-    }
-    if let Some(default_group_id) = &call.default_tab_group_id {
-        let page_group_id = browser
-            .page(PageId(page_id))
-            .await
-            .ok()
-            .and_then(|page| page.group_id);
-        if page_group_id.as_ref() == Some(default_group_id) {
-            return;
-        }
-        ownership
-            .set_tab_group_ref(identity.ownership_key.clone(), None)
-            .await;
-    }
     ensure_agent_tab_group_unlocked(
         &call,
         tab_groups,
@@ -658,55 +434,6 @@ async fn ensure_captured_tab_group(
             }
         }
     }
-}
-
-/// The pages in a named tab group, or `None` only when the listing says that
-/// group is not there.
-///
-/// A listing that fails or cannot be parsed answers with an empty page list
-/// rather than `None`, so the named group is still adopted and nothing is
-/// claimed. Collapsing those two cases would let a timeout look exactly like a
-/// closed group and silently route the page somewhere else, splitting one task
-/// across two groups because of a transient error.
-async fn group_pages_if_open(
-    browser: &BrowserView,
-    group_id: &str,
-    output_files: OutputFileAccess,
-) -> Option<Vec<u32>> {
-    let Ok(result) = dispatch_tab_groups(
-        cached_tab_groups_tool(),
-        browser,
-        CancellationToken::new(),
-        output_files,
-        json!({ "action": "list" }),
-    )
-    .await
-    else {
-        return Some(Vec::new());
-    };
-    let Some(groups) = result
-        .structured_content
-        .as_ref()
-        .and_then(|value| value.get("groups"))
-        .and_then(Value::as_array)
-    else {
-        return Some(Vec::new());
-    };
-    let group = groups
-        .iter()
-        .find(|group| group.get("groupId").and_then(Value::as_str) == Some(group_id))?
-        .clone();
-    Some(
-        group
-            .get("pageIds")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Value::as_u64)
-            .filter_map(|page| u32::try_from(page).ok())
-            .collect(),
-    )
 }
 
 async fn ensure_agent_tab_group_unlocked(
@@ -1300,7 +1027,7 @@ const _: ToolEffect = apply;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::mcp::test_support::grouped_pipeline_call;
+    use crate::api::mcp::{dispatch::CreatedPageCapture, test_support::grouped_pipeline_call};
     use crate::{
         db::{AuditLog, DATABASE_FILENAME, Database, SessionTabLedger},
         identity::{ClientIdentity, ConversationIdentity},
@@ -1319,6 +1046,36 @@ mod tests {
     };
     use tokio::sync::{Notify, broadcast, mpsc};
 
+    async fn created_page(call: &ToolCall, page_id: u32) -> Option<CreatedPage> {
+        // The shared registry can reconcile another incarnation while ownership or
+        // response work awaits. Core validates this candidate against the creating
+        // view's immutable receipt; the registry alone cannot prove creation identity.
+        let info = call
+            .browser_session
+            .as_ref()?
+            .pages
+            .get_info(PageId(page_id))
+            .await?;
+        // Derive before any detached work: capturing at callback entry would adopt a
+        // reconnect's epoch for an unbound call. Core carries this expectation through
+        // awaited admission and the final transport publication for every group write.
+        let view = call.view.as_ref()?.with_expected_created_page(&info).ok()?;
+        let pinned_window = view.binding().and_then(pinned_window);
+        let created = CreatedPage {
+            page_id,
+            window_id: info.window_id,
+        };
+        call.created_page_snapshots.lock().await.insert(
+            page_id,
+            CreatedPageCapture {
+                page: info,
+                view,
+                pinned_window,
+            },
+        );
+        Some(created)
+    }
+
     #[tokio::test]
     async fn dragged_group_is_detached_from_placement_but_retained_for_cleanup()
     -> anyhow::Result<()> {
@@ -1326,7 +1083,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(
             BrowserView::capture(
@@ -1397,7 +1154,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(
             BrowserView::capture(
@@ -1504,7 +1261,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser, None));
         let created = created_page(&call, 1).await;
@@ -1565,7 +1322,7 @@ mod tests {
                 },
             )
             .await?;
-        let mut call = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(if bound {
             BrowserView::capture(browser, Some(ProfileConnection::binding("eng", 1, 1)), None).await
@@ -1653,113 +1410,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_tabs_creation_receipt_survives_response_handoff() -> anyhow::Result<()> {
-        assert_creation_survives_response_handoff(true).await
-    }
-
-    #[tokio::test]
-    async fn unbound_tabs_creation_receipt_survives_response_handoff() -> anyhow::Result<()> {
-        assert_creation_survives_response_handoff(false).await
-    }
-
-    async fn assert_creation_survives_response_handoff(bound: bool) -> anyhow::Result<()> {
-        use crate::api::mcp::{dispatch::dispatch_tool_call, test_support::ProfileConnection};
-        let native = ProfileConnection::new();
-        let browser = crate::api::mcp::test_support::current_session(native.clone());
-        browser.pages.list().await?;
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({"action":"new", "url":"https://synthetic.test/response-handoff"}),
-        )
-        .await?;
-        call.browser_session = Some(browser.clone());
-        call.view = Some(if bound {
-            BrowserView::capture(
-                browser.clone(),
-                Some(ProfileConnection::binding("eng", 1, 1)),
-                None,
-            )
-            .await
-        } else {
-            BrowserView::unbound(browser.clone(), Some(WindowId(1)))
-        });
-        let identity = call
-            .identity
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
-        let ownership = call.state.sessions.ownership();
-        let operation = ownership
-            .group_operation_lock(&identity.ownership_key)
-            .await;
-        let queued = operation.lock().await;
-        native
-            .pause_response_evaluation
-            .store(true, Ordering::SeqCst);
-        let entered = native.response_evaluation_entered.notified();
-        let work = tokio::spawn(dispatch_tool_call(call.clone()));
-        timeout(Duration::from_secs(3), entered).await?;
-        let original = browser
-            .pages
-            .get_info(PageId(4))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("new page missing at response pause"))?;
-        assert!(call.created_page_snapshots.lock().await.is_empty());
-        // Creation returned through a clone of the admitted view, but response
-        // settling is still awaited. Reconcile the same native tab into a new
-        // target before effects read the shared registry candidate.
-        {
-            let mut tabs = native.tabs.lock().unwrap_or_else(|p| p.into_inner());
-            let tab = tabs
-                .iter_mut()
-                .find(|tab| tab["tabId"] == original.tab_id.0)
-                .ok_or_else(|| anyhow::anyhow!("created tab missing"))?;
-            tab["targetId"] = json!("replacement-before-response-capture");
-        }
-        browser.pages.list().await?;
-        let replaced = browser
-            .pages
-            .get_info(original.page_id.clone())
-            .await
-            .ok_or_else(|| anyhow::anyhow!("reconciled page missing"))?;
-        assert_eq!(replaced.tab_id, original.tab_id);
-        assert_eq!(replaced.window_id, original.window_id);
-        assert_ne!(replaced.target_id, original.target_id);
-        native.response_evaluation_release.notify_one();
-        let result = timeout(Duration::from_secs(3), work).await???;
-        assert_eq!(result.is_error, Some(false));
-        assert!(result.content.iter().any(|block| matches!(block,
-            ContentBlock::Text(text) if text.text.contains("opened page 4"))));
-        tokio::task::yield_now().await;
-        drop(queued);
-        let _finished = operation.lock().await;
-        {
-            let calls = native.calls.lock().unwrap_or_else(|p| p.into_inner());
-            let mutations = calls
-                .iter()
-                .filter(|(method, _)| {
-                    method.contains("TabGroup") && method != "Browser.getTabGroups"
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                mutations.is_empty(),
-                "replacement received tabs group writes: {mutations:?}"
-            );
-        }
-        assert!(
-            call.created_page_snapshots.lock().await.is_empty(),
-            "replacement was adopted after response settling"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn delayed_grouping_refuses_replacement_of_created_page_incarnation() -> anyhow::Result<()>
     {
         use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(
             BrowserView::capture(browser, Some(ProfileConnection::binding("eng", 1, 1)), None)
@@ -1793,7 +1450,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut old = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut old = grouped_pipeline_call("tab_groups", json!({})).await?;
         old.browser_session = Some(browser.clone());
         old.view = Some(BrowserView::unbound(browser.clone(), None));
         let first_page = created_page(&old, 1).await;
@@ -1869,7 +1526,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut base = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut base = grouped_pipeline_call("tab_groups", json!({})).await?;
         base.browser_session = Some(browser.clone());
         let key = base
             .identity
@@ -2017,7 +1674,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut old = grouped_pipeline_call("tabs", json!({"action":"new"})).await?;
+        let mut old = grouped_pipeline_call("tab_groups", json!({})).await?;
         old.browser_session = Some(browser.clone());
         let eng = old
             .state
@@ -2301,19 +1958,6 @@ mod tests {
                 .insert(group_id.to_string(), tab_ids.into_iter().collect());
         }
 
-        fn seed_group_titled(
-            &self,
-            group_id: &str,
-            title: &str,
-            tab_ids: impl IntoIterator<Item = i64>,
-        ) {
-            self.seed_group(group_id, tab_ids);
-            self.titles
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(group_id.to_string(), title.to_string());
-        }
-
         fn fail_close(&self, fail: bool) {
             self.fail_close.store(fail, Ordering::SeqCst);
         }
@@ -2573,7 +2217,7 @@ mod tests {
     ) -> anyhow::Result<(ToolCall, Arc<BrowserSession>)> {
         let browser = legacy_session(recorder);
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser.clone());
         Ok((call, browser))
@@ -2809,509 +2453,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn effect_returns_before_group_creation_finishes() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.block_group_creation();
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        assert_eq!(browser.pages.list().await?.len(), 2);
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        let result = ToolResult::text("opened", Some(json!({ "page": 1 })));
-
-        let applied = tokio::time::timeout(
-            Duration::from_millis(50),
-            apply(ToolEffectContext {
-                call: &call,
-                result: &result,
-                cancelled: false,
-                duration_ms: 1,
-            }),
-        )
-        .await;
-        recorder.release_group_creation();
-        assert!(
-            applied.is_ok(),
-            "tab-group effect blocked the tool response"
-        );
-        Ok(())
-    }
-
-    /// A reconnected agent names the group it was working in, and later pages
-    /// follow it instead of a second group being created for one task.
-    ///
-    /// Adoption deliberately changes no page's owner. It grants nothing a
-    /// caller did not already have, because `tab_groups action="create"` with
-    /// an existing groupId already moved pages into any group.
-    #[tokio::test]
-    async fn naming_a_group_makes_it_this_sessions_group() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-earlier", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-earlier" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        let key = call
-            .identity
-            .as_ref()
-            .unwrap_or_else(|| unreachable!())
-            .ownership_key
-            .clone();
-        let ownership = call.state.sessions.ownership();
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.tab_group_ref(&key).await.as_deref(),
-            Some("group-earlier"),
-            "the named group survives the default-group reconciliation"
-        );
-        assert!(
-            recorder.group_members("group-earlier").contains(&102),
-            "the page joins it: {:?}",
-            recorder.group_members("group-earlier")
-        );
-        assert_eq!(
-            recorder.create_count(),
-            0,
-            "an existing group is joined, never recreated"
-        );
-        assert_eq!(
-            ownership.owner_of_page(&PageId(1)).await.as_ref(),
-            None,
-            "borrowing a group does not claim its pre-existing user tab"
-        );
-        Ok(())
-    }
-
-    /// A remembered id goes stale the moment its group is closed. Adopting one
-    /// would swap a working reference for one that cannot be added to, and the
-    /// add-failure path clears the reference and returns without creating a
-    /// replacement, so the page would end up in no group at all.
-    #[tokio::test]
-    async fn naming_a_closed_group_keeps_the_session_grouped() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-live", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-closed" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        // The live server sets this from the session's group on every call. A
-        // fixture that leaves it None cannot reach the reconciliation that this
-        // guards, which is why an earlier version of this test passed with the
-        // guard removed.
-        call.default_tab_group_id = Some("group-live".to_string());
-        let key = call
-            .identity
-            .as_ref()
-            .unwrap_or_else(|| unreachable!())
-            .ownership_key
-            .clone();
-        let ownership = call.state.sessions.ownership();
-        ownership
-            .set_tab_group_ref(key.clone(), Some("group-live".to_string()))
-            .await;
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.tab_group_ref(&key).await.as_deref(),
-            Some("group-live"),
-            "the working reference survives a stale id being named"
-        );
-        assert!(
-            recorder.group_members("group-live").contains(&102),
-            "and the page joins the session's own group rather than a second one: {:?}",
-            recorder.group_members("group-live")
-        );
-        assert_eq!(
-            recorder.create_count(),
-            0,
-            "no second group is minted for a task that already has one"
-        );
-        Ok(())
-    }
-
-    /// The client label alone does not prove task identity or transfer ownership.
-    /// A second task can borrow a group while the first still owns its tabs.
-    #[tokio::test]
-    async fn borrowing_a_group_keeps_an_earlier_sessions_actual_ownership() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-earlier", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-earlier" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        let identity = call.identity.as_ref().unwrap_or_else(|| unreachable!());
-        // The same client reconnecting: a second session with the caller's slug.
-        let earlier = crate::services::sessions::Session::new(
-            crate::ids::SessionId::new("earlier"),
-            identity.agent.clone(),
-            crate::identity::ConversationIdentity::new(identity.agent.slug(), "prior".to_string()),
-            identity.agent_label.clone(),
-            tokio::time::Instant::now(),
-        );
-        call.state
-            .sessions
-            .insert_for_testing(earlier.clone())
-            .await;
-        let ownership = call.state.sessions.ownership();
-        ownership
-            .claim_page(earlier.convo_id().clone(), PageId(1))
-            .await;
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.owner_of_page(&PageId(1)).await.as_ref(),
-            Some(earlier.convo_id()),
-            "borrowing a group preserves the earlier task's actual tab ownership"
-        );
-        Ok(())
-    }
-
-    fn note_text(result: &ToolResult) -> String {
-        result
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    async fn apply_tabs_new(call: &ToolCall) -> Option<ToolResult> {
-        let result = ToolResult::text("opened", Some(json!({ "page": 1 })));
-        apply(ToolEffectContext {
-            call,
-            result: &result,
-            cancelled: false,
-            duration_ms: 1,
-        })
-        .await
-        .unwrap_or_else(|error| panic!("effect failed: {error}"))
-    }
-
-    /// The nudge that needs no memory. Both texts already tell an agent to reuse
-    /// its group and a live client skipped them, so the one call that starts a
-    /// second group names the candidates with their ids.
-    #[tokio::test]
-    async fn starting_a_group_names_the_groups_already_titled_for_this_client() -> anyhow::Result<()>
-    {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
-        recorder.seed_group_titled("group-legacy", "codex-mcp-client/legacy-task", [103]);
-        recorder.seed_group_titled("group-truncated", "codex-posthog/dashboard", [104]);
-        recorder.seed_group_titled("group-theirs", "cowork/research", [102]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        // The first tabs new of a fresh connection: no group for this session yet.
-        call.default_tab_group_id = None;
-
-        let annotated = apply_tabs_new(&call)
-            .await
-            .unwrap_or_else(|| panic!("expected a note naming the earlier group"));
-        let text = note_text(&annotated);
-
-        assert!(text.contains("codex/invoice-run"), "{text}");
-        assert!(text.contains("codex-mcp-client/legacy-task"), "{text}");
-        assert!(text.contains("codex-posthog/dashboard"), "{text}");
-        assert!(text.contains("may be earlier tasks"), "{text}");
-        assert!(!text.contains("they are tasks of yours"), "{text}");
-        assert!(
-            text.contains("group-earlier"),
-            "names the id to pass: {text}"
-        );
-        assert!(text.contains("groupId"), "names the argument: {text}");
-        assert!(
-            !text.contains("cowork/research"),
-            "another client's group is not a candidate of mine: {text}"
-        );
-        assert!(
-            text.contains("opened"),
-            "the original result survives: {text}"
-        );
-        Ok(())
-    }
-
-    /// An agent that named a group is already doing what the note would ask for.
-    #[tokio::test]
-    async fn naming_a_group_suppresses_the_nudge() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-earlier" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        call.default_tab_group_id = None;
-
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "an agent already passing a groupId needs no nudge"
-        );
-        Ok(())
-    }
-
-    /// Mid-task, not reconnecting. The session has its group and every later tab
-    /// would otherwise carry the note.
-    #[tokio::test]
-    async fn a_session_that_already_has_a_group_gets_no_nudge() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        call.default_tab_group_id = Some("group-mine".to_string());
-
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "a session mid-task must not be told to reuse something"
-        );
-        Ok(())
-    }
-
-    /// A client's genuine first task. Nothing is its own, so there is nothing to
-    /// suggest and the note would be noise.
-    #[tokio::test]
-    async fn no_group_of_this_clients_own_means_no_nudge() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group_titled("group-theirs", "cowork/research", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        call.default_tab_group_id = None;
-
-        assert!(
-            apply_tabs_new(&call).await.is_none(),
-            "only this client's own groups are candidates"
-        );
-        Ok(())
-    }
-
-    /// A listing that fails must not look like a closed group. The named group
-    /// is still adopted, so a timeout cannot silently split one task across two
-    /// groups. Nothing is claimed, because without a listing there is no page
-    /// list to claim from.
-    #[tokio::test]
-    async fn a_failed_group_listing_still_adopts_the_named_group() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-earlier", [101]);
-        recorder.fail_list(true);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-earlier" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        // Set the same way the live server sets it, so the reconciliation this
-        // has to beat is actually reachable.
-        call.default_tab_group_id = Some("group-fallback".to_string());
-        let key = call
-            .identity
-            .as_ref()
-            .unwrap_or_else(|| unreachable!())
-            .ownership_key
-            .clone();
-        let ownership = call.state.sessions.ownership();
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.tab_group_ref(&key).await.as_deref(),
-            Some("group-earlier"),
-            "a transient listing failure must not be read as the group being closed"
-        );
-        assert_eq!(
-            recorder.create_count(),
-            0,
-            "and no second group is minted for the task"
-        );
-        Ok(())
-    }
-
-    /// Claiming skips a page a LIVE session of a different client holds. Not a
-    /// refusal of this caller, just not relabelling someone else's work while
-    /// they are still using it. The other session has to be live in the
-    /// snapshot for this to mean anything, since a bare claim with no session
-    /// behind it is the orphan case below.
-    #[tokio::test]
-    async fn a_page_another_client_holds_is_left_alone() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-shared", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-shared" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        let other_client = Session::new(
-            AppSessionId::new("other-client"),
-            ClientIdentity::Ephemeral {
-                slug: "cowork".to_string(),
-                label: "Cowork".to_string(),
-            },
-            ConversationIdentity::new("cowork", "busy-badger".to_string()),
-            "Cowork".to_string(),
-            tokio::time::Instant::now(),
-        );
-        call.state
-            .sessions
-            .insert_for_testing(other_client.clone())
-            .await;
-        let ownership = call.state.sessions.ownership();
-        let other = other_client.convo_id().clone();
-        ownership.claim_page(other.clone(), PageId(1)).await;
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.owner_of_page(&PageId(1)).await.as_ref(),
-            Some(&other),
-            "the live session of the other client keeps its page"
-        );
-        Ok(())
-    }
-
-    /// Session retirement does not prove that a live tab became the borrower's.
-    /// Keep the recorded claim until global page reconciliation or owner cleanup.
-    #[tokio::test]
-    async fn borrowing_a_group_keeps_claims_even_when_the_owner_is_retired() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-orphan", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call(
-            "tabs",
-            json!({ "action": "new", "groupId": "group-orphan" }),
-        )
-        .await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        let ownership = call.state.sessions.ownership();
-        ownership
-            .claim_page(ConvoId::new("cowork-long-gone"), PageId(1))
-            .await;
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.owner_of_page(&PageId(1)).await.as_ref(),
-            Some(&ConvoId::new("cowork-long-gone")),
-            "retirement alone does not transfer actual tab ownership"
-        );
-        Ok(())
-    }
-
-    /// Omitting it must not disturb anything, since every call that is not a
-    /// reclaim omits it.
-    #[tokio::test]
-    async fn omitting_the_group_id_leaves_the_existing_group_alone() -> anyhow::Result<()> {
-        let recorder = Arc::new(GroupDispatchRecorder::new());
-        recorder.seed_group("group-1", [101]);
-        let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
-        call.view = Some(BrowserView::unbound(browser.clone(), None));
-        call.browser_session = Some(browser);
-        let key = call
-            .identity
-            .as_ref()
-            .unwrap_or_else(|| unreachable!())
-            .ownership_key
-            .clone();
-        let ownership = call.state.sessions.ownership();
-        ownership
-            .set_tab_group_ref(key.clone(), Some("group-1".to_string()))
-            .await;
-
-        run_tab_group_work(
-            call.clone(),
-            Some(CreatedPage {
-                page_id: 2,
-                window_id: Some(WindowId(1)),
-            }),
-        )
-        .await;
-
-        assert_eq!(
-            ownership.tab_group_ref(&key).await.as_deref(),
-            Some("group-1")
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn concurrent_first_pages_share_one_created_group() -> anyhow::Result<()> {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let mut first_call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
+        let mut first_call = grouped_pipeline_call("tab_groups", json!({})).await?;
         first_call.view = Some(BrowserView::unbound(browser.clone(), None));
         first_call.browser_session = Some(browser);
         let second_call = first_call.clone();
@@ -3731,7 +2877,7 @@ mod tests {
         let eng = ProfileConnection::binding("eng", 1, 1);
         let ops = ProfileConnection::binding("ops", 2, 2);
 
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), Some(eng.clone()), None).await);
         let identity = call
@@ -3822,7 +2968,7 @@ mod tests {
         let eng = ProfileConnection::binding("eng", 1, 1);
         let ops = ProfileConnection::binding("ops", 2, 2);
 
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), Some(eng.clone()), None).await);
         let identity = call
@@ -3969,7 +3115,7 @@ mod tests {
         browser.pages.list().await?;
         let ops = ProfileConnection::binding("ops", 2, 2);
 
-        let mut call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_pipeline_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), Some(ops.clone()), None).await);
         let identity = call
@@ -4042,13 +3188,12 @@ mod tests {
         recorder.block_group_creation();
         let browser = crate::api::mcp::test_support::current_session(recorder);
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let call = grouped_pipeline_call("tabs", json!({ "action": "new" })).await?;
+        let call = grouped_pipeline_call("tab_groups", json!({})).await?;
         // SQLite setup needs real time; only the dispatch timeout uses the paused clock.
         tokio::time::pause();
         let dispatch = tokio::spawn(async move {
             dispatch_tab_groups(
-                call.tool_named("tab_groups")
-                    .unwrap_or_else(|| unreachable!()),
+                cached_tab_groups_tool(),
                 &BrowserView::unbound(browser, None),
                 CancellationToken::new(),
                 call.output_files.clone(),

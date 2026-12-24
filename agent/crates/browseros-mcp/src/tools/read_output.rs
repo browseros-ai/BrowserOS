@@ -5,8 +5,6 @@ use crate::{
     trust_boundary::wrap_untrusted,
 };
 use base64::Engine;
-use futures_util::future::BoxFuture;
-use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -14,7 +12,7 @@ use serde_json::{Value, json};
 // Larger captures remain available unchanged through bounded base64 chunks.
 const MAX_INLINE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Encoding {
     Text,
@@ -22,7 +20,7 @@ enum Encoding {
     Image,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ReadOutputArgs {
     output_id: String,
@@ -38,21 +36,8 @@ struct ReadOutputArgs {
     encoding: Option<Encoding>,
 }
 
-pub fn definition() -> crate::framework::ToolDef {
-    super::output_def::<ReadOutputArgs>(
-        "read_output",
-        "Read a saved Neo tool result by outputId in the same logical session. Omit part to list parts; read text/JSON in bounded chunks using nextOffset. Screenshots return inline images; encoding=base64 returns exact file bytes for saving/sending. Outputs expire after 24 hours. Reading never repeats the browser action and accepts no filesystem paths.",
-        Some(super::read_only_annotations()),
-        handler,
-    )
-}
-
-fn handler<'a>(raw: Value, store: &'a OutputStore) -> BoxFuture<'a, ToolExecResult<ToolResult>> {
-    Box::pin(read(raw, store))
-}
-
 /// Saved outputs remain readable while the browser is disconnected. Hosts authorize
-/// the logical session before passing its narrowed store to the registered handler.
+/// the logical session before passing its narrowed store to this reader.
 pub async fn read(raw: Value, store: &OutputStore) -> ToolExecResult<ToolResult> {
     let args: ReadOutputArgs = parse_args(raw)?;
     let output = store.describe(&args.output_id).await?;

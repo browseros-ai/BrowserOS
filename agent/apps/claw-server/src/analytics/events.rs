@@ -374,7 +374,8 @@ fn known_tool_names() -> &'static HashSet<&'static str> {
         browseros_mcp::catalog()
             .into_iter()
             .map(|tool| tool.name)
-            .chain(std::iter::once("name_session"))
+            // Historical dispatch names still occur in stored usage.
+            .chain(["name_session", "tabs", "snapshot", "diff", "read_output"])
             .collect()
     })
 }
@@ -1245,6 +1246,9 @@ mod tests {
             "tab_groups",
             "windows",
             "tabs",
+            "snapshot",
+            "diff",
+            "read_output",
             "browser_profiles",
             "history",
         ]) {

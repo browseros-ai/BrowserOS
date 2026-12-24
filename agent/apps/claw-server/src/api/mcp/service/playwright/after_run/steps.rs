@@ -460,13 +460,45 @@ mod tests {
         Ok(())
     }
 
+    fn run_event(
+        started: &StartedSession,
+        parent: &DispatchId,
+        base: i64,
+        sdk_run_id: &str,
+    ) -> AuditEvent {
+        AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: started.session.convo_id().as_str().to_owned(),
+            slug: started.session.agent().slug().to_owned(),
+            agent_label: started.agent_label.clone(),
+            session_id: started.session.id().as_str().to_owned(),
+            tool_name: "run".to_owned(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!({ "code": "[redacted]" }).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "sdkRunId": sdk_run_id,
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+            duration_ms: 40,
+            created_at: Some(base),
+            dispatch_id: parent.clone(),
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 0,
+            tool_output_token_estimate: 0,
+            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
+        })
+    }
+
     #[tokio::test]
     async fn stalled_tab_listing_still_publishes_all_host_children() -> anyhow::Result<()> {
         use crate::{
-            api::mcp::{
-                observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
-                test_support::{ProfileConnection, current_session, desktop_playwright_call},
-            },
+            api::mcp::test_support::{ProfileConnection, current_session, desktop_playwright_call},
             db::audit_log::ListDispatchesQuery,
         };
         use std::{sync::atomic::Ordering, time::Duration};
@@ -524,19 +556,15 @@ mod tests {
         assert!(before.elapsed() >= Duration::from_secs(3));
         tokio::time::resume();
 
-        record_local_tool_dispatch(
-            &state,
-            LocalToolDispatch {
-                session: &started.session,
-                agent_label: &started.agent_label,
-                tool_name: "run",
-                raw_args: &json!({}),
-                result: &browseros_mcp::ToolResult::text("done", None),
-                duration_ms: 0,
-                dispatch_id: parent.clone(),
-            },
-        )
-        .await?;
+        state
+            .audit_worker
+            .submit(run_event(
+                &started,
+                &parent,
+                crate::clock::now_epoch_ms(),
+                "sdk-stalled-list",
+            ))
+            .await?;
         let session_id = started.session.id().as_str();
         pending.record(&state, session_id).await;
         // Read every admitted row even if publication returned before its flush.
@@ -1206,33 +1234,7 @@ mod tests {
         let parent = call.dispatch_id;
         let base = 5_000_i64;
 
-        let parent_event = AuditEvent::without_preview(RecordToolDispatchInput {
-            agent_id: started.session.convo_id().as_str().to_owned(),
-            slug: started.session.agent().slug().to_owned(),
-            agent_label: started.agent_label.clone(),
-            session_id: session_id.to_owned(),
-            tool_name: "run".to_owned(),
-            page_id: None,
-            tab_id: None,
-            target_id: None,
-            url: None,
-            title: None,
-            args_json: json!({ "code": "[redacted]" }).to_string(),
-            result_meta: json!({
-                "isError": false,
-                "cancelled": false,
-                "sdkRunId": "sdk-redaction-regression",
-                "contentSummary": "1 block(s)",
-            })
-            .to_string(),
-            duration_ms: 40,
-            created_at: Some(base),
-            dispatch_id: parent.clone(),
-            parent_dispatch_id: None,
-            tool_input_token_estimate: 0,
-            tool_output_token_estimate: 0,
-            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
-        });
+        let parent_event = run_event(&started, &parent, base, "sdk-redaction-regression");
         state.audit_worker.submit(parent_event).await?;
         state.audit_worker.flush_session(session_id).await?;
 
@@ -1469,33 +1471,7 @@ mod tests {
         let parent = call.dispatch_id;
         let base = 6_000_i64;
 
-        let parent_event = AuditEvent::without_preview(RecordToolDispatchInput {
-            agent_id: started.session.convo_id().as_str().to_owned(),
-            slug: started.session.agent().slug().to_owned(),
-            agent_label: started.agent_label.clone(),
-            session_id: session_id.to_owned(),
-            tool_name: "run".to_owned(),
-            page_id: None,
-            tab_id: None,
-            target_id: None,
-            url: None,
-            title: None,
-            args_json: json!({ "code": "[redacted]" }).to_string(),
-            result_meta: json!({
-                "isError": false,
-                "cancelled": false,
-                "sdkRunId": "sdk-search-url-scrub",
-                "contentSummary": "1 block(s)",
-            })
-            .to_string(),
-            duration_ms: 40,
-            created_at: Some(base),
-            dispatch_id: parent.clone(),
-            parent_dispatch_id: None,
-            tool_input_token_estimate: 0,
-            tool_output_token_estimate: 0,
-            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
-        });
+        let parent_event = run_event(&started, &parent, base, "sdk-search-url-scrub");
         state.audit_worker.submit(parent_event).await?;
         state.audit_worker.flush_session(session_id).await?;
 
@@ -1632,33 +1608,7 @@ mod tests {
         let parent = call.dispatch_id;
         let base = 7_000_i64;
 
-        let parent_event = AuditEvent::without_preview(RecordToolDispatchInput {
-            agent_id: started.session.convo_id().as_str().to_owned(),
-            slug: started.session.agent().slug().to_owned(),
-            agent_label: started.agent_label.clone(),
-            session_id: session_id.to_owned(),
-            tool_name: "run".to_owned(),
-            page_id: None,
-            tab_id: None,
-            target_id: None,
-            url: None,
-            title: None,
-            args_json: json!({ "code": "[redacted]" }).to_string(),
-            result_meta: json!({
-                "isError": false,
-                "cancelled": false,
-                "sdkRunId": "sdk-r7-scrub",
-                "contentSummary": "1 block(s)",
-            })
-            .to_string(),
-            duration_ms: 40,
-            created_at: Some(base),
-            dispatch_id: parent.clone(),
-            parent_dispatch_id: None,
-            tool_input_token_estimate: 0,
-            tool_output_token_estimate: 0,
-            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
-        });
+        let parent_event = run_event(&started, &parent, base, "sdk-r7-scrub");
         state.audit_worker.submit(parent_event).await?;
         state.audit_worker.flush_session(session_id).await?;
 

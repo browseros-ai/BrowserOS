@@ -517,8 +517,7 @@ impl AuditLog {
         mark_screenshot(self.db.connection(), dispatch_id).await
     }
 
-    /// Reads the child primitives recorded inside a script dispatch, in run
-    /// order, so the self-healing distiller can replay the sequence.
+    /// Child operations in execution order for one recorded run.
     pub async fn dispatches_with_parent(
         &self,
         parent_dispatch_id: &str,

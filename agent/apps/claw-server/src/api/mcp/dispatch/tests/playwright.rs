@@ -2,8 +2,11 @@ use super::*;
 
 #[tokio::test]
 async fn terminal_audit_counts_the_final_wire_content_once() -> anyhow::Result<()> {
-    let call =
-        crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+    let call = crate::api::mcp::test_support::tool_call(
+        "navigate",
+        json!({ "page": 1, "action": "back" }),
+    )
+    .await?;
     let initial = ToolResult::text("initial", Some(json!({ "internal": true })));
     let final_result = run_effects(
         ToolEffectContext {
@@ -12,16 +15,10 @@ async fn terminal_audit_counts_the_final_wire_content_once() -> anyhow::Result<(
             cancelled: false,
             duration_ms: 1,
         },
-        &[
-            NamedToolEffect {
-                name: "replace",
-                run: replacement_effect,
-            },
-            NamedToolEffect {
-                name: "session-naming",
-                run: effects::session_naming::apply,
-            },
-        ],
+        &[NamedToolEffect {
+            name: "replace",
+            run: replacement_effect,
+        }],
     )
     .await;
     run_observers(

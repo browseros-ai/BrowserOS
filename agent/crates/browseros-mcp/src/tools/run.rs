@@ -93,10 +93,6 @@ Do the whole task in as few run calls as possible: loop over all the items in on
   await Promise.all(pages.map(p => p.waitForSelector('.result')));
   return await Promise.all(pages.map(p => p.read()));"#;
 
-/// Appended to the description only for browsers with profile targeting; the matching SDK
-/// exports are installed under the same condition (see `install_globals`).
-const PROFILE_NOTE: &str = "Profile management: browser.profiles({ action: 'list'|'load', name?, browserProfileId? }) and browser.target({ action: 'get' }) (read status). Change selection between run calls with browser_target; mutating browser.target inside run returns target_change_in_run. All direct/tool/raw primitives in this run keep one captured view. Raw CDP methods follow the same captured profile/window scope; unsupported methods return target_scope_unsupported. With no browser_target selection, every primitive uses the browser's original Default profile (directory \"Default\"), not the focused window; browser.open opens a new inactive Default window when it has none. Only regular profiles' normal windows and pages are admitted: OAuth/window.open popups return page_out_of_scope even in the selected profile; browser_target clear returns to Default and does not widen scope.";
-
 const BOOTSTRAP_JS: &str = r#"
 (() => {
   const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
@@ -515,38 +511,12 @@ struct RunOutput {
 }
 
 pub fn definition() -> crate::framework::ToolDef {
-    crate::framework::ToolDef {
-        feature_note: super::profile_note(PROFILE_NOTE),
-        ..super::def_with_output::<RunArgs, RunOutput>(
-            "run",
-            DESCRIPTION,
-            Some(super::open_world_annotations()),
-            handler,
-        )
-    }
-}
-
-/// Advertise the same resolved policy that the host passes into ToolCtx. This is discovery
-/// decoration only; resolve_timeout remains the authority even for clients with cached schemas.
-#[must_use]
-pub fn with_policy(mut tool: rmcp::model::Tool, policy: crate::RunPolicy) -> rmcp::model::Tool {
-    if tool.name != "run" {
-        return tool;
-    }
-    let maximum = policy.wall_timeout().as_millis() as u64;
-    let mut schema = tool.input_schema.as_ref().clone();
-    if let Some(timeout) = schema
-        .get_mut("properties")
-        .and_then(|p| p.get_mut("timeout"))
-        .and_then(Value::as_object_mut)
-    {
-        timeout.insert("default".to_string(), json!(maximum));
-        timeout.insert("maximum".to_string(), json!(maximum));
-        timeout.insert("exclusiveMinimum".to_string(), json!(0));
-        timeout.insert("description".to_string(), json!(format!("Wall-clock budget in milliseconds. Default and maximum: {maximum}. Includes browser operations and waits; larger values are rejected.")));
-    }
-    tool.input_schema = Arc::new(schema);
-    tool
+    super::def_with_output::<RunArgs, RunOutput>(
+        "run",
+        DESCRIPTION,
+        Some(super::open_world_annotations()),
+        handler,
+    )
 }
 
 fn handler<'a>(

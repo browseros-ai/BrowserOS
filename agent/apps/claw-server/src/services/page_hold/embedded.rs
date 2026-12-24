@@ -85,8 +85,7 @@ impl WorkingOverlay for PageHoldService {
                     labels::for_script(method),
                     None,
                 )
-                .await
-                .ok()?;
+                .await;
                 Some(hold)
             } else {
                 None

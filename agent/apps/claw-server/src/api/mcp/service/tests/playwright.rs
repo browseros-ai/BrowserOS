@@ -94,7 +94,7 @@ async fn live_projection_shows_first_run_before_it_returns_without_a_browser() -
 
 #[tokio::test]
 async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     let sdk = service.state.neo.tool_snapshot();
     for modern in [false, true] {
@@ -135,7 +135,7 @@ async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow
 
 #[tokio::test]
 async fn initialize_info_uses_browseros_neo_identity_and_prompt() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     let info = service.get_info();
     assert_eq!(info.server_info.name, SERVER_NAME);
@@ -183,7 +183,7 @@ async fn instructions_and_run_description_follow_grouping_policy() -> anyhow::Re
 
 #[tokio::test]
 async fn desktop_surface_never_advertises_task_name() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     for tool in service.listed_tools(true) {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
@@ -201,7 +201,7 @@ async fn desktop_surface_never_advertises_task_name() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let mut state = call.state;
     for worker in [None, Some("http://127.0.0.1:9/".parse()?)] {
         state.decisions = Arc::new(crate::services::decisions::Decisions::new(worker.clone()));
@@ -309,7 +309,7 @@ async fn desktop_host_descriptions_do_not_teach_removed_tools() -> anyhow::Resul
 
 #[tokio::test]
 async fn internal_name_session_schema_and_annotations_remain_available() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     assert!(service.get_tool(NAME_SESSION_TOOL_NAME).is_none());
     let method = crate::services::neo::methods::by_name("neo.describeTask")
@@ -331,7 +331,7 @@ async fn internal_name_session_schema_and_annotations_remain_available() -> anyh
 
 #[tokio::test]
 async fn internal_save_skill_keeps_its_annotations() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     assert!(service.get_tool(SAVE_SKILL_TOOL_NAME).is_none());
     let method = crate::services::neo::methods::by_name("neo.saveSkill")
@@ -357,7 +357,7 @@ async fn internal_save_skill_keeps_its_annotations() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn internal_mark_skill_run_keeps_its_annotations() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     assert!(service.get_tool(MARK_SKILL_RUN_TOOL_NAME).is_none());
     let method = crate::services::neo::methods::by_name("neo.markSkillRun")
@@ -379,7 +379,7 @@ async fn internal_mark_skill_run_keeps_its_annotations() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn run_skill_and_flow_fields_follow_the_ultrafast_switch() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state.clone());
     let offered = |service: &ClawMcpService| {
         let names = tool_names(service, false);
@@ -401,7 +401,7 @@ async fn run_skill_and_flow_fields_follow_the_ultrafast_switch() -> anyhow::Resu
 
 #[tokio::test]
 async fn pursue_and_its_guidance_follow_the_ultrafast_switch() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let mut state = call.state.clone();
     state.decisions = Arc::new(crate::services::decisions::Decisions::new(Some(
         "http://127.0.0.1:9/".parse()?,
@@ -438,7 +438,7 @@ async fn pursue_and_its_guidance_follow_the_ultrafast_switch() -> anyhow::Result
 /// before pursue steering: off the plan, and on it without a decisions worker.
 #[tokio::test]
 async fn tools_without_pursue_stay_as_they_were() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
+    let call = desktop_playwright_call("run", json!({})).await?;
     let mut state = call.state.clone();
     let surface = |service: &ClawMcpService| -> anyhow::Result<String> {
         let mut text = String::new();

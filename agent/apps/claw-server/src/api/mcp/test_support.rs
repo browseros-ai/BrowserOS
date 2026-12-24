@@ -61,7 +61,7 @@ pub async fn grouped_pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::
     .await
 }
 
-/// Provides desktop SDK state for host tests. The ToolCall itself is still a catalog call.
+/// Provides desktop SDK state for host tests.
 pub async fn desktop_playwright_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
     tool_call(tool_name, raw_args).await
 }
@@ -108,10 +108,9 @@ pub async fn tool_call_with_behavior(
         tokio::time::Instant::now(),
     );
     state.sessions.insert_for_testing(session.clone()).await;
-    let catalog = Arc::new(browseros_mcp::catalog());
-    let tool_index = catalog
-        .iter()
-        .position(|tool| tool.name == tool_name)
+    let tool = browseros_mcp::catalog()
+        .into_iter()
+        .find(|tool| tool.name == tool_name)
         .ok_or_else(|| anyhow::anyhow!("tool {tool_name} missing from catalog"))?;
     let client_cancel = CancellationToken::new();
     let dispatch_cancel = CancellationToken::new();
@@ -126,8 +125,7 @@ pub async fn tool_call_with_behavior(
         session: session.id().clone(),
     });
     Ok(ToolCall::new(
-        catalog,
-        tool_index,
+        tool,
         raw_args,
         session.id().clone(),
         Some(ToolIdentity {
@@ -174,11 +172,6 @@ pub(crate) struct ProfileConnection {
     pub pause_group_create: std::sync::atomic::AtomicBool,
     pub group_create_entered: tokio::sync::Notify,
     pub group_create_release: tokio::sync::Notify,
-    /// Response settling runs after new_page returns but before Claw effects
-    /// capture the page. Pause this handoff to reconcile a replacement there.
-    pub pause_response_evaluation: std::sync::atomic::AtomicBool,
-    pub response_evaluation_entered: tokio::sync::Notify,
-    pub response_evaluation_release: tokio::sync::Notify,
 }
 
 impl ProfileConnection {
@@ -214,9 +207,6 @@ impl ProfileConnection {
             pause_group_create: std::sync::atomic::AtomicBool::new(false),
             group_create_entered: tokio::sync::Notify::new(),
             group_create_release: tokio::sync::Notify::new(),
-            pause_response_evaluation: std::sync::atomic::AtomicBool::new(false),
-            response_evaluation_entered: tokio::sync::Notify::new(),
-            response_evaluation_release: tokio::sync::Notify::new(),
         })
     }
 
@@ -251,12 +241,6 @@ impl ProfileConnection {
             {
                 self.group_create_entered.notify_one();
                 self.group_create_release.notified().await;
-            }
-            if method == "Runtime.evaluate"
-                && self.pause_response_evaluation.swap(false, Ordering::SeqCst)
-            {
-                self.response_evaluation_entered.notify_one();
-                self.response_evaluation_release.notified().await;
             }
             {
                 let epoch = self

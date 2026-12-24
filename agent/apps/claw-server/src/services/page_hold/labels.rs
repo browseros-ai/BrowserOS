@@ -55,9 +55,6 @@ pub fn for_tool(tool: &str, args: &Value, target: Option<&str>) -> String {
                 None => "Opening a page".to_string(),
             },
         },
-        "upload" => "Uploading a file".to_string(),
-        "download" => "Downloading a file".to_string(),
-        "solve_captcha" => "Solving a check on this page".to_string(),
         _ => GENERIC.to_string(),
     }
 }

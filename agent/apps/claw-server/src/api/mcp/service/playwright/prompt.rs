@@ -192,7 +192,7 @@ mod tests {
                 tab_grouping: grouping,
                 ..Behavior::default()
             };
-            let call = tool_call_with_behavior("tabs", serde_json::json!({}), behavior).await?;
+            let call = tool_call_with_behavior("run", serde_json::json!({}), behavior).await?;
             let config = &call.state.config;
             let ManagedSkills { plain, ultrafast } = managed_skills(config.behavior.tab_grouping)?;
             for spec in [plain, ultrafast] {

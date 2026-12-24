@@ -6,4 +6,3 @@
 
 pub mod browser_connected;
 pub mod navigate_scheme;
-pub mod person_control;

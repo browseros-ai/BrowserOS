@@ -8,8 +8,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const DESCRIPTION: &str = "Manage browser windows: list, create, or close.";
-const PROFILE_NOTE: &str = "This is separate from browser_profiles discovery/loading and browser_target task selection. Calls include normal windows of one regular profile only: the browser_target selection, or the original Default profile (directory \"Default\") when none is set. create opens an inactive normal window in that profile (an explicit selection must be loaded first); a strict pin rejects creation with pinned_window_restricts.";
-
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum WindowsAction {
@@ -31,15 +29,12 @@ struct WindowsArgs {
 }
 
 pub fn definition() -> crate::framework::ToolDef {
-    crate::framework::ToolDef {
-        feature_note: super::profile_note(PROFILE_NOTE),
-        ..super::def::<WindowsArgs>(
-            "windows",
-            DESCRIPTION,
-            Some(super::open_world_annotations()),
-            handler,
-        )
-    }
+    super::def::<WindowsArgs>(
+        "windows",
+        DESCRIPTION,
+        Some(super::open_world_annotations()),
+        handler,
+    )
 }
 
 fn handler<'a>(

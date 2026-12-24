@@ -2,8 +2,8 @@
 //! the same capture/handler/script seams as hosts; they are not native acceptance.
 
 use crate::{
-    BrowserMcpService, BrowserToolDefaults, BrowserToolOptions, InnerCallHook, InnerCallRecord,
-    StaticTargetStore, TargetStore, ToolCtx, ToolResult, catalog, execute_tool,
+    BrowserToolDefaults, BrowserToolOptions, InnerCallHook, InnerCallRecord, StaticTargetStore,
+    TargetStore, ToolCtx, ToolResult, catalog, execute_tool,
     output_file::create_browser_output_file_access, response::ToolResponse,
 };
 use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
@@ -604,97 +604,6 @@ fn data(result: ToolResult) -> anyhow::Result<Value> {
 }
 
 #[tokio::test]
-async fn target_output_schema_preserves_full_readback_through_content_gate() -> anyhow::Result<()> {
-    let connection = FixtureConnection::new().with_default_profile();
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let mut options = super::tests::service_options(session);
-    // Hosts suppress legacy structured responses on the wire. Declared output
-    // schemas are the existing exception that must retain management readbacks.
-    options.include_structured_content = Some(false);
-    let service = BrowserMcpService::new(options);
-    let call = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    let get = call("browser_target", json!({})).await?;
-    assert_eq!(get.is_error, Some(false));
-    // No stored selection: the readback names the original Default profile in use.
-    assert_eq!(
-        get.structured_content,
-        Some(json!({ "action": "get", "bound": false, "default": {
-            "directory": "Default",
-            "status": {
-                "profile": { "browserProfileId": "original", "name": "Work", "directory": "Default",
-                    "loaded": true, "browserContextId": "context-original" },
-                "windows": [50], "placementWindowId": 50, "error": null
-            }
-        }}))
-    );
-
-    let initial =
-        json!({ "browserProfileId": "eng", "name": "eng", "directory": "eng", "revision": 1 });
-    let selected = call("browser_target", json!({ "action": "set", "name": "eng" })).await?;
-    assert_eq!(
-        selected.structured_content,
-        Some(json!({ "action": "set", "binding": initial }))
-    );
-    let working = json!({ "browserProfileId": "eng", "name": "eng", "directory": "eng", "revision": 2, "window": { "mode": "working", "windowId": 10 } });
-    let changed = call(
-        "browser_target",
-        json!({ "action": "set_window", "windowId": 10 }),
-    )
-    .await?;
-    assert_eq!(
-        changed.structured_content,
-        Some(json!({ "action": "set_window", "binding": working, "previous": initial }))
-    );
-    let get = call("browser_target", json!({})).await?;
-    assert_eq!(get.is_error, Some(false));
-    assert_eq!(
-        get.structured_content,
-        Some(json!({ "action": "get", "bound": true, "binding": working,
-        "status": { "profile": profile("eng", "eng", true), "windows": [10, 20], "placementWindowId": 10, "error": null } }))
-    );
-
-    let pinned = json!({ "browserProfileId": "eng", "name": "eng", "directory": "eng", "revision": 3, "window": { "mode": "pinned", "windowId": 20 } });
-    let changed = call(
-        "browser_target",
-        json!({ "action": "set_window", "windowId": 20, "strict": true }),
-    )
-    .await?;
-    assert_eq!(
-        changed.structured_content,
-        Some(json!({ "action": "set_window", "binding": pinned, "previous": working }))
-    );
-    let get = call("browser_target", json!({})).await?;
-    assert_eq!(
-        get.structured_content,
-        Some(json!({ "action": "get", "bound": true, "binding": pinned,
-        "status": { "profile": profile("eng", "eng", true), "windows": [10, 20], "placementWindowId": 20, "error": null } }))
-    );
-
-    let cleared_window =
-        json!({ "browserProfileId": "eng", "name": "eng", "directory": "eng", "revision": 4 });
-    let cleared = call("browser_target", json!({ "action": "clear_window" })).await?;
-    assert_eq!(
-        cleared.structured_content,
-        Some(json!({ "action": "clear_window", "binding": cleared_window, "previous": pinned }))
-    );
-    let tabs = call("tabs", json!({ "action": "list" })).await?;
-    assert_eq!(tabs.is_error, Some(false));
-    assert!(tabs.structured_content.is_none());
-    let cleared = call("browser_target", json!({ "action": "clear" })).await?;
-    assert_eq!(
-        cleared.structured_content,
-        Some(json!({ "action": "clear", "bound": false }))
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn browser_target_text_states_binding_for_content_first_clients() -> anyhow::Result<()> {
     let connection = FixtureConnection::new();
     let session = BrowserSession::new_with_native(
@@ -762,176 +671,6 @@ async fn browser_target_text_states_binding_for_content_first_clients() -> anyho
 }
 
 #[tokio::test]
-async fn profiles_output_schema_preserves_descriptors_and_load_outcomes() -> anyhow::Result<()> {
-    let connection = FixtureConnection::new();
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let mut options = super::tests::service_options(session);
-    options.include_structured_content = Some(false);
-    let service = BrowserMcpService::new(options);
-    let call = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    let listed = call("browser_profiles", json!({})).await?;
-    assert_eq!(listed.is_error, Some(false));
-    assert_eq!(
-        listed.structured_content,
-        Some(json!({ "action": "list", "profiles": [
-        profile("eng", "eng", true), profile("sales", "sales", true), profile("closed", "closed", false),
-        profile("duplicate-1", "duplicate", false), profile("duplicate-2", "duplicate", false)
-    ] }))
-    );
-    let selected = call(
-        "browser_target",
-        json!({ "action": "set", "name": "closed" }),
-    )
-    .await?;
-    let before = selected
-        .structured_content
-        .ok_or_else(|| anyhow::anyhow!("selection missing"))?["binding"]
-        .clone();
-    let listed = call("browser_profiles", json!({})).await?;
-    let listed = listed
-        .structured_content
-        .ok_or_else(|| anyhow::anyhow!("profile list missing"))?;
-    assert_eq!(listed["boundBrowserProfileId"], "closed");
-    assert_eq!(listed["profiles"][2], profile("closed", "closed", false));
-    let loaded = call("browser_profiles", json!({ "action": "load" })).await?;
-    assert_eq!(
-        loaded.structured_content,
-        Some(
-            json!({ "action": "load", "profile": profile("closed", "closed", true), "loaded": true })
-        )
-    );
-    let loaded = call("browser_profiles", json!({ "action": "load" })).await?;
-    assert_eq!(
-        loaded.structured_content,
-        Some(
-            json!({ "action": "load", "profile": profile("closed", "closed", true), "loaded": false })
-        )
-    );
-    let get = call("browser_target", json!({})).await?;
-    assert_eq!(
-        get.structured_content
-            .ok_or_else(|| anyhow::anyhow!("readback missing"))?["binding"],
-        before
-    );
-    assert!(!connection.calls().iter().any(|call| matches!(
-        call.method.as_str(),
-        "Browser.createWindow" | "Browser.createTab"
-    )));
-    Ok(())
-}
-
-#[tokio::test]
-async fn standalone_selection_load_and_window_creation_are_separate_and_persist()
--> anyhow::Result<()> {
-    let connection = FixtureConnection::new();
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let service = BrowserMcpService::new(super::tests::service_options(session));
-    let call = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    let listed = call("browser_profiles", json!({})).await?;
-    assert!(listed.structured_content.as_ref().is_some_and(|data| {
-        data["profiles"].as_array().is_some_and(|profiles| {
-            profiles
-                .iter()
-                .any(|profile| profile["name"] == "closed" && profile["loaded"] == false)
-        })
-    }));
-    let selected = call(
-        "browser_target",
-        json!({ "action": "set", "name": "closed" }),
-    )
-    .await?;
-    assert_eq!(selected.is_error, Some(false));
-    assert!(!connection.calls().iter().any(|call| matches!(
-        call.method.as_str(),
-        "Browser.loadProfile" | "Browser.createWindow" | "Browser.createTab"
-    )));
-    let unloaded = call("history", json!({})).await?;
-    assert_eq!(unloaded.is_error, Some(true));
-    assert!(
-        unloaded
-            .content
-            .iter()
-            .filter_map(|content| content.as_text())
-            .any(|content| content.text.contains("profile_not_loaded"))
-    );
-    let loaded = call("browser_profiles", json!({ "action": "load" })).await?;
-    assert_eq!(
-        loaded
-            .structured_content
-            .as_ref()
-            .map(|data| &data["loaded"]),
-        Some(&json!(true))
-    );
-    assert!(
-        !connection
-            .calls()
-            .iter()
-            .any(|call| call.method == "Browser.createWindow")
-    );
-    let empty = call("windows", json!({})).await?;
-    assert_eq!(
-        empty.structured_content.as_ref().map(|data| &data["count"]),
-        Some(&json!(0))
-    );
-    let created = call("windows", json!({ "action": "create" })).await?;
-    assert_eq!(created.is_error, Some(false));
-    let created = created
-        .structured_content
-        .ok_or_else(|| anyhow::anyhow!("window response missing"))?;
-    assert_eq!(created["window"]["browserProfileId"], json!("closed"));
-    assert_eq!(created["window"]["isActive"], json!(false));
-    let opened = call(
-        "tabs",
-        json!({ "action": "new", "url": "https://closed.example.test" }),
-    )
-    .await?;
-    assert_eq!(opened.is_error, Some(false));
-    let calls = connection.calls();
-    let native_open = calls
-        .iter()
-        .find(|call| call.method == "Browser.createTab")
-        .ok_or_else(|| anyhow::anyhow!("tab was not created"))?;
-    assert_eq!(
-        native_open.params["browserContextId"],
-        json!("context-closed")
-    );
-    assert_eq!(
-        native_open.params["windowId"],
-        created["window"]["windowId"]
-    );
-    let status = call("browser_target", json!({})).await?;
-    assert_eq!(
-        status
-            .structured_content
-            .as_ref()
-            .map(|data| &data["binding"]["revision"]),
-        Some(&json!(1))
-    );
-    call("browser_target", json!({ "action": "clear" })).await?;
-    let unbound = call("browser_target", json!({})).await?;
-    assert_eq!(
-        unbound
-            .structured_content
-            .as_ref()
-            .map(|data| &data["bound"]),
-        Some(&json!(false))
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn granular_and_script_paths_project_normal_windows_after_global_reconciliation()
 -> anyhow::Result<()> {
     let connection = FixtureConnection::new();
@@ -944,8 +683,6 @@ async fn granular_and_script_paths_project_normal_windows_after_global_reconcili
     let store = Arc::new(StaticTargetStore::new());
     store.set(intent("eng")).await.map_err(anyhow::Error::msg)?;
     let ctx = ctx(session.clone(), store.clone()).await?;
-    let tabs = data(call(&ctx, "tabs", json!({})).await?)?;
-    assert_eq!(tabs["pages"].as_array().map(Vec::len), Some(2));
     assert_eq!(session.pages.known_page_ids().await.len(), global.len());
     let windows = data(call(&ctx, "windows", json!({})).await?)?;
     assert_eq!(windows["count"], json!(2));
@@ -1256,8 +993,8 @@ async fn bound_raw_policy_and_explicit_window_group_conflicts_fail_before_dispat
     assert!(wrong.is_error && text(&wrong).contains("window_out_of_scope"));
     let grouped = call(
         &captured,
-        "tabs",
-        json!({ "action": "new", "groupId": "group-sales" }),
+        "run",
+        json!({ "code": "await browser.open('about:blank', { tabGroupId: 'group-sales' });" }),
     )
     .await?;
     assert!(
@@ -1474,94 +1211,6 @@ async fn script_creation_default_group_does_not_restrict_explicit_working_window
     assert!(connection.calls().iter().any(
         |call| call.method == "Browser.addTabsToGroup" && call.params["groupId"] == "group-eng"
     ));
-    Ok(())
-}
-
-#[tokio::test]
-async fn granular_creation_default_group_checks_its_actual_window() -> anyhow::Result<()> {
-    let connection = FixtureConnection::new();
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let store = Arc::new(StaticTargetStore::new());
-    store.set(intent("eng")).await.map_err(anyhow::Error::msg)?;
-    let mut captured = ctx(session, store).await?;
-    captured.defaults.default_tab_group_id = Some("group-eng".to_string());
-    assert_eq!(
-        captured
-            .browser
-            .scope()?
-            .and_then(|scope| scope.placement_window),
-        Some(WindowId(20))
-    );
-
-    // A default can move after capture. Consult its actual native window;
-    // comparing only the requested window to the old placement is insufficient.
-    connection.change(|state| {
-        state.groups[0]["windowId"] = json!(10);
-        state
-            .tabs
-            .iter_mut()
-            .find(|tab| tab["tabId"] == 102)
-            .unwrap_or_else(|| panic!("grouped tab missing"))["windowId"] = json!(10);
-    });
-    data(
-        call(
-            &captured,
-            "tabs",
-            json!({ "action": "new", "url": "https://eng.example.test/granular" }),
-        )
-        .await?,
-    )?;
-    let calls = connection.calls();
-    let created = calls
-        .iter()
-        .filter(|call| call.method == "Browser.createTab")
-        .collect::<Vec<_>>();
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0].params["windowId"], json!(20));
-    assert!(
-        !calls
-            .iter()
-            .any(|call| call.method == "Browser.addTabsToGroup")
-    );
-
-    let explicit = call(
-        &captured,
-        "tabs",
-        json!({ "action": "new", "groupId": "group-eng" }),
-    )
-    .await?;
-    assert!(
-        explicit.is_error && text(&explicit).contains("group_out_of_scope"),
-        "{}",
-        text(&explicit)
-    );
-    assert_eq!(
-        connection
-            .calls()
-            .iter()
-            .filter(|call| call.method == "Browser.createTab")
-            .count(),
-        1
-    );
-
-    data(call(&captured, "run", json!({ "code": "return await browser.pages.newPage('https://eng.example.test/moved-group', { windowId: 10 });" })).await?)?;
-    assert!(connection.calls().iter().any(
-        |call| call.method == "Browser.addTabsToGroup" && call.params["groupId"] == "group-eng"
-    ));
-
-    captured.defaults.default_tab_group_id = Some("group-sales".to_string());
-    data(call(&captured, "tabs", json!({ "action": "new" })).await?)?;
-    assert!(
-        !connection
-            .calls()
-            .iter()
-            .any(|call| call.method == "Browser.addTabsToGroup"
-                && call.params["groupId"] == "group-sales")
-    );
     Ok(())
 }
 
@@ -1857,168 +1506,6 @@ async fn capable_native_exposes_run_profile_exports() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn discovery_omits_profile_surfaces_for_older_natives() {
-    let names = |native: NativeCapabilities| {
-        catalog()
-            .into_iter()
-            .filter(|tool| tool.available(native))
-            .map(|tool| tool.name)
-            .collect::<Vec<_>>()
-    };
-    let description = |name: &str, native: NativeCapabilities| {
-        catalog()
-            .into_iter()
-            .find(|tool| tool.name == name)
-            .map(|tool| {
-                tool.to_mcp_tool(native)
-                    .description
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .unwrap_or_default()
-    };
-    let current = crate::tests::current_native();
-    assert!(names(current).contains(&"browser_profiles"));
-    assert!(names(current).contains(&"browser_target"));
-    assert!(description("run", current).contains("Profile management: browser.profiles"));
-    assert!(description("tabs", current).contains("the original Default profile"));
-    assert!(description("windows", current).contains("browser_target task selection"));
-    for older in [older_native(), NativeCapabilities::default()] {
-        let listed = names(older);
-        assert!(!listed.contains(&"browser_profiles"), "{older}");
-        assert!(!listed.contains(&"browser_target"), "{older}");
-        assert!(listed.contains(&"run") && listed.contains(&"tabs"));
-        for tool in ["run", "tabs", "windows"] {
-            let text = description(tool, older);
-            assert!(!text.contains("browser_profiles"), "{older} {tool}: {text}");
-            assert!(!text.contains("browser_target"), "{older} {tool}: {text}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn hidden_tools_keep_stable_schemas_for_cached_clients() -> anyhow::Result<()> {
-    use rmcp::handler::server::ServerHandler;
-    let session = BrowserSession::new_with_native(
-        FixtureConnection::new(),
-        BrowserSessionHooks::default(),
-        older_native(),
-    );
-    let service = BrowserMcpService::new(super::tests::service_options(session));
-    let schema = |name: &str| {
-        service
-            .get_tool(name)
-            .map(|tool| serde_json::to_value(tool.input_schema.as_ref()))
-            .transpose()
-    };
-    let expected = catalog()
-        .into_iter()
-        .find(|tool| tool.name == "browser_target")
-        .map(|tool| serde_json::to_value(tool.input_schema.as_ref()))
-        .transpose()?;
-    assert!(expected.is_some());
-    assert_eq!(schema("browser_target")?, expected);
-    assert!(schema("browser_profiles")?.is_some());
-    let refused = service
-        .call_tool_for_testing("browser_profiles", json!({}), CancellationToken::new())
-        .await?;
-    assert_eq!(refused.is_error, Some(true));
-    Ok(())
-}
-
-#[tokio::test]
-async fn saved_binding_on_an_older_native_runs_unbound_with_one_outer_note() -> anyhow::Result<()> {
-    // The same in-memory selection outlives a browser swap: a capable session saves it, the
-    // provider then yields an older native, and a capable native later applies it again.
-    let connection = FixtureConnection::new();
-    let capable = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let older = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        older_native(),
-    );
-    let use_older = Arc::new(AtomicBool::new(false));
-    let mut options = super::tests::service_options(capable.clone());
-    options.browser_session = None;
-    options.browser_session_provider = Some({
-        let use_older = use_older.clone();
-        Arc::new(move || {
-            let session = if use_older.load(Ordering::SeqCst) {
-                older.clone()
-            } else {
-                capable.clone()
-            };
-            Box::pin(async move { Some(session) })
-        })
-    });
-    let service = BrowserMcpService::new(options);
-    let call = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    let selected = call("browser_target", json!({ "action": "set", "name": "eng" })).await?;
-    assert_eq!(selected.is_error, Some(false));
-
-    use_older.store(true, Ordering::SeqCst);
-    let profile_reads = profile_operations(&connection).len();
-    let note = |result: &rmcp::model::CallToolResult| {
-        result
-            .content
-            .iter()
-            .filter_map(|content| content.as_text())
-            .filter(|content| content.text.contains("was not applied"))
-            .map(|content| content.text.clone())
-            .collect::<Vec<_>>()
-    };
-    let listed = call("tabs", json!({ "action": "list" })).await?;
-    assert_eq!(listed.is_error, Some(false));
-    let notes = note(&listed);
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("saved profile target \"eng\" (eng)"));
-    assert!(notes[0].contains("BrowserOS 0.51.1.3 or newer"));
-    assert!(notes[0].contains("this browser reports BrowserOS 0.51.1.2"));
-    // Unbound routing: the other profile's tab is visible too.
-    assert!(
-        listed
-            .structured_content
-            .as_ref()
-            .and_then(|data| data["pages"].as_array())
-            .is_some_and(|pages| pages.len() == 4)
-    );
-    let script = call(
-        "run",
-        json!({ "code": "const text = JSON.stringify(await browser.pages.list()); return text.includes('was not applied');" }),
-    )
-    .await?;
-    assert_eq!(note(&script).len(), 1);
-    assert_eq!(
-        script
-            .structured_content
-            .as_ref()
-            .map(|data| &data["value"]),
-        Some(&json!(false))
-    );
-    assert_eq!(profile_operations(&connection).len(), profile_reads);
-
-    // A capable native retries the retained selection with live identity checks.
-    use_older.store(false, Ordering::SeqCst);
-    let bound = call("tabs", json!({ "action": "list" })).await?;
-    assert!(note(&bound).is_empty());
-    assert!(
-        bound
-            .structured_content
-            .as_ref()
-            .and_then(|data| data["pages"].as_array())
-            .is_some_and(|pages| pages.len() == 2)
-    );
-    assert!(profile_operations(&connection).len() > profile_reads);
-    Ok(())
-}
-
 fn creations(connection: &FixtureConnection) -> Vec<(String, Value)> {
     connection
         .calls()
@@ -2046,15 +1533,6 @@ async fn tools_and_run_share_the_default_profile_without_a_selection() -> anyhow
     let store = Arc::new(StaticTargetStore::new());
     let ctx = ctx(session, store.clone()).await?;
 
-    data(
-        call(
-            &ctx,
-            "tabs",
-            json!({ "action": "new", "url": "https://tool.test/" }),
-        )
-        .await?,
-    )?;
-    assert_eq!(creations(&connection)[0].1["windowId"], json!(50));
     let run = data(
         call(
             &ctx,
@@ -2103,7 +1581,7 @@ async fn tools_and_run_share_the_default_profile_without_a_selection() -> anyhow
 }
 
 #[tokio::test]
-async fn default_without_a_window_gets_one_from_tabs_and_run() -> anyhow::Result<()> {
+async fn run_opens_one_window_for_a_default_without_one() -> anyhow::Result<()> {
     let connection = FixtureConnection::new().with_default_profile();
     connection.change(|state| {
         state.windows.retain(|window| window["windowId"] != 50);
@@ -2115,14 +1593,21 @@ async fn default_without_a_window_gets_one_from_tabs_and_run() -> anyhow::Result
         crate::tests::current_native(),
     );
     let listing_ctx = ctx(session.clone(), Arc::new(StaticTargetStore::new())).await?;
-    data(call(&listing_ctx, "tabs", json!({ "action": "list" })).await?)?;
+    data(
+        call(
+            &listing_ctx,
+            "run",
+            json!({ "code": "return await browser.pages.list()" }),
+        )
+        .await?,
+    )?;
     assert!(creations(&connection).is_empty(), "listing opened a window");
 
     data(
         call(
             &listing_ctx,
-            "tabs",
-            json!({ "action": "new", "url": "https://first.test/" }),
+            "run",
+            json!({ "code": "await browser.open('https://first.test/')" }),
         )
         .await?,
     )?;
@@ -2152,7 +1637,7 @@ async fn default_without_a_window_gets_one_from_tabs_and_run() -> anyhow::Result
             .iter()
             .any(|call| call.method == "Page.navigate"
                 && call.params["url"] == "https://first.test/"),
-        "tabs new did not navigate the new tab"
+        "browser.open did not navigate the new tab"
     );
 
     // The next call captures that window as Default's placement and creates tabs there.
@@ -2166,55 +1651,6 @@ async fn default_without_a_window_gets_one_from_tabs_and_run() -> anyhow::Result
     assert_eq!(created.len(), 3, "{created:?}");
     assert_eq!(created[2].0, "Browser.createTab");
     assert_eq!(created[2].1["windowId"], window["windowId"]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn explicit_selection_overrides_default_and_clear_restores_it() -> anyhow::Result<()> {
-    let connection = FixtureConnection::new().with_default_profile();
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let service = BrowserMcpService::new(super::tests::service_options(session.clone()));
-    let call_service = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    let tab_window = |result: &rmcp::model::CallToolResult| {
-        connection
-            .calls()
-            .into_iter()
-            .rfind(|call| call.method == "Browser.createTab")
-            .map(|call| call.params["windowId"].clone())
-            .filter(|_| result.is_error != Some(true))
-    };
-
-    let defaulted = call_service("tabs", json!({ "action": "new" })).await?;
-    assert_eq!(tab_window(&defaulted), Some(json!(50)));
-    call_service("browser_target", json!({ "action": "set", "name": "eng" })).await?;
-    let explicit = call_service("tabs", json!({ "action": "new" })).await?;
-    assert_eq!(tab_window(&explicit), Some(json!(20)));
-
-    // A strict pin stays strict; it never widens back to Default.
-    call_service(
-        "browser_target",
-        json!({ "action": "set_window", "windowId": 10, "strict": true }),
-    )
-    .await?;
-    let pinned = call_service("tabs", json!({ "action": "new" })).await?;
-    assert_eq!(tab_window(&pinned), Some(json!(10)));
-
-    call_service("browser_target", json!({ "action": "clear" })).await?;
-    let cleared = call_service("tabs", json!({ "action": "new" })).await?;
-    assert_eq!(tab_window(&cleared), Some(json!(50)));
-    let get = call_service("browser_target", json!({})).await?;
-    let data = get.structured_content.unwrap_or_default();
-    assert_eq!(data["bound"], json!(false));
-    assert_eq!(
-        data["default"]["status"]["profile"]["directory"],
-        json!("Default")
-    );
     Ok(())
 }
 
@@ -2235,106 +1671,6 @@ async fn an_admitted_default_view_ignores_a_later_selection() -> anyhow::Result<
             .await?,
     )?;
     assert_eq!(run["value"]["windowId"], json!(50), "{run}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn missing_default_refuses_work_but_selection_recovers() -> anyhow::Result<()> {
-    // This fixture has no profile with directory "Default" (deleted or never created).
-    let connection = FixtureConnection::new();
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let service = BrowserMcpService::new(super::tests::service_options(session));
-    let call_service = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    for (name, args) in [
-        ("tabs", json!({ "action": "new" })),
-        (
-            "run",
-            json!({ "code": "return await browser.open('https://nowhere.test/');" }),
-        ),
-        ("windows", json!({ "action": "create" })),
-    ] {
-        let refused = call_service(name, args).await?;
-        assert_eq!(refused.is_error, Some(true), "{name}");
-        assert!(
-            refused
-                .content
-                .iter()
-                .filter_map(|content| content.as_text())
-                .any(|content| content.text.contains("default_profile_unavailable")),
-            "{name}: {refused:?}"
-        );
-    }
-    assert!(creations(&connection).is_empty());
-    let get = call_service("browser_target", json!({})).await?;
-    assert!(get.structured_content.as_ref().is_some_and(|data| {
-        data["default"]["status"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("default_profile_unavailable"))
-    }));
-    // Profile management is admitted without the default and recovers explicitly.
-    let selected =
-        call_service("browser_target", json!({ "action": "set", "name": "eng" })).await?;
-    assert_eq!(selected.is_error, Some(false));
-    let opened = call_service("tabs", json!({ "action": "new" })).await?;
-    assert_eq!(opened.is_error, Some(false), "{opened:?}");
-    assert_eq!(creations(&connection)[0].1["windowId"], json!(20));
-    Ok(())
-}
-
-#[tokio::test]
-async fn profile_management_never_loads_an_unloaded_default() -> anyhow::Result<()> {
-    let connection = FixtureConnection::new().with_default_profile();
-    connection.change(|state| {
-        let original = state
-            .profiles
-            .iter_mut()
-            .find(|profile| profile["directory"] == "Default");
-        if let Some(original) = original {
-            original["loaded"] = json!(false);
-            if let Some(fields) = original.as_object_mut() {
-                fields.remove("browserContextId");
-            }
-        }
-    });
-    let session = BrowserSession::new_with_native(
-        connection.clone(),
-        BrowserSessionHooks::default(),
-        crate::tests::current_native(),
-    );
-    let service = BrowserMcpService::new(super::tests::service_options(session));
-    let call_service = |name: &'static str, args: Value| {
-        service.call_tool_for_testing(name, args, CancellationToken::new())
-    };
-    let loads = || {
-        connection
-            .calls()
-            .iter()
-            .filter(|call| call.method == "Browser.loadProfile")
-            .count()
-    };
-    for (name, args) in [
-        ("browser_profiles", json!({ "action": "list" })),
-        ("browser_target", json!({})),
-        (
-            "browser_target",
-            json!({ "action": "set", "name": "sales" }),
-        ),
-        ("browser_target", json!({ "action": "clear" })),
-    ] {
-        let result = call_service(name, args.clone()).await?;
-        assert_eq!(result.is_error, Some(false), "{name} {args}: {result:?}");
-    }
-    assert_eq!(loads(), 0, "management loaded the default profile");
-    // Ordinary work needs Default's live context, so it loads that existing profile.
-    let listed = call_service("tabs", json!({ "action": "list" })).await?;
-    assert_eq!(listed.is_error, Some(false), "{listed:?}");
-    assert_eq!(loads(), 1);
     Ok(())
 }
 
@@ -2393,7 +1729,12 @@ async fn bound_snapshots_find_clickables_through_the_dom_capture() -> anyhow::Re
         .page_id
         .0;
 
-    let snapshot = call(&ctx, "snapshot", json!({ "page": page })).await?;
+    let snapshot = call(
+        &ctx,
+        "run",
+        json!({ "code": format!("return (await browser.page({page}).snapshot()).text") }),
+    )
+    .await?;
 
     let output = text(&snapshot);
     assert!(!snapshot.is_error, "{output}");
@@ -2694,7 +2035,12 @@ async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_ta
     });
     connection.change(|state| state.drop_group_on_create = Some("group-eng".into()));
 
-    let opened = call(&captured, "tabs", json!({ "action": "new" })).await?;
+    let opened = call(
+        &captured,
+        "run",
+        json!({ "code": "await browser.open('about:blank')" }),
+    )
+    .await?;
     assert!(!opened.is_error, "{}", text(&opened));
     let calls = connection.calls();
     let created = calls
@@ -2754,8 +2100,8 @@ async fn explicit_group_gone_mid_open_errors_and_closes_its_tab() -> anyhow::Res
 
     let explicit = call(
         &captured,
-        "tabs",
-        json!({ "action": "new", "groupId": "group-eng" }),
+        "run",
+        json!({ "code": "await browser.open('about:blank', { tabGroupId: 'group-eng' });" }),
     )
     .await?;
     assert!(

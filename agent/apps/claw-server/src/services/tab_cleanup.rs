@@ -261,7 +261,7 @@ mod tests {
             "agent".into(),
             1,
         );
-        ledger.enqueue_release_tab_for_session(101, "owner".into());
+        ledger.enqueue_release_claims_for_session("owner".into());
         ledger.drain_writes().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

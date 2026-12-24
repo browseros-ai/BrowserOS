@@ -53,32 +53,16 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         let Some(identity) = &context.call.identity else {
             return Ok(None);
         };
-        // `run` has no top-level page argument, so the outer arguments cannot say which
-        // pages a script touched. The script hook recorded them; report those instead.
-        if let Some(notice) = run_script_notice(context.call) {
-            return Ok(Some(append_notice(context.result, notice)));
-        }
         let Some(page_id) = extract_page_id(context.call) else {
             return Ok(None);
         };
         let page_id = PageId(page_id);
 
-        // Close cleanup releases the claim before this runs, so a close reads the
-        // owner dispatch recorded up front. A call that skipped that step falls
-        // back to the live claim.
-        let owner = match (
-            &context.call.owner_before_close,
-            context.call.flags.close_page,
-        ) {
-            (Some(owner), true) => Some(owner.clone()),
-            _ => context.call.state.sessions.owner_of_page(&page_id).await,
-        };
+        let owner = context.call.state.sessions.owner_of_page(&page_id).await;
         let notice = match owner {
             // Claimed by this conversation: the ordinary case, say nothing.
             Some(owner) if owner == identity.ownership_key => return Ok(None),
             Some(owner) => {
-                // Same source `tabs list` labels from, so a page reads the same way
-                // whether the agent listed it or acted on it.
                 let label = context
                     .call
                     .state
@@ -142,23 +126,6 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
     })
 }
 
-/// Summarises the pages a `run` script touched that were not its own.
-fn run_script_notice(call: &crate::api::mcp::dispatch::ToolCall) -> Option<String> {
-    let pages = call.foreign_pages.lock().ok()?;
-    if pages.is_empty() {
-        return None;
-    }
-    let listed = pages
-        .iter()
-        .map(|(page, owner)| format!("page {page} belongs to {owner}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    Some(format!(
-        "Note: this script used tabs that are not yours. {listed}. You are allowed to use \
-         them; leave them as you found them unless the user asked you to change them."
-    ))
-}
-
 /// Adds the note as an extra text block, leaving the original content untouched so a
 /// caller parsing the first block is unaffected.
 fn append_notice(result: &ToolResult, notice: String) -> ToolResult {
@@ -212,8 +179,8 @@ mod tests {
     #[tokio::test]
     async fn an_own_earlier_session_is_named_as_reclaimable() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::grouped_pipeline_call(
-            "evaluate_in_page",
-            serde_json::json!({ "page": 7, "code": "return 1" }),
+            "navigate",
+            serde_json::json!({ "page": 7, "action": "back" }),
         )
         .await?;
         let text = note_on_own_earlier_page(&call).await?;
@@ -231,8 +198,8 @@ mod tests {
     #[tokio::test]
     async fn an_own_earlier_session_names_no_group_under_explicit_grouping() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::pipeline_call(
-            "evaluate_in_page",
-            serde_json::json!({ "page": 7, "code": "return 1" }),
+            "navigate",
+            serde_json::json!({ "page": 7, "action": "back" }),
         )
         .await?;
         let text = note_on_own_earlier_page(&call).await?;
@@ -265,7 +232,7 @@ mod tests {
             .ownership()
             .claim_page(earlier.convo_id().clone(), PageId(7))
             .await;
-        let result = ToolResult::text("script returned 1", None);
+        let result = ToolResult::text("navigated", None);
         let annotated = apply(ToolEffectContext {
             call,
             result: &result,
@@ -283,8 +250,8 @@ mod tests {
     #[tokio::test]
     async fn an_own_retired_session_is_still_named_as_reclaimable() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::grouped_pipeline_call(
-            "evaluate_in_page",
-            serde_json::json!({ "page": 7, "code": "return 1" }),
+            "navigate",
+            serde_json::json!({ "page": 7, "action": "back" }),
         )
         .await?;
         let slug = call
@@ -300,7 +267,7 @@ mod tests {
             .ownership()
             .claim_page(ConvoId::new(format!("{slug}-prior")), PageId(7))
             .await;
-        let result = ToolResult::text("script returned 1", None);
+        let result = ToolResult::text("navigated", None);
         let annotated = apply(ToolEffectContext {
             call: &call,
             result: &result,
@@ -376,48 +343,6 @@ mod tests {
 
         let ok = ToolResult::text("navigated", None);
         assert!(run(&call, &ok).await.is_none(), "own pages need no notice");
-        Ok(())
-    }
-
-    /// `run` takes no `page` argument, so without the script hook's record the agent
-    /// would be told nothing about the tabs its script actually used.
-    #[tokio::test]
-    async fn a_run_script_reports_the_foreign_pages_it_touched() -> anyhow::Result<()> {
-        let call =
-            crate::api::mcp::test_support::pipeline_call("run", json!({ "code": "return 1" }))
-                .await?;
-        {
-            let mut pages = call
-                .foreign_pages
-                .lock()
-                .map_err(|_| anyhow::anyhow!("foreign_pages poisoned"))?;
-            pages.insert(7, "another agent (research)".to_string());
-            pages.insert(9, "the user".to_string());
-        }
-
-        let ok = ToolResult::text("script returned 1", None);
-        let annotated = run(&call, &ok)
-            .await
-            .unwrap_or_else(|| panic!("expected a notice"));
-        assert!(!annotated.is_error, "ownership must never fail a call");
-        let text = text_of(&annotated);
-        assert!(text.contains("script returned 1"), "original lost: {text}");
-        assert!(
-            text.contains("page 7 belongs to another agent (research)"),
-            "{text}"
-        );
-        assert!(text.contains("page 9 belongs to the user"), "{text}");
-        Ok(())
-    }
-
-    /// A script that stayed in its own tabs is not annotated.
-    #[tokio::test]
-    async fn a_run_script_in_its_own_tabs_is_quiet() -> anyhow::Result<()> {
-        let call =
-            crate::api::mcp::test_support::pipeline_call("run", json!({ "code": "return 1" }))
-                .await?;
-        let ok = ToolResult::text("script returned 1", None);
-        assert!(run(&call, &ok).await.is_none());
         Ok(())
     }
 

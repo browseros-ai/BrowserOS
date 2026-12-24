@@ -27,30 +27,6 @@ pub struct SessionTabLedger {
     claim_writes: mpsc::UnboundedSender<ClaimWrite>,
 }
 
-#[cfg(test)]
-pub(crate) struct SessionTabSnapshot {
-    pub id: i64,
-    pub session_id: String,
-    pub tab_id: i64,
-    pub opened_target_id: Option<String>,
-    pub claimed_at: i64,
-    pub released_at: Option<i64>,
-}
-
-#[cfg(test)]
-impl From<session_tabs::Model> for SessionTabSnapshot {
-    fn from(row: session_tabs::Model) -> Self {
-        Self {
-            id: row.id,
-            session_id: row.session_id,
-            tab_id: row.tab_id,
-            opened_target_id: row.opened_target_id,
-            claimed_at: row.claimed_at,
-            released_at: row.released_at,
-        }
-    }
-}
-
 #[derive(Debug)]
 enum ClaimWrite {
     ClaimTarget {
@@ -82,11 +58,6 @@ enum ClaimWrite {
         tab_id: i64,
         opened_target_id: String,
         claimed_at: i64,
-    },
-    ReleaseTabForSession {
-        tab_id: i64,
-        session_id: String,
-        released_at: i64,
     },
     HandOverTabs {
         from_session_id: String,
@@ -131,34 +102,6 @@ impl SessionTabLedger {
             .await?
             .iter()
             .all(|claim| claim.released_at.is_some()))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn first_session_tab(&self) -> AppResult<Option<SessionTabSnapshot>> {
-        Ok(SessionTabs::find()
-            .one(self.db.connection())
-            .await?
-            .map(SessionTabSnapshot::from))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn session_tab_claimed_at(
-        &self,
-        claimed_at: i64,
-    ) -> AppResult<Option<SessionTabSnapshot>> {
-        Ok(SessionTabs::find()
-            .filter(session_tabs::Column::ClaimedAt.eq(claimed_at))
-            .one(self.db.connection())
-            .await?
-            .map(SessionTabSnapshot::from))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn session_tab_by_id(&self, id: i64) -> AppResult<Option<SessionTabSnapshot>> {
-        Ok(SessionTabs::find_by_id(id)
-            .one(self.db.connection())
-            .await?
-            .map(SessionTabSnapshot::from))
     }
 
     /// Closes every open claim when CDP reports that its target was destroyed.
@@ -260,14 +203,6 @@ impl SessionTabLedger {
             tab_id,
             opened_target_id,
             claimed_at,
-        });
-    }
-
-    pub fn enqueue_release_tab_for_session(&self, tab_id: i64, session_id: String) {
-        self.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id,
-            session_id,
-            released_at: now_epoch_ms(),
         });
     }
 
@@ -474,13 +409,6 @@ async fn run_claim_writes(db: Database, mut receiver: mpsc::UnboundedReceiver<Cl
             )
             .await
             .map(|_| ()),
-            ClaimWrite::ReleaseTabForSession {
-                tab_id,
-                session_id,
-                released_at,
-            } => release_tab_for_session(db.connection(), *tab_id, session_id, *released_at)
-                .await
-                .map(|_| ()),
             ClaimWrite::HandOverTabs {
                 from_session_id,
                 to_session_id,
@@ -658,22 +586,6 @@ async fn inherit_tab_ownership(
     .map(Some)
 }
 
-async fn release_tab_for_session(
-    db: &sea_orm::DatabaseConnection,
-    tab_id: i64,
-    session_id: &str,
-    released_at: i64,
-) -> AppResult<u64> {
-    let result = SessionTabs::update_many()
-        .col_expr(session_tabs::Column::ReleasedAt, Expr::value(released_at))
-        .filter(session_tabs::Column::TabId.eq(tab_id))
-        .filter(session_tabs::Column::SessionId.eq(session_id))
-        .filter(session_tabs::Column::ReleasedAt.is_null())
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected)
-}
-
 async fn release_claims_for_target(
     db: &sea_orm::DatabaseConnection,
     target_id: &str,
@@ -724,21 +636,28 @@ mod tests {
         let dir = tempdir()?;
         let ledger =
             SessionTabLedger::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
-        for (tab_id, session) in [(7, "session-a"), (8, "session-a"), (9, "session-a")] {
-            ledger.enqueue_claim_tab_for_session(
-                tab_id,
-                Some(format!("target-{tab_id}")),
-                session.to_string(),
-                "agent-a".to_string(),
-                100,
-            );
-        }
-        // Tab 8 was closed before the task ended; tab 9 was taken by another task since.
-        ledger.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id: 8,
+        // Tab 8 belongs to an earlier ownership window. Only the last window
+        // can pass to the successor, and tab 9 has since changed hands.
+        ledger.enqueue_claim_tab_for_session(
+            8,
+            Some("target-8".into()),
+            "session-a".into(),
+            "agent-a".into(),
+            100,
+        );
+        ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "session-a".to_string(),
             released_at: 150,
         });
+        for tab_id in [7, 9] {
+            ledger.enqueue_claim_tab_for_session(
+                tab_id,
+                Some(format!("target-{tab_id}")),
+                "session-a".to_string(),
+                "agent-a".to_string(),
+                200,
+            );
+        }
         ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "session-a".to_string(),
             released_at: 300,
@@ -805,7 +724,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_tab_release_preserves_the_observed_boundary() -> anyhow::Result<()> {
+    async fn queued_session_release_preserves_the_observed_tab_boundary() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let ledger =
             SessionTabLedger::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
@@ -816,8 +735,7 @@ mod tests {
             "agent-a".to_string(),
             100,
         );
-        ledger.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id: 11,
+        ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "session-a".to_string(),
             released_at: 150,
         });
@@ -844,8 +762,7 @@ mod tests {
             "agent-a".to_string(),
             50,
         );
-        ledger.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id: 11,
+        ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "session-a".to_string(),
             released_at: 100,
         });
@@ -865,8 +782,7 @@ mod tests {
             "agent-c".to_string(),
             70,
         );
-        ledger.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id: 13,
+        ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "session-c".to_string(),
             released_at: 500,
         });
@@ -905,8 +821,7 @@ mod tests {
         ledger.enqueue_claim_tab_for_session(21, None, "s-a".to_string(), "a-a".to_string(), 10);
         // tab 22: claimed then released -> not owned.
         ledger.enqueue_claim_tab_for_session(22, None, "s-b".to_string(), "a-b".to_string(), 10);
-        ledger.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id: 22,
+        ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "s-b".to_string(),
             released_at: 20,
         });
@@ -930,8 +845,7 @@ mod tests {
         ledger.drain_writes().await;
         assert!(!ledger.tab_recording_should_stop(32).await?);
         // Released (ownership ended) -> stop.
-        ledger.enqueue_claim_write(ClaimWrite::ReleaseTabForSession {
-            tab_id: 32,
+        ledger.enqueue_claim_write(ClaimWrite::ReleaseSession {
             session_id: "s-a".to_string(),
             released_at: 20,
         });
