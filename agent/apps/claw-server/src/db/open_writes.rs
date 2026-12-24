@@ -22,6 +22,7 @@ pub(crate) struct Attempt<'a> {
     key: String,
     baseline: Option<HashSet<String>>,
     owner_deadline_ms: i64,
+    created: bool,
 }
 
 impl Drop for Attempt<'_> {
@@ -102,6 +103,7 @@ impl OpenWrites {
             baseline: None,
             owner_deadline_ms: now_epoch_ms()
                 .saturating_add(i64::try_from(owner_window.as_millis()).unwrap_or(i64::MAX)),
+            created: false,
         };
         let db = self.db.connection();
         db.execute(Statement::from_sql_and_values(
@@ -180,6 +182,7 @@ impl OpenWrites {
             if inserted.rows_affected() != 1 {
                 return Ok(None);
             }
+            attempt.created = true;
         }
         Ok(Some(attempt))
     }
@@ -205,23 +208,40 @@ impl Attempt<'_> {
     /// interval between a negative recheck and its authorized retry.
     pub(crate) async fn open(&self, records: &[String]) -> AppResult<()> {
         let baseline: HashSet<_> = records.iter().map(digest).collect();
-        let updated = self.store
-            .db
-            .connection()
-            .execute(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                "UPDATE open_skill_writes SET baseline_json=?, opened_at_ms=?, owner_id=?, owner_deadline_ms=?
-                 WHERE write_key=? AND owner_id=?",
-                [
-                    serde_json::to_string(&baseline)?.into(),
-                    now_epoch_ms().into(),
-                    self.store.owner_id.clone().into(),
-                    self.owner_deadline_ms.into(),
-                    self.key.clone().into(),
-                    self.store.owner_id.clone().into(),
-                ],
-            ))
-            .await?;
+        let updated = if self.created {
+            self.store
+                .db
+                .connection()
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE open_skill_writes SET baseline_json=?, opened_at_ms=?, owner_deadline_ms=?
+                     WHERE write_key=? AND owner_id=?",
+                    [
+                        serde_json::to_string(&baseline)?.into(),
+                        now_epoch_ms().into(),
+                        self.owner_deadline_ms.into(),
+                        self.key.clone().into(),
+                        self.store.owner_id.clone().into(),
+                    ],
+                ))
+                .await?
+        } else {
+            // A recheck inherits the earlier baseline. Replacing it here would
+            // let a later pre-send handback erase evidence from the first run.
+            self.store
+                .db
+                .connection()
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE open_skill_writes SET owner_deadline_ms=? WHERE write_key=? AND owner_id=?",
+                    [
+                        self.owner_deadline_ms.into(),
+                        self.key.clone().into(),
+                        self.store.owner_id.clone().into(),
+                    ],
+                ))
+                .await?
+        };
         if updated.rows_affected() != 1 {
             return Err(crate::error::AppError::Internal(
                 "write reservation ownership was lost before dispatch".into(),

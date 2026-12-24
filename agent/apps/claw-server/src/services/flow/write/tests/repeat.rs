@@ -122,6 +122,82 @@ async fn duplicate_cases_each_add_exactly_one_item() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn pre_send_retry_keeps_inherited_guard_for_third_ordinary_attempt() -> anyhow::Result<()> {
+    let table: Value = serde_json::from_str(TABLE)?;
+    let inputs = Map::from_iter([("title".into(), json!("Book"))]);
+    let doc = flow()?;
+    let dir = tempfile::tempdir()?;
+    let store = OpenWrites::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+    let mut shop = Shop::new(
+        &table,
+        &json!({"shop":{"behaviour":"noop"},"seed":{"otherInCart":1}}),
+        1,
+    );
+    let first_guard = Guard {
+        store: &store,
+        name: &doc.meta.name,
+        profile: "Default",
+        after_check: false,
+    };
+    assert!(matches!(
+        live(&shop, &doc, &inputs, first_guard, Duration::ZERO, INTERVAL).await?,
+        Live::Ran(Outcome::NeedsAgent(_))
+    ));
+    assert_eq!(shop.state().attempts, 1);
+    shop.stale = None;
+
+    let miss = Script(outcome::parse(
+        &json!({"status":"needs_agent", "kind":"target_mismatch", "step":1, "committed":false}),
+    ));
+    let retry_guard = Guard {
+        store: &store,
+        name: &doc.meta.name,
+        profile: "Default",
+        after_check: true,
+    };
+    assert!(matches!(
+        live(&miss, &doc, &inputs, retry_guard, Duration::ZERO, INTERVAL).await?,
+        Live::Ran(Outcome::NeedsAgent(ref why)) if why.kind == "target_mismatch"
+    ));
+    let third_guard = Guard {
+        store: &store,
+        name: &doc.meta.name,
+        profile: "Default",
+        after_check: false,
+    };
+    assert!(matches!(
+        live(&shop, &doc, &inputs, third_guard, Duration::ZERO, INTERVAL).await?,
+        Live::Refused
+    ));
+    assert_eq!(shop.state().attempts, 1);
+
+    // The recheck saw only a subset of the original ledger. Restoring the
+    // removed row must not make it look like a newly completed write.
+    shop.stale = Some(
+        table["page"]["cartLine"]
+            .as_str()
+            .unwrap_or_default()
+            .replace(
+                "<title>",
+                table["items"]["other"]["title"].as_str().unwrap_or_default(),
+            )
+            .replace("<quantity>", "1"),
+    );
+    let final_guard = Guard {
+        store: &store,
+        name: &doc.meta.name,
+        profile: "Default",
+        after_check: true,
+    };
+    assert!(matches!(
+        live(&shop, &doc, &inputs, final_guard, Duration::ZERO, INTERVAL).await?,
+        Live::Ran(Outcome::NeedsAgent(_))
+    ));
+    assert_eq!(shop.state().attempts, 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unreadable_recheck_leaves_the_original_write_open() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = OpenWrites::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);

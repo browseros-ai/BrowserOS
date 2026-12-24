@@ -105,7 +105,8 @@ pub(crate) async fn live(
     attempt.open(&baseline).await?;
     let outcome = run.submit(&baseline, budget, interval).await;
     if matches!(&outcome, Outcome::Done { .. })
-        || matches!(&outcome, Outcome::NeedsAgent(why) if before_commit(doc, why))
+        || (!attempt.is_recheck()
+            && matches!(&outcome, Outcome::NeedsAgent(why) if before_commit(doc, why)))
     {
         attempt.resolve().await?;
     }
