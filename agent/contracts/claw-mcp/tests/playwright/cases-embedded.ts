@@ -603,10 +603,14 @@ export const embeddedCases: ContractCase[] = [
         },
         async ({ openSession }) => {
           const session = await openSession('solver')
-          const tool = (await session.listTools()).find(
-            (tool) => tool.name === 'run',
+          const tools = await session.listTools()
+          assert.deepEqual(
+            tools.map((tool) => tool.name),
+            ['run'],
           )
-          assert(tool?.description?.includes('neo.solveCaptcha(page)'))
+          assert(tools[0]?.description?.includes('neo.solveCaptcha(page)'))
+          const stale = await session.callTool('solve_captcha', { page: 1 })
+          assert.match(expectError(stale), /run/)
           const result = await session.callTool('run', {
             code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))}); return await neo.solveCaptcha(page)`,
           })

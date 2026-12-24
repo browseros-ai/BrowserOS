@@ -268,7 +268,6 @@ pub struct NamedToolObserver {
 // the user's tabs and on other agents' tabs; it is simply told whose they are, by
 // `effects::page_ownership_notice`. See that module for why.
 const GUARDS: &[ToolGuard] = &[
-    guards::captcha_busy::guard,
     guards::person_control::guard,
     guards::navigate_scheme::guard,
     guards::browser_connected::guard,
@@ -300,10 +299,6 @@ const EFFECTS: &[NamedToolEffect] = &[
         // never changes it beyond appending a note. Informational only.
         name: "page-ownership-notice",
         run: effects::page_ownership_notice::apply,
-    },
-    NamedToolEffect {
-        name: "captcha-status",
-        run: effects::captcha_status::apply,
     },
     NamedToolEffect {
         // Also an appended label: a saved profile target the native could not apply.
@@ -2382,7 +2377,6 @@ mod tests {
                 "tab-groups",
                 "session-naming",
                 "page-ownership-notice",
-                "captcha-status",
                 "scope-notice",
                 "helper-discovery",
             ]
@@ -2390,12 +2384,12 @@ mod tests {
         // Ownership must never gate a dispatch. It is a label telling an agent whose
         // tab it is looking at, and agents are allowed to use the user's tabs and other
         // agents' tabs. This assertion exists so the guard that used to refuse them
-        // cannot be reintroduced without someone deleting this line on purpose. The
-        // fourth guard, person_control, refuses only a page the person took over
+        // cannot be reintroduced without someone deleting this line on purpose.
+        // The person_control guard refuses only a page the person took over
         // from the working overlay, whoever owns it.
         assert_eq!(
             GUARDS.len(),
-            4,
+            3,
             "a guard was added. Ownership must not be one of them: it informs, it never blocks"
         );
         assert_eq!(

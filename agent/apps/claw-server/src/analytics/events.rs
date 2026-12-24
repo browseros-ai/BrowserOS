@@ -353,8 +353,8 @@ fn normalize_token(value: &Value, accepted: &[&str]) -> Option<Value> {
         .then(|| Value::String(raw.to_string()))
 }
 
-/// Tools the server registers next to the shared browser catalog. Usage reports keep their names;
-/// anything else is dropped or reported as `other`.
+/// Usage reports recognize these operation names alongside legacy catalog names.
+/// The MCP service advertises only `run`.
 const SERVER_TOOL_NAMES: [&str; 7] = [
     "save_skill",
     "mark_skill_run",

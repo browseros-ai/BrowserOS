@@ -1,14 +1,11 @@
-pub mod captcha;
 pub mod dispatch;
 pub mod distill;
 pub mod effects;
 pub mod guards;
 pub mod helper_runtime;
-pub mod hosted;
 pub mod naming;
 pub mod observers;
 mod page_naming;
-mod prompt;
 pub mod pursue;
 pub mod script_hook;
 mod service;
@@ -28,10 +25,6 @@ use rmcp::transport::streamable_http_server::{
 use std::{sync::Arc, time::Duration};
 
 pub use service::ClawMcpService;
-// Re-exported so the route tests assert against the real text instead of keeping a
-// copy of it, which is what let the two drift apart.
-pub use session_handle::SESSION_ARG_DESCRIPTION;
-
 /// Builds the shared MCP service used by both streamable HTTP and stdio.
 #[must_use]
 pub fn browser_mcp_service(state: AppState) -> ClawMcpService {

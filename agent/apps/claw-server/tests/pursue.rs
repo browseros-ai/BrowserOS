@@ -140,10 +140,6 @@ async fn post(
     Ok((status, headers, value))
 }
 
-async fn connect(app: &TestApp) -> anyhow::Result<String> {
-    Ok(connect_reading_instructions(app).await?.0)
-}
-
 /// Connects as an agent does, returning the session and the instructions the server sent.
 async fn connect_reading_instructions(app: &TestApp) -> anyhow::Result<(String, String)> {
     let initialize = json!({
@@ -220,35 +216,6 @@ async fn call_pursue(app: &TestApp, session: &str) -> anyhow::Result<Value> {
     .await?;
     assert_eq!(status, StatusCode::OK);
     Ok(body)
-}
-
-#[tokio::test]
-async fn a_hosted_server_refuses_pursue_by_name() -> anyhow::Result<()> {
-    let app = test_app_with_behavior(
-        Setup {
-            mode: ServerMode::Hosted,
-            ..ULTRAFAST_DESKTOP
-        },
-        Behavior::defaults(ServerMode::Hosted),
-    )
-    .await?;
-    let session = connect(&app).await?;
-    assert!(
-        !listed(&app, &session)
-            .await?
-            .contains(&"pursue".to_string())
-    );
-
-    let body = call_pursue(&app, &session).await?;
-
-    assert_eq!(body["result"]["isError"], true, "{body:?}");
-    assert!(
-        body["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Use run")
-    );
-    Ok(())
 }
 
 #[path = "playwright/pursue.rs"]

@@ -1,17 +1,10 @@
 //! Verify that the Playwright tool list and refusals reach the actual HTTP wire.
-//! This fixture uses the same disposable native peer as the catalog tests.
 
 use super::*;
-use claw_server::config::{Behavior, ServerMode};
-
 #[tokio::test]
 async fn desktop_targeting_tools_are_unlisted_and_refused_without_starting_a_task()
 -> anyhow::Result<()> {
-    let peer = HttpPeer::start_configured(|config| {
-        config.mode = ServerMode::Desktop;
-        config.behavior = Behavior::defaults(ServerMode::Desktop);
-    })
-    .await?;
+    let peer = HttpPeer::desktop().await?;
     let tools = peer.request("tools/list", json!({})).await?;
     let names = tools["tools"]
         .as_array()

@@ -3,7 +3,6 @@ pub mod audit;
 pub mod audit_settings;
 pub mod billing;
 pub mod browser;
-pub mod captcha;
 pub mod capture;
 pub mod claude_desktop;
 pub mod cockpit;

@@ -149,7 +149,6 @@ async function statelessRun(
     code: string
     session?: string
     agentName?: string
-    taskName?: string
   },
 ) {
   const result = await statelessRequest(baseUrl, id, {
@@ -292,12 +291,11 @@ export const neoRunCases: ContractCase[] = [
             `the second run lost its page: ${JSON.stringify(second)}`,
           )
         }
-        // The SDK refuses unknown arguments. Successful runs with these host
-        // fields prove the MCP boundary removes them before forwarding.
+        // The SDK refuses unknown arguments. Both calls must succeed after the
+        // MCP service removes agentName and session before forwarding.
         const modernFirst = await statelessRun(baseUrl, 101, {
           code: `await page.goto(${JSON.stringify(url)}); return await page.title()`,
           agentName: 'neo-stateless-agent',
-          taskName: 'Stateless Playwright continuity',
         })
         if (modernFirst.value !== 'Form fixture') {
           throw new Error(

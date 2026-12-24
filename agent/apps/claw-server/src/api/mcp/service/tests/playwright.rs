@@ -1,63 +1,52 @@
 use super::*;
 use crate::api::mcp::service::playwright::surface;
 use crate::api::mcp::test_support::desktop_playwright_call;
+use crate::config::ServerMode;
+use crate::services::{
+    agent_settings::HumanHelp,
+    neo::methods::{
+        AWAIT_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
+        RUN_SKILL_TOOL_NAME, SAVE_SKILL_TOOL_NAME,
+    },
+};
 use serde_json::json;
 
-async fn viewport_test_service(mode: ServerMode) -> anyhow::Result<ClawMcpService> {
-    let call = if mode.is_hosted() {
-        hosted_tool_call("tabs", json!({})).await?
-    } else {
-        desktop_playwright_call("tabs", json!({})).await?
-    };
-    Ok(super::viewport_test_service(call).await)
-}
-
-async fn assert_solve_captcha_is_absent(service: ClawMcpService) -> anyhow::Result<()> {
-    assert!(
-        !service
-            .listed_tools(true)
-            .iter()
-            .any(|tool| tool.name == "solve_captcha")
-    );
-    assert!(service.get_tool("solve_captcha").is_none());
+#[tokio::test]
+async fn desktop_refuses_stale_solver_and_viewport_calls_before_session_start() -> anyhow::Result<()>
+{
+    let call = desktop_playwright_call("run", json!({})).await?;
+    let service = ClawMcpService::new(call.state);
     let (_client, transport) = tokio::io::duplex(4096);
     let running = rmcp::service::serve_directly(service, transport, None);
-    let context = RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
-    let result = running
-        .service()
-        .call_tool(
-            CallToolRequestParams::new("solve_captcha")
-                .with_arguments(serde_json::from_value(json!({"page": 1}))?),
-            context,
-        )
-        .await;
-    if running.service().mode().is_hosted() {
-        assert!(matches!(result, Err(error) if error.code.0 == -32601));
-    } else {
-        let Ok(CallToolResponse::Complete(result)) = result else {
-            panic!("expected tool refusal")
+    let service = running.service();
+    let sessions = service.state.sessions.count().await;
+    for (name, args) in [
+        ("solve_captcha", json!({"page": 1})),
+        ("setViewport", json!({"page": 1, "mode": "mobile"})),
+    ] {
+        assert!(
+            !service
+                .listed_tools(true)
+                .iter()
+                .any(|tool| tool.name == name)
+        );
+        assert!(service.get_tool(name).is_none());
+        let context =
+            RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
+        let response = service
+            .call_tool(
+                CallToolRequestParams::new(name).with_arguments(serde_json::from_value(args)?),
+                context,
+            )
+            .await?;
+        let CallToolResponse::Complete(result) = response else {
+            anyhow::bail!("expected tool refusal")
         };
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("run"));
+        assert_eq!(service.state.sessions.count().await, sessions);
     }
     running.cancel().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn tests_that_desktop_solve_captcha_is_absent_with_a_key() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
-    assert_solve_captcha_is_absent(captcha_test_service(true, call)?).await
-}
-
-#[tokio::test]
-async fn tests_that_unkeyed_solve_captcha_is_absent_in_both_modes() -> anyhow::Result<()> {
-    for call in [
-        desktop_playwright_call("tabs", json!({})).await?,
-        hosted_tool_call("tabs", json!({})).await?,
-    ] {
-        assert_solve_captcha_is_absent(captcha_test_service(false, call)?).await?;
-    }
     Ok(())
 }
 
@@ -93,7 +82,9 @@ async fn live_projection_shows_first_run_before_it_returns_without_a_browser() -
 
     // The disabled engine returns an error, with no tab activity to keep the card active.
     drop(gate);
-    assert_eq!(run.await.is_error, Some(true));
+    let reply = run.await;
+    assert_eq!(reply.is_error, Some(true));
+    assert!(text_of(&reply).contains("Playwright engine has not been started"));
     assert_eq!(started.session.active_dispatch_count().await, 0);
     assert_eq!(
         call.state.cockpit.list(&filters).await?[0].live.state,
@@ -144,81 +135,6 @@ async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow
 }
 
 #[tokio::test]
-async fn tests_that_only_hosted_servers_offer_set_viewport() -> anyhow::Result<()> {
-    let hosted = viewport_test_service(ServerMode::Hosted).await?;
-    let tool = hosted
-        .listed_tools(true)
-        .into_iter()
-        .find(|tool| tool.name == "setViewport")
-        .ok_or_else(|| anyhow::anyhow!("setViewport missing from the hosted list"))?;
-    assert!(tool.input_schema["properties"].get("taskName").is_some());
-    assert!(hosted.get_tool("setViewport").is_some());
-    let run = hosted
-        .listed_tools(true)
-        .into_iter()
-        .find(|tool| tool.name == "run")
-        .ok_or_else(|| anyhow::anyhow!("run missing from the hosted list"))?;
-    let run_description = run.description.as_deref().unwrap_or_default();
-    assert!(
-        run_description.contains(
-            "page.setViewport({ mode: 'mobile' | 'desktop' | 'default', zoom?, width?, height? })"
-        ),
-        "{run_description}"
-    );
-    // Dispatched to the tool, which admits the page before anything else.
-    let refused = call_tool_value(hosted, "setViewport", json!({"page": 1, "mode": "mobile"}))
-        .await?
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    assert_eq!(refused["isError"], true);
-    let text = refused["content"][0]["text"].as_str().unwrap_or_default();
-    assert!(
-        text.starts_with("setViewport failed: page_out_of_scope"),
-        "{text}"
-    );
-
-    let desktop = viewport_test_service(ServerMode::Desktop).await?;
-    assert!(
-        !desktop
-            .listed_tools(true)
-            .iter()
-            .any(|tool| tool.name == "setViewport")
-    );
-    assert!(desktop.get_tool("setViewport").is_none());
-    let missing =
-        call_tool_value(desktop, "setViewport", json!({"page": 1, "mode": "mobile"})).await?;
-    let missing = missing.map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    assert_eq!(missing["isError"], true);
-    assert!(missing.to_string().contains("run"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn tests_that_only_hosted_run_scripts_get_page_set_viewport() -> anyhow::Result<()> {
-    let code = "try { return typeof browser.page(1).setViewport } catch (e) { return 'refused: ' + e.message }";
-    for mode in [ServerMode::Hosted, ServerMode::Desktop] {
-        let service = viewport_test_service(mode).await?;
-        let result = call_tool_value(service, "run", json!({"code": code}))
-            .await?
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        if mode == ServerMode::Desktop {
-            assert_eq!(result["isError"], true);
-            assert!(
-                result
-                    .to_string()
-                    .contains("Playwright engine has not been started")
-            );
-            continue;
-        }
-        let value = result["structuredContent"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        assert!(value.starts_with("function"), "{mode:?}: {result}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn initialize_info_uses_browseros_neo_identity_and_prompt() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);
@@ -233,37 +149,35 @@ async fn initialize_info_uses_browseros_neo_identity_and_prompt() -> anyhow::Res
 }
 
 #[tokio::test]
-async fn instructions_use_the_mode_and_grouping_policy() -> anyhow::Result<()> {
+async fn instructions_and_run_description_follow_grouping_policy() -> anyhow::Result<()> {
     use crate::config::{Behavior, TabGrouping};
-    for mode in [ServerMode::Desktop, ServerMode::Hosted] {
-        for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
-            let call = crate::api::mcp::test_support::tool_call_with_behavior(
-                "tabs",
-                json!({}),
-                mode,
-                Behavior {
-                    tab_grouping,
-                    ..Behavior::default()
-                },
-            )
-            .await?;
-            let service = ClawMcpService::new(call.state);
-            let instructions = service.get_info().instructions.unwrap_or_default();
-            assert_eq!(instructions.contains("page.tabId"), !mode.is_hosted());
-            if !mode.is_hosted() {
-                assert_eq!(
-                    instructions.contains("Tabs are grouped as"),
-                    tab_grouping.is_automatic()
-                );
-            }
-            for tool in service.listed_tools(true) {
-                assert_eq!(
-                    tool.input_schema["properties"]
-                        .get(hosted::TASK_NAME_ARG)
-                        .is_some(),
-                    mode.is_hosted()
-                );
-            }
+    for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
+        let call = crate::api::mcp::test_support::tool_call_with_behavior(
+            "run",
+            json!({}),
+            ServerMode::Desktop,
+            Behavior {
+                tab_grouping,
+                ..Behavior::default()
+            },
+        )
+        .await?;
+        let service = ClawMcpService::new(call.state);
+        let instructions = service.get_info().instructions.unwrap_or_default();
+        assert!(instructions.contains("page.tabId"));
+        assert_eq!(
+            instructions.contains("Tabs are grouped as"),
+            tab_grouping.is_automatic()
+        );
+        for tool in service.listed_tools(true) {
+            assert!(tool.input_schema["properties"].get("taskName").is_none());
+            assert_eq!(
+                tool.description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Tabs are grouped as <client>/<name>"),
+                tab_grouping.is_automatic()
+            );
         }
     }
     Ok(())
@@ -275,7 +189,7 @@ async fn desktop_surface_never_advertises_task_name() -> anyhow::Result<()> {
     let service = ClawMcpService::new(call.state);
     for tool in service.listed_tools(true) {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
-        assert_eq!(schema["properties"][hosted::TASK_NAME_ARG], Value::Null);
+        assert_eq!(schema["properties"]["taskName"], Value::Null);
         let agent_name = schema["properties"][AGENT_NAME_ARG]["description"]
             .as_str()
             .unwrap_or_default();
@@ -331,12 +245,10 @@ async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Res
         }
     }
     let service = ClawMcpService::new(state);
-    assert!(service.catalog.is_empty());
-    for tool in hosted::catalog().iter().filter(|tool| tool.name != "run") {
+    for name in surface::removed_tools() {
         assert!(
-            service.get_tool(tool.name).is_none(),
-            "{} leaked through lookup",
-            tool.name
+            service.get_tool(name).is_none(),
+            "{name} leaked through lookup"
         );
     }
     Ok(())

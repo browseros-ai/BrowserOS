@@ -1,47 +1,19 @@
-//! What explicit tab grouping changes about the text an agent reads.
-//!
-//! Text written for automatic grouping promises the server's own tab groups in several
-//! places: the instructions, the `tabs` and `tab_groups` descriptions, the
-//! `session`, `taskName` and `groupId` argument descriptions, and the note about a page an
-//! earlier session of the same client opened. Under [`TabGrouping::Explicit`] each promise is
-//! rewritten here, matched by the exact span its owner defines next to the text it belongs
-//! to. Automatic grouping gets every text back untouched, so desktop reads the same bytes.
-//!
-//! The grouping itself is switched off in `effects::tab_groups`; this module only keeps the
-//! words in step with it. A rewrite that stops matching its text fails the sentinel test in
-//! `service`, rather than leaving a promise the server no longer keeps.
+//! Keep the run description and the page ownership note consistent with
+//! the server's tab grouping policy.
 
-use crate::{
-    api::mcp::{effects::page_ownership_notice, hosted, prompt, session_handle},
-    config::TabGrouping,
-};
-use browseros_mcp::tools::{tab_groups, tabs};
+use crate::{api::mcp::effects::page_ownership_notice, config::TabGrouping};
 use rmcp::model::Tool;
 use serde_json::Value;
 use std::{borrow::Cow, sync::Arc};
 
 /// Each promise of a server-made group, and what an agent reads instead under explicit
 /// grouping.
-pub(super) const EXPLICIT_REWRITES: [(&str, &str); 10] = [
-    (
-        prompt::RECONNECT_GROUP_GUIDANCE,
-        "anything. After a reconnect your earlier tabs read as another agent's;\n  continue in them by page id instead of opening them again.",
-    ),
-    (prompt::CLOSE_GROUP_CLAUSE, "."),
-    (prompt::GROUP_TITLE_CLAUSE, "."),
-    (tabs::GROUP_RECOVERY_GUIDANCE, ""),
-    (
-        tabs::OWN_GROUP_FALLBACK,
-        "; omit it to open the page ungrouped.",
-    ),
-    (tab_groups::RESUME_GUIDANCE, ""),
-    (session_handle::SESSION_GROUP_CONTINUITY, ""),
+pub(super) const EXPLICIT_REWRITES: [(&str, &str); 2] = [
     // neo.describeTask documents the desktop label alongside its privacy rules.
     (
         "Tabs are grouped as <client>/<name>; the label",
         "The label",
     ),
-    (hosted::TASK_NAME_GROUPING, "."),
     (
         page_ownership_notice::RECLAIM_ADVICE,
         "If that was you, carry on in it.",

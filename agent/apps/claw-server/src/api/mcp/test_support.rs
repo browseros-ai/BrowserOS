@@ -68,7 +68,7 @@ pub async fn grouped_pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::
     .await
 }
 
-/// Only for assertions that depend on the hosted catalog or server policy.
+/// Only for assertions that depend on hosted server policy.
 pub async fn hosted_tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
     tool_call_in_mode(tool_name, raw_args, ServerMode::Hosted).await
 }
@@ -131,11 +131,7 @@ pub async fn tool_call_with_behavior(
         tokio::time::Instant::now(),
     );
     state.sessions.insert_for_testing(session.clone()).await;
-    let catalog = Arc::new(if mode.is_hosted() {
-        super::hosted::catalog()
-    } else {
-        browseros_mcp::catalog()
-    });
+    let catalog = Arc::new(browseros_mcp::catalog());
     let tool_index = catalog
         .iter()
         .position(|tool| tool.name == tool_name)

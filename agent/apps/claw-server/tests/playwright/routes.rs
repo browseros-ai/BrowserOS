@@ -5,8 +5,6 @@ use super::*;
 use claw_server::{api::mcp::ClawMcpService, config::Behavior};
 use rmcp::handler::server::ServerHandler;
 
-#[path = "catalog_tabs.rs"]
-mod catalog_tabs;
 #[path = "discovery.rs"]
 mod discovery;
 
@@ -839,55 +837,5 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
             .tasks
             .is_empty()
     );
-    Ok(())
-}
-
-/// Playwright agents name their tasks through the SDK. The shared MCP handler still
-/// validates taskName, and hosted catalog calls continue to use it to name a session.
-#[tokio::test]
-async fn task_name_names_only_hosted_sessions() -> anyhow::Result<()> {
-    for app in [hosted_test_app().await?, playwright_app().await?] {
-        let mode = app.state.config.mode;
-        let (tool, mut arguments) = if mode.is_hosted() {
-            ("tabs", json!({"action": "list"}))
-        } else {
-            ("run", json!({"code": "return 1"}))
-        };
-        arguments["taskName"] = json!("Invoice Processing");
-        let first = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": tool, "arguments": arguments }),
-            Some("Claude Code"),
-        )
-        .await?;
-        let handle = first["result"]["_meta"]["com.browseros.neo/session"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("{mode:?}: missing session handle: {first}"))?;
-        let session = app
-            .state
-            .sessions
-            .lookup(&SessionId::new(handle))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("{mode:?}: missing session"))?;
-        let label = session.label().await;
-        assert_eq!(label == "invoice-processing", mode.is_hosted(), "{mode:?}");
-
-        arguments["session"] = json!(handle);
-        arguments["taskName"] = json!("!!!");
-        let rejected = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": tool, "arguments": arguments }),
-            Some("Claude Code"),
-        )
-        .await?;
-        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-        let text = rejected["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(text.contains("taskName"), "{mode:?}: {text}");
-        assert_eq!(session.label().await, label, "{mode:?}");
-    }
     Ok(())
 }

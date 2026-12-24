@@ -2,7 +2,7 @@
 
 pub(super) mod writes;
 
-use super::{StartedSession, hosted, page_naming};
+use super::{StartedSession, page_naming};
 use crate::{
     api::mcp::{
         dispatch::{ToolIdentity, linked_cancel_token},
@@ -111,10 +111,7 @@ impl super::PageActions {
             Ok(binding) => binding,
             Err(error) => return not_started(page, &error.to_string()),
         };
-        let view = hosted::with_viewports(
-            super::capture_view(&self.state, browser_session.clone(), binding, false).await,
-            self.state.viewports.as_ref(),
-        );
+        let view = super::capture_view(&self.state, browser_session.clone(), binding, false).await;
         let target_store: Arc<dyn TargetStore> = Arc::new(ClawTargetStore {
             bindings: self.state.targets.clone(),
             session: started.session.id().clone(),

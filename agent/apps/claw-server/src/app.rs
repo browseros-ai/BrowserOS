@@ -73,9 +73,6 @@ pub struct AppState {
     pub browser: Arc<BrowserService>,
     /// The production entrypoint owns startup. Tests construct a disabled engine.
     pub neo: NeoEngine,
-    pub captcha: Option<Arc<crate::services::captcha::CaptchaService>>,
-    /// Per-tab viewport modes; hosted only, so desktop page geometry is never touched.
-    pub viewports: Option<Arc<browseros_core::viewport::Viewports>>,
     pub visuals: Arc<SessionVisualService>,
     /// Captures session tabs only while the cockpit watches them on `/api/v1/screencasts`.
     pub capture: Arc<CaptureHub>,
@@ -253,7 +250,7 @@ impl AppState {
         let ManagedSkills {
             plain: skill,
             ultrafast: ultrafast_skill,
-        } = managed_skills(&config.resources_dir, &config)?;
+        } = managed_skills(config.behavior.tab_grouping)?;
         let claude_desktop = Arc::new(crate::services::claude_desktop::ClaudeDesktop::new(
             &home_dir,
             config.browserclaw_dir.join("claude-desktop"),
@@ -320,16 +317,11 @@ impl AppState {
             live_recordings.clone(),
         );
         let tab_activity = Arc::new(TabActivityService::default());
-        let viewports = config
-            .mode
-            .is_hosted()
-            .then(|| Arc::new(browseros_core::viewport::Viewports::default()));
         let visuals = SessionVisualService::new(
             sessions.clone(),
             session_tabs.clone(),
             browser.clone(),
             tab_activity.clone(),
-            viewports.clone(),
             Arc::new(
                 browseros_core::capture_holds::CaptureHolds::open(&config.browserclaw_dir).await,
             ),
@@ -367,7 +359,6 @@ impl AppState {
             browser.clone(),
             tab_activity.clone(),
         ));
-        let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
         let takeovers = config
             .mode
@@ -439,8 +430,6 @@ impl AppState {
             session_efficiency,
             browser,
             neo: NeoEngine::disabled("the Playwright engine has not been started"),
-            captcha,
-            viewports,
             visuals,
             capture,
             cockpit,
@@ -652,8 +641,7 @@ mod tests {
             behavior_ignored: Vec::new(),
         });
 
-        let state = AppState::new_with_home(config, dir.path().join("home")).await?;
-        assert!(state.captcha.is_none());
+        AppState::new_with_home(config, dir.path().join("home")).await?;
 
         assert_eq!(DATABASE_FILENAME, "browserclaw.sqlite");
         assert!(browserclaw_dir.join(DATABASE_FILENAME).is_file());

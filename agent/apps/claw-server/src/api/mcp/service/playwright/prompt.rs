@@ -13,7 +13,6 @@
 //! description does not list calls it and gets a refusal.
 
 use super::super::ClawMcpService;
-use super::Playwright;
 use crate::api::mcp::tab_grouping;
 use crate::config::TabGrouping;
 use crate::services::agent_settings::HumanHelp;
@@ -73,18 +72,16 @@ fn instructions(offered: Offered, tab_grouping: TabGrouping) -> String {
     tab_grouping::text(&paragraphs.join("\n\n"), tab_grouping).into_owned()
 }
 
-impl Playwright {
-    pub(in crate::api::mcp::service) fn instructions(&self, host: &ClawMcpService) -> String {
-        let gates = super::super::HostGates::read(&host.state);
-        instructions(
-            Offered {
-                human_help: host.human_help(),
-                ultrafast: gates.ultrafast,
-                pursue: gates.pursue,
-            },
-            host.tab_grouping(),
-        )
-    }
+pub(in crate::api::mcp::service) fn for_host(host: &ClawMcpService) -> String {
+    let gates = super::super::HostGates::read(&host.state);
+    instructions(
+        Offered {
+            human_help: host.state.agent_settings.human_help(),
+            ultrafast: gates.ultrafast,
+            pursue: gates.pursue,
+        },
+        host.tab_grouping(),
+    )
 }
 
 #[cfg(test)]
@@ -203,7 +200,7 @@ mod tests {
             )
             .await?;
             let config = &call.state.config;
-            let ManagedSkills { plain, ultrafast } = managed_skills(&config.resources_dir, config)?;
+            let ManagedSkills { plain, ultrafast } = managed_skills(config.behavior.tab_grouping)?;
             for spec in [plain, ultrafast] {
                 assert!(spec.content().contains(PICTURE_GUIDANCE));
                 assert_no_protocol_names(spec.content());
