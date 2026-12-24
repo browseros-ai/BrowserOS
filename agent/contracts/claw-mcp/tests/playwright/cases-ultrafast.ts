@@ -4,6 +4,7 @@ import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
@@ -13,6 +14,7 @@ import { skillServer } from './cases-skills'
 import { installCatalogFlow, seedCatalogSkill } from './catalog-skills'
 import { selectTab } from './native-tabs'
 import { checkHostChild, runValue } from './sdk-helpers'
+import { startSkillTakeover } from './skill-takeover'
 
 const name = 'save-book'
 const prose = {
@@ -374,8 +376,9 @@ async function waitForTabs(mcp: McpSession, expected: number[]) {
   }, 'only the original tabs to remain after replay')
 }
 
-function runUntilTakeover(query: string) {
-  return `try { return await neo.runSkill({ name: '${name}', inputs: { query: ${JSON.stringify(query)} } }) }
+function runUntilTakeover(query: string, afterCheck?: true) {
+  const args = { name, inputs: { query }, afterCheck }
+  return `try { return await neo.runSkill(${JSON.stringify(args)}) }
     catch (error) {
       return { control: error.message.includes('control'), delivery: error.delivery, retryable: error.retryable }
     }`
@@ -393,9 +396,9 @@ async function takeOverFlow(
   const before = await tabIds(mcp)
   const query = phase === 'live' ? 'Persuasion' : 'Middlemarch'
   books.pauseSearch(phase === 'live' ? query : 'Emma')
-  const pending = runValue(ctx, runUntilTakeover(query))
-  // The nested click waits for the library to expose the result link.
-  await waitUntil(books.searching, `${phase} to start searching`)
+  const { pending } = await startSkillTakeover(phase, books, (afterCheck) =>
+    runValue(ctx, runUntilTakeover(query, afterCheck)),
+  )
   const opened = [...books.opened]
   const person = await Person.on(ctx, `${books.origin}/`)
   let response: Response
@@ -407,11 +410,14 @@ async function takeOverFlow(
     await selectTab(ctx, tab)
     await person.press('Escape', 27)
     await waitForTakeover(ctx, mcp, tab)
-    expect(await pending).toEqual({
-      control: true,
-      delivery: 'unknown',
-      retryable: false,
-    })
+    assert(
+      isDeepStrictEqual(await pending, {
+        control: true,
+        delivery: 'unknown',
+        retryable: false,
+      }),
+      'Expected the interrupted skill to hand control to the owner',
+    )
     books.showLink()
     await waitUntil(
       () => person.read<boolean>("!document.querySelector('a').hidden"),
