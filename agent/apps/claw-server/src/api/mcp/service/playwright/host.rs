@@ -4,7 +4,7 @@
 mod annotated_screenshot;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -39,6 +39,7 @@ pub(super) struct FlowRun {
     confirm: bool,
     barrier: Arc<WriteBarrier>,
     replay: Option<OnceLock<TabId>>,
+    confirm_tabs: Option<Mutex<BTreeSet<TabId>>>,
     // Only a live replay saves the agent a page read. Join concurrent results
     // to redacted SDK rows by operation ID, independent of completion order.
     reads: Option<Mutex<BTreeMap<String, usize>>>,
@@ -50,6 +51,7 @@ impl FlowRun {
             barrier,
             confirm: mode == Mode::Confirm,
             replay: (mode == Mode::Triage).then(OnceLock::new),
+            confirm_tabs: (mode == Mode::Confirm).then(Mutex::default),
             reads: (mode == Mode::Live).then(Mutex::default),
         }
     }
@@ -304,9 +306,25 @@ fn skill_text(result: &browseros_mcp::ToolResult) -> String {
 
 impl Drop for RunHost {
     fn drop(&mut self) {
-        let Some(tab) = self.flow.take().and_then(|flow| flow.replay?.into_inner()) else {
+        let Some(flow) = self.flow.take() else {
             return;
         };
+        let mut tabs = flow
+            .replay
+            .and_then(OnceLock::into_inner)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if let Some(confirmed) = flow.confirm_tabs {
+            tabs.extend(
+                confirmed
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        let tabs = tabs.into_iter().collect::<Vec<_>>();
         let state = &self.actions.state;
         let neo = state.neo.clone();
         let session = self.started.session.clone();
@@ -320,48 +338,50 @@ impl Drop for RunHost {
         // a tab. Use a fresh SDK call after this run releases its operations.
         // The dispatcher checks ownership again if a new hold races the close.
         tokio::spawn(async move {
-            while neo.owner_has_control(tab) {
-                // An expiring SDK lease can end without a help notification.
-                if let Ok(Err(_)) =
-                    tokio::time::timeout(Duration::from_secs(1), changes.changed()).await
-                {
-                    return;
+            for tab in tabs {
+                while neo.owner_has_control(tab) {
+                    // An expiring SDK lease can end without a help notification.
+                    if let Ok(Err(_)) =
+                        tokio::time::timeout(Duration::from_secs(1), changes.changed()).await
+                    {
+                        return;
+                    }
                 }
-            }
-            let code = format!(
-                "const p = context.pages().find(p => p.tabId === {});
-                 if (!p) return true;
-                 if (p.taskId !== {}) return false;
-                 await p.close();
-                 return true",
-                tab.0,
-                json!(task),
-            );
-            let result = neo
-                .run(RunCall {
-                    host: None,
-                    args: [
-                        ("code".into(), Value::String(code)),
-                        ("timeout".into(), json!(4000)),
-                    ]
-                    .into_iter()
-                    .collect(),
-                    task: Some(task),
-                    host_data: Value::Null,
-                    withheld: browseros_core::WithheldFeatures::none(),
-                    target: neo_server::hosted::RunTarget::Unbound,
-                })
-                .await;
-            if result.is_ok_and(|outcome| {
-                outcome.status == RunStatus::Ok
-                    && outcome
-                        .reply
-                        .structured_content
-                        .is_some_and(|reply| reply["value"] == true)
-            }) {
-                session.replay_tab_closed(tab).await;
-            } else {
-                tracing::warn!("Could not close the temporary flow replay tab");
+                let code = format!(
+                    "const p = context.pages().find(p => p.tabId === {});
+                     if (!p) return true;
+                     if (p.taskId !== {}) return false;
+                     await p.close();
+                     return true",
+                    tab.0,
+                    json!(task),
+                );
+                let result = neo
+                    .run(RunCall {
+                        host: None,
+                        args: [
+                            ("code".into(), Value::String(code)),
+                            ("timeout".into(), json!(4000)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        task: Some(task.clone()),
+                        host_data: Value::Null,
+                        withheld: browseros_core::WithheldFeatures::none(),
+                        target: neo_server::hosted::RunTarget::Unbound,
+                    })
+                    .await;
+                if result.is_ok_and(|outcome| {
+                    outcome.status == RunStatus::Ok
+                        && outcome
+                            .reply
+                            .structured_content
+                            .is_some_and(|reply| reply["value"] == true)
+                }) {
+                    session.replay_tab_closed(tab).await;
+                } else {
+                    tracing::warn!("Could not close a temporary flow tab");
+                }
             }
         });
     }
@@ -397,6 +417,20 @@ impl HostHandler for RunHost {
         if let Some(replay) = self.flow.as_ref().and_then(|flow| flow.replay.as_ref())
             && replay.set(tab).is_ok()
         {
+            self.started
+                .session
+                .remember_script_tab(tab, crate::services::sessions::ScriptTab::Replay);
+            return;
+        }
+        if let Some(confirm_tabs) = self
+            .flow
+            .as_ref()
+            .and_then(|flow| flow.confirm_tabs.as_ref())
+        {
+            confirm_tabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(tab);
             self.started
                 .session
                 .remember_script_tab(tab, crate::services::sessions::ScriptTab::Replay);
