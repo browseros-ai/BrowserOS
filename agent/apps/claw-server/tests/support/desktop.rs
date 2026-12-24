@@ -13,7 +13,7 @@ use axum::{
 use browseros_core::NativeCapabilities;
 use claw_server::{
     AppState, build_router,
-    config::{Behavior, Config, NativeIdentity, ServerMode},
+    config::{Behavior, Config, NativeIdentity},
     services::{
         decisions::Decisions,
         neo::{EngineLaunch, EngineState},
@@ -1364,8 +1364,7 @@ impl DesktopHarness {
                 capabilities: NativeCapabilities::from_browseros_version(Some(options.version)),
                 asserted: false,
             },
-            mode: ServerMode::Desktop,
-            behavior: Behavior::defaults(ServerMode::Desktop),
+            behavior: Behavior::default(),
             behavior_ignored: Vec::new(),
         };
         Self::start_server(cdp, dir, Arc::new(config), ultrafast, options.decisions_url).await

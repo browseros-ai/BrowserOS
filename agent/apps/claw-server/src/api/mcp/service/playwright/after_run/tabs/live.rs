@@ -11,7 +11,7 @@ use crate::{
         service::ClawMcpService,
         test_support::{ProfileConnection, current_session, tool_call_with_behavior},
     },
-    config::{Behavior, ServerMode, TabGrouping},
+    config::{Behavior, TabGrouping},
     db::entities::session_tabs,
     services::{
         cockpit::LiveActivityState,
@@ -41,7 +41,6 @@ impl Fixture {
         let call = tool_call_with_behavior(
             "run",
             json!({}),
-            ServerMode::Desktop,
             Behavior {
                 tab_grouping,
                 ..Behavior::default()

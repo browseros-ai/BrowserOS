@@ -33,8 +33,7 @@ pub(super) async fn ready(State(state): State<AppState>) -> (StatusCode, Json<He
 }
 
 fn readiness_status(browser_connected: bool, engine: &EngineState) -> StatusCode {
-    // Hosted servers and unsupported platforms disable the engine deliberately.
-    // Their readiness still depends only on the browser link; health remains liveness.
+    // Before the engine starts, readiness depends only on the browser link.
     let engine_available = match engine {
         EngineState::Ready | EngineState::Disabled(_) => true,
         EngineState::Starting | EngineState::Unavailable { .. } => false,
@@ -126,7 +125,10 @@ mod readiness_tests {
     fn readiness_requires_a_browser_and_an_available_or_disabled_engine() {
         for (engine, expected_connected) in [
             (EngineState::Ready, StatusCode::OK),
-            (EngineState::Disabled("hosted mode"), StatusCode::OK),
+            (
+                EngineState::Disabled("the Playwright engine has not been started"),
+                StatusCode::OK,
+            ),
             (EngineState::Starting, StatusCode::SERVICE_UNAVAILABLE),
             (
                 EngineState::Unavailable {

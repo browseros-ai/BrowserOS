@@ -1,7 +1,7 @@
 use crate::{
     AppState,
     api::mcp::dispatch::{ToolCall, ToolIdentity, linked_cancel_token},
-    config::{Behavior, Config, ServerMode, TabGrouping},
+    config::{Behavior, Config, TabGrouping},
     identity::{ClientIdentity, ConversationIdentity},
     ids::SessionId,
     services::sessions::{ClawTargetStore, Session},
@@ -33,7 +33,7 @@ pub(crate) fn current_session(
 }
 
 pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
-    tool_call_in_mode(tool_name, raw_args, ServerMode::Desktop).await
+    tool_call_with_behavior(tool_name, raw_args, Behavior::default()).await
 }
 
 /// Keep tab placement explicit and the working overlay off unless a pipeline test opts in.
@@ -46,20 +46,13 @@ pub fn pipeline_behavior() -> Behavior {
 }
 
 pub async fn pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
-    tool_call_with_behavior(
-        tool_name,
-        raw_args,
-        ServerMode::Desktop,
-        pipeline_behavior(),
-    )
-    .await
+    tool_call_with_behavior(tool_name, raw_args, pipeline_behavior()).await
 }
 
 pub async fn grouped_pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
     tool_call_with_behavior(
         tool_name,
         raw_args,
-        ServerMode::Desktop,
         Behavior {
             tab_grouping: TabGrouping::Automatic,
             ..pipeline_behavior()
@@ -68,30 +61,15 @@ pub async fn grouped_pipeline_call(tool_name: &str, raw_args: Value) -> anyhow::
     .await
 }
 
-/// Only for assertions that depend on hosted server policy.
-pub async fn hosted_tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
-    tool_call_in_mode(tool_name, raw_args, ServerMode::Hosted).await
-}
-
 /// Provides desktop SDK state for host tests. The ToolCall itself is still a catalog call.
 pub async fn desktop_playwright_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
     tool_call(tool_name, raw_args).await
 }
 
-pub async fn tool_call_in_mode(
-    tool_name: &str,
-    raw_args: Value,
-    mode: ServerMode,
-) -> anyhow::Result<ToolCall> {
-    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
-}
-
-/// A tool call whose server runs `mode` with `behavior` instead of that mode's defaults, as a
-/// behaviour file would configure it.
+/// A tool call with settings supplied as they would be by a behaviour file.
 pub async fn tool_call_with_behavior(
     tool_name: &str,
     raw_args: Value,
-    mode: ServerMode,
     behavior: Behavior,
 ) -> anyhow::Result<ToolCall> {
     let dir = tempfile::tempdir()?;
@@ -115,7 +93,6 @@ pub async fn tool_call_with_behavior(
             capabilities: current_native(),
             asserted: false,
         },
-        mode,
         behavior,
         behavior_ignored: Vec::new(),
     });

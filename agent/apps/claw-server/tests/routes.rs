@@ -6,7 +6,7 @@ use axum::{
 use browseros_core::{NativeCapabilities, PageId, TargetId, screenshot::ScreenshotCaptureOptions};
 use claw_server::{
     AppState, build_router,
-    config::{Behavior, Config, NativeIdentity, ServerMode},
+    config::{Behavior, Config, NativeIdentity},
     db::audit_log::{RecordToolDispatchInput, TaskStatus, bounded_args_json, result_meta},
     identity::{ClientIdentity, ConversationIdentity},
     ids::{DispatchId, ProfileId, SessionId},
@@ -36,14 +36,7 @@ struct TestApp {
 }
 
 async fn test_app() -> anyhow::Result<TestApp> {
-    test_app_with_behavior(
-        49337,
-        false,
-        current_native(),
-        ServerMode::Desktop,
-        Behavior::default(),
-    )
-    .await
+    test_app_with_behavior(49337, false, current_native(), Behavior::default()).await
 }
 
 /// The first native release with profile targeting; the default harness models it.
@@ -58,33 +51,14 @@ fn mock_native() -> NativeCapabilities {
 }
 
 async fn mock_native_app(mock: &MockCdp) -> anyhow::Result<TestApp> {
-    test_app_with_behavior(
-        mock.cdp_port,
-        false,
-        mock_native(),
-        ServerMode::Desktop,
-        Behavior::default(),
-    )
-    .await
+    test_app_with_behavior(mock.cdp_port, false, mock_native(), Behavior::default()).await
 }
 
-async fn hosted_test_app() -> anyhow::Result<TestApp> {
-    test_app_with_behavior(
-        49337,
-        false,
-        current_native(),
-        ServerMode::Hosted,
-        Behavior::defaults(ServerMode::Hosted),
-    )
-    .await
-}
-
-/// A server whose behaviour differs from its mode's defaults, as a behaviour file sets it.
+/// A server with custom settings as supplied by a behaviour file.
 async fn test_app_with_behavior(
     cdp_port: u16,
     start_browser: bool,
     native: NativeCapabilities,
-    mode: ServerMode,
     behavior: Behavior,
 ) -> anyhow::Result<TestApp> {
     let dir = tempfile::tempdir()?;
@@ -106,7 +80,6 @@ async fn test_app_with_behavior(
             capabilities: native,
             asserted: false,
         },
-        mode,
         behavior,
         behavior_ignored: Vec::new(),
     });

@@ -986,17 +986,15 @@ impl ServerHandler for ClawMcpService {
             Ok(result),
         )
         .await;
-        if !self.state.config.mode.is_hosted() {
-            crate::services::tool_usage::record_tool_call(
-                &self.state.tool_calls_daily,
-                &self.state.analytics,
-                &tool_name,
-                started.session.client_name(),
-                !matches!(&finished, Ok(result) if !result.is_error.unwrap_or(false)),
-                crate::clock::now_epoch_ms(),
-            )
-            .await;
-        }
+        crate::services::tool_usage::record_tool_call(
+            &self.state.tool_calls_daily,
+            &self.state.analytics,
+            &tool_name,
+            started.session.client_name(),
+            !matches!(&finished, Ok(result) if !result.is_error.unwrap_or(false)),
+            crate::clock::now_epoch_ms(),
+        )
+        .await;
         // Clients such as Claude Code show the model structuredContent instead of content when
         // both are present. Without an outputSchema that envelope is only metadata, so the page
         // text would never reach the model. Machine clients opt back in with `?structured=1`.
@@ -1102,14 +1100,14 @@ async fn save_skill(
         .upsert_sections(input, supplied, before_write)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(pending_rewrite_reply(state, &detail)
+    Ok(pending_rewrite_reply(&detail)
         .unwrap_or_else(|| format!("saved skill /{}", detail.view.model.name)))
 }
 
 // "saved skill" signals a completed rewrite. A partial update still needs the steps
 // before the agent can use an Ultrafast brief.
-fn pending_rewrite_reply(state: &AppState, detail: &SkillDetailView) -> Option<String> {
-    if !state.config.mode.is_desktop() || has_playwright_marker(&detail.body) {
+fn pending_rewrite_reply(detail: &SkillDetailView) -> Option<String> {
+    if has_playwright_marker(&detail.body) {
         return None;
     }
     Some(format!(
@@ -1346,10 +1344,7 @@ fn protocol_version_from_str(value: &str) -> Option<ProtocolVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::mcp::{
-        naming::session_group_title,
-        test_support::{hosted_tool_call, pipeline_call},
-    };
+    use crate::api::mcp::{naming::session_group_title, test_support::pipeline_call};
     use crate::identity::ConversationIdentity;
     use crate::ids::DispatchId;
     use rmcp::handler::server::ServerHandler;
@@ -2395,47 +2390,6 @@ mod tests {
                 .await
                 .is_none()
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn catalog_start_and_shutdown_leave_engine_disabled_and_send_no_notice()
-    -> anyhow::Result<()> {
-        use crate::services::neo::{EngineLaunch, EngineState};
-        use tokio::io::AsyncBufReadExt;
-
-        let call = hosted_tool_call("tabs", json!({})).await?;
-        let state = call.state;
-        let (client, transport) = tokio::io::duplex(64 * 1024);
-        let running =
-            rmcp::service::serve_directly(ClawMcpService::new(state.clone()), transport, None);
-        let context =
-            RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
-        running
-            .service()
-            .initialize(
-                InitializeRequestParams::new(
-                    rmcp::model::ClientCapabilities::default(),
-                    Implementation::new("claude-code", "1.0.0"),
-                ),
-                context,
-            )
-            .await?;
-
-        let engine_states = state.neo.watch();
-        let launch = EngineLaunch::from_config(&state.config, std::path::Path::new("unused.json"));
-        assert!(launch.is_none());
-        state.start_neo(launch).await;
-        assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
-        state.neo.shutdown().await;
-        assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
-        assert!(!engine_states.has_changed()?);
-
-        let mut lines = tokio::io::BufReader::new(client).lines();
-        let reply =
-            tokio::time::timeout(std::time::Duration::from_millis(100), lines.next_line()).await;
-        assert!(reply.is_err(), "unexpected MCP output: {reply:?}");
-        running.cancel().await?;
         Ok(())
     }
 

@@ -126,8 +126,7 @@ pub(crate) const RUN_REFUSAL_VALUES: [&str; 8] = [
 ];
 
 /// Why ultrafast turned on or off on this computer.
-pub(crate) const ULTRAFAST_CHANGE_REASON_VALUES: [&str; 4] =
-    ["plan_added", "plan_ended", "unpaid", "hosted"];
+pub(crate) const ULTRAFAST_CHANGE_REASON_VALUES: [&str; 3] = ["plan_added", "plan_ended", "unpaid"];
 
 /// Where a skill's fast flow stopped running.
 pub(crate) const PAUSED_FLOW_STATUS_VALUES: [&str; 2] = ["broken", "off"];

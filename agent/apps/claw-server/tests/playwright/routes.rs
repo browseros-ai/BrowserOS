@@ -13,14 +13,7 @@ async fn playwright_app() -> anyhow::Result<TestApp> {
 }
 
 async fn playwright_app_with_native(native: NativeCapabilities) -> anyhow::Result<TestApp> {
-    test_app_with_behavior(
-        49337,
-        false,
-        native,
-        ServerMode::Desktop,
-        Behavior::default(),
-    )
-    .await
+    test_app_with_behavior(49337, false, native, Behavior::default()).await
 }
 
 async fn initialize_playwright_mcp(app: &TestApp) -> anyhow::Result<String> {
@@ -352,7 +345,6 @@ async fn explicit_grouping_omits_the_cleanup_tip_when_run_is_unavailable() -> an
         49337,
         false,
         current_native(),
-        ServerMode::Desktop,
         Behavior {
             tab_grouping: TabGrouping::Explicit,
             ..Behavior::default()
@@ -605,11 +597,6 @@ async fn run_source_is_private_to_the_desktop_step_log() -> anyhow::Result<()> {
             request_json_with_headers(&app.router, "GET", &url, None, &headers).await?;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
-    let hosted = hosted_test_app().await?;
-    assert_eq!(
-        request_status(&hosted.router, "GET", &url).await?,
-        StatusCode::FORBIDDEN
-    );
     Ok(())
 }
 

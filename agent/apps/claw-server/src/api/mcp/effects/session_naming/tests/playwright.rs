@@ -1,12 +1,11 @@
 use super::*;
-use crate::config::{Behavior, ServerMode};
+use crate::config::Behavior;
 
 #[tokio::test]
 async fn desktop_internal_dispatches_preserve_the_run_reminder_budget() -> anyhow::Result<()> {
     let call = crate::api::mcp::test_support::tool_call_with_behavior(
         "tabs",
         json!({ "action": "list" }),
-        ServerMode::Desktop,
         Behavior::default(),
     )
     .await?;

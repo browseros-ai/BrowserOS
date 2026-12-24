@@ -184,21 +184,15 @@ mod tests {
     #[tokio::test]
     async fn installed_guide_variants_match_the_playwright_tool_list() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::tool_call_with_behavior;
-        use crate::config::{Behavior, ServerMode};
+        use crate::config::Behavior;
         use crate::services::harness_skills::{ManagedSkills, managed_skills};
 
         for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
             let behavior = Behavior {
                 tab_grouping: grouping,
-                ..Behavior::defaults(ServerMode::Desktop)
+                ..Behavior::default()
             };
-            let call = tool_call_with_behavior(
-                "tabs",
-                serde_json::json!({}),
-                ServerMode::Desktop,
-                behavior,
-            )
-            .await?;
+            let call = tool_call_with_behavior("tabs", serde_json::json!({}), behavior).await?;
             let config = &call.state.config;
             let ManagedSkills { plain, ultrafast } = managed_skills(config.behavior.tab_grouping)?;
             for spec in [plain, ultrafast] {

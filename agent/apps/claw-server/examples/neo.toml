@@ -1,8 +1,7 @@
 # To configure claw-server, copy this sample, uncomment the settings you want
 # to change and set BROWSERCLAW_CONFIG_FILE to the copy's path before startup.
 #
-# Every key is optional. A commented-out key keeps the default for the server's
-# mode (BROWSERCLAW_HOSTED_MODE). The values shown are the hosted defaults.
+# Every key is optional. The commented values show the defaults.
 # A key or value the server does not know keeps its default and is reported
 # as a warning in the server log. Invalid TOML stops the server.
 
@@ -11,12 +10,12 @@
 #   "explicit"  A page joins a group only when the agent's call passes groupId.
 #               Neo never creates, titles, collapses or closes a group itself.
 #   "auto"      Neo keeps each task's pages in a <client>/<task> group that it
-#               titles, collapses and closes. The desktop app's behaviour.
-# grouping = "explicit"
+#               titles, collapses and closes.
+# grouping = "auto"
 
 # How long to keep finished sessions' tabs before automatic cleanup, in positive
 # whole minutes. Starts when the session ends, including after idle expiry; it
-# does not count from when a tab opens. The desktop default is 30 minutes too.
+# does not count from when a tab opens.
 # Applies with either grouping mode. Automatic groups use the same grace period;
 # individual-tab cleanup skips tabs that are active or still have a live owner.
 # close_after_minutes = 30
@@ -32,7 +31,7 @@
 # Whether a page neo acts on shows that neo is working on it and holds the
 # person's clicks and typing until they take over. Needs a claw-server newer
 # than 0.0.84.
-# working_overlay = false
+# working_overlay = true
 
 # [run]
 # Default and maximum wall-clock budget for one run, in positive whole seconds.

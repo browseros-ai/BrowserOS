@@ -782,7 +782,6 @@ mod tests {
         tool: &str,
         raw_args: Value,
         url: &str,
-        mode: crate::config::ServerMode,
         behavior: crate::config::Behavior,
     ) -> anyhow::Result<(ToolCall, Option<String>)> {
         use crate::api::mcp::test_support::{
@@ -791,7 +790,7 @@ mod tests {
         let native = ProfileConnection::new().with_default_profile();
         let browser = current_session(native.clone());
         browser.pages.list().await?;
-        let mut call = tool_call_with_behavior(tool, raw_args, mode, behavior).await?;
+        let mut call = tool_call_with_behavior(tool, raw_args, behavior).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), None, None).await);
         let result = dispatch_tool_call(call.clone()).await?;
@@ -830,13 +829,6 @@ mod tests {
     async fn tests_that_only_automatic_grouping_groups_pages_the_agent_did_not_place()
     -> anyhow::Result<()> {
         use crate::api::mcp::test_support::pipeline_behavior;
-        assert_grouping_policy(crate::config::ServerMode::Desktop, pipeline_behavior()).await
-    }
-
-    async fn assert_grouping_policy(
-        mode: crate::config::ServerMode,
-        behavior: crate::config::Behavior,
-    ) -> anyhow::Result<()> {
         use crate::config::{Behavior, TabGrouping};
         let url = "https://synthetic.test/placement";
         for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
@@ -853,10 +845,9 @@ mod tests {
                     tool,
                     args,
                     url,
-                    mode,
                     Behavior {
                         tab_grouping,
-                        ..behavior
+                        ..pipeline_behavior()
                     },
                 )
                 .await?;
@@ -867,7 +858,7 @@ mod tests {
                     .ownership_key
                     .clone();
                 let recorded = call.state.sessions.ownership().tab_group_ref(&key).await;
-                let case = format!("{mode:?} {tab_grouping:?} script={script}");
+                let case = format!("{tab_grouping:?} script={script}");
                 assert_eq!(group.is_some(), tab_grouping.is_automatic(), "{case}");
                 assert_eq!(recorded.is_some(), tab_grouping.is_automatic(), "{case}");
             }

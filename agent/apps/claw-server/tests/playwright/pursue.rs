@@ -6,15 +6,7 @@ use super::*;
 async fn only_run_offers_pursue_and_a_cached_call_never_reaches_the_worker() -> anyhow::Result<()> {
     for ultrafast in [false, true] {
         for worker in [false, true] {
-            let app = test_app_with_behavior(
-                Setup {
-                    ultrafast,
-                    worker,
-                    ..ULTRAFAST_DESKTOP
-                },
-                Behavior::defaults(ServerMode::Desktop),
-            )
-            .await?;
+            let app = test_app(Setup { ultrafast, worker }).await?;
             let (session, instructions) = connect_reading_instructions(&app).await?;
             assert_eq!(listed(&app, &session).await?, ["run"]);
             assert_eq!(

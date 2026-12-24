@@ -15,7 +15,7 @@ use axum::{
 };
 use claw_server::{
     AppState, build_router,
-    config::{Behavior, Config, ServerMode},
+    config::{Behavior, Config},
     ids::SessionId,
     services::{
         billing::{Billing, Secret},
@@ -41,18 +41,11 @@ struct TestApp {
 /// How the computer under test stands.
 #[derive(Clone, Copy)]
 struct Setup {
-    mode: ServerMode,
     ultrafast: bool,
     worker: bool,
 }
 
-const ULTRAFAST_DESKTOP: Setup = Setup {
-    mode: ServerMode::Desktop,
-    ultrafast: true,
-    worker: true,
-};
-
-async fn test_app_with_behavior(setup: Setup, behavior: Behavior) -> anyhow::Result<TestApp> {
+async fn test_app(setup: Setup) -> anyhow::Result<TestApp> {
     let dir = tempfile::tempdir()?;
     let config = Arc::new(Config {
         server_port: 9200,
@@ -68,8 +61,7 @@ async fn test_app_with_behavior(setup: Setup, behavior: Behavior) -> anyhow::Res
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: setup.mode,
-        behavior,
+        behavior: Behavior::default(),
         behavior_ignored: Vec::new(),
     });
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;

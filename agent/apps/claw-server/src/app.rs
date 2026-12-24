@@ -52,7 +52,6 @@ pub struct AppState {
     pub skill_runs: Arc<SkillRunService>,
     /// Skill drafts written from finished tasks, one per task, shared by every view of it.
     pub skill_drafts: Arc<crate::services::skill_draft::SkillDraftService>,
-    /// Read through `ultrafast_enabled`, which also keeps hosted servers out.
     pub ultrafast: Arc<crate::services::flow::switch::UltrafastSwitch>,
     /// Single-use answers to the "with your agent or without" question, minted per write flow.
     pub consent_tokens: Arc<crate::services::flow::consent::ConsentTokens>,
@@ -99,15 +98,13 @@ pub use crate::services::billing::ULTRAFAST_FEATURE;
 /// Why the ultrafast switch moved, from where the plan stands now.
 fn ultrafast_change_reason(
     on: bool,
-    hosted: bool,
     status: crate::services::billing::licence::Status,
 ) -> &'static str {
     use crate::services::billing::licence::Status;
-    match (on, hosted, status) {
-        (true, ..) => "plan_added",
-        (false, true, _) => "hosted",
-        (false, false, Status::Unpaid) => "unpaid",
-        (false, false, _) => "plan_ended",
+    match (on, status) {
+        (true, _) => "plan_added",
+        (false, Status::Unpaid) => "unpaid",
+        (false, _) => "plan_ended",
     }
 }
 
@@ -149,7 +146,7 @@ fn register_takeovers(
 }
 
 impl AppState {
-    pub async fn start_neo(&self, launch: Option<EngineLaunch>) {
+    pub async fn start_neo(&self, launch: EngineLaunch) {
         self.neo
             .start(
                 launch,
@@ -165,10 +162,7 @@ impl AppState {
     /// The server's state, with the billing gateway this build compiles in.
     pub async fn new(config: Arc<Config>) -> AppResult<Self> {
         let home = resolve_user_home_with(|name| env::var_os(name))?;
-        // A hosted server is infrastructure with no person at it to buy or paste a key.
-        let billing = (!config.mode.is_hosted())
-            .then(|| crate::services::billing::BillingConfig::for_build(config.dev_mode))
-            .flatten();
+        let billing = crate::services::billing::BillingConfig::for_build(config.dev_mode);
         let mut state = Self::new_with_home_and_billing(config, home, billing).await?;
         if state.billing.is_available()
             && crate::services::plan_offer::sells_behind_flag(state.config.dev_mode)
@@ -178,7 +172,6 @@ impl AppState {
                 crate::services::plan_offer::load_cached(&state.config.browserclaw_dir).await;
             state.billing.set_offered(offered.unwrap_or(false));
             state.plan_offer = crate::services::plan_offer::flag_source(
-                state.config.mode,
                 state.config.dev_mode,
                 state.analytics.remote_config_credentials(),
             );
@@ -223,9 +216,9 @@ impl AppState {
             audit_log.clone(),
         ));
         let analytics = Arc::new(
-            AnalyticsService::new(&config.browserclaw_dir, config.mode)
+            AnalyticsService::new(&config.browserclaw_dir)
                 .await?
-                .with_playwright_run(config.mode.is_desktop()),
+                .with_playwright_run(),
         );
         let analytics_sink: Arc<dyn AnalyticsSink> = analytics.clone();
         // Shares the analytics install id, so a failure report and a product event are
@@ -277,9 +270,7 @@ impl AppState {
             )
             .with_analytics(analytics_sink.clone()),
         );
-        if !config.mode.is_hosted()
-            && let Err(error) = skills.sync_run_instructions().await
-        {
+        if let Err(error) = skills.sync_run_instructions().await {
             tracing::warn!(%error, "could not sync skill run instructions");
         }
         let skill_runs = Arc::new(SkillRunService::new_with_analytics(
@@ -360,13 +351,10 @@ impl AppState {
             tab_activity.clone(),
         ));
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
-        let takeovers = config
-            .mode
-            .is_desktop()
-            .then(|| register_takeovers(&sessions, help.clone()));
+        let takeovers = register_takeovers(&sessions, help.clone());
         let page_hold = PageHoldService::new(
             config.behavior.working_overlay,
-            takeovers,
+            Some(takeovers),
             agent_settings.clone(),
             sessions.clone(),
             browser.clone(),
@@ -393,9 +381,7 @@ impl AppState {
             )
             .await,
         );
-        let decisions = Arc::new(crate::services::decisions::Decisions::for_build(
-            config.mode.is_hosted(),
-        ));
+        let decisions = Arc::new(crate::services::decisions::Decisions::for_build());
         Ok(Self {
             config,
             audit_log,
@@ -446,20 +432,19 @@ impl AppState {
     }
 
     /// Whether saved skills compile into ultrafast flows. Off by default, so skills save and run
-    /// the regular way; hosted servers never offer them.
+    /// the regular way.
     #[must_use]
     pub fn ultrafast_enabled(&self) -> bool {
-        self.ultrafast.is_on() && !self.config.mode.is_hosted()
+        self.ultrafast.is_on()
     }
 
     /// Native features the plan keeps from agents on this computer. Choosing a browser profile
     /// comes with ultrafast for regular users, so without it every task stays in the original
-    /// Default profile; hosted servers keep profile choice whatever the plan. Read per call, so
-    /// a plan change applies from the next call, and connected agents hear about it through the
-    /// same tool-list change that ultrafast sends.
+    /// Default profile. A plan change takes effect on the next call. Connected agents hear
+    /// about it through the same tool-list change that ultrafast sends.
     #[must_use]
     pub fn withheld_features(&self) -> browseros_core::WithheldFeatures {
-        if self.config.mode.is_hosted() || self.ultrafast.is_on() {
+        if self.ultrafast_enabled() {
             browseros_core::WithheldFeatures::none()
         } else {
             browseros_core::WithheldFeatures::none()
@@ -471,13 +456,11 @@ impl AppState {
     /// and the guide installed in connected agents follow, and those agents hear about it through
     /// their tool list. Returns whether it changed.
     pub async fn sync_ultrafast_with_plan(&self) -> bool {
-        let hosted = self.config.mode.is_hosted();
         let plan = self.billing.plan().await;
-        let on = !hosted
-            && plan
-                .features
-                .iter()
-                .any(|enabled| enabled == ULTRAFAST_FEATURE);
+        let on = plan
+            .features
+            .iter()
+            .any(|enabled| enabled == ULTRAFAST_FEATURE);
         let changed = self.ultrafast.set(on);
         // Outside the change check: a switch pinned on at startup never reports a change, and the
         // guide only re-installs when its own state moves.
@@ -497,7 +480,7 @@ impl AppState {
         }
         let mut properties = serde_json::json!({
             "on": on,
-            "reason": ultrafast_change_reason(on, hosted, plan.status),
+            "reason": ultrafast_change_reason(on, plan.status),
         });
         if let Some(trial) = plan.trial {
             properties["trial"] = serde_json::json!(trial);
@@ -595,22 +578,9 @@ mod tests {
 
     #[test]
     fn ultrafast_changes_say_why_from_the_plan() {
-        assert_eq!(
-            ultrafast_change_reason(true, false, Status::Active),
-            "plan_added"
-        );
-        assert_eq!(
-            ultrafast_change_reason(false, false, Status::None),
-            "plan_ended"
-        );
-        assert_eq!(
-            ultrafast_change_reason(false, false, Status::Unpaid),
-            "unpaid"
-        );
-        assert_eq!(
-            ultrafast_change_reason(false, true, Status::Active),
-            "hosted"
-        );
+        assert_eq!(ultrafast_change_reason(true, Status::Active), "plan_added");
+        assert_eq!(ultrafast_change_reason(false, Status::None), "plan_ended");
+        assert_eq!(ultrafast_change_reason(false, Status::Unpaid), "unpaid");
     }
 
     #[tokio::test]
@@ -636,7 +606,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
@@ -667,7 +636,6 @@ mod tests {
                 replay_retention_days: 7,
                 dev_mode,
                 native: Default::default(),
-                mode: Default::default(),
                 behavior: Default::default(),
                 behavior_ignored: Vec::new(),
             });

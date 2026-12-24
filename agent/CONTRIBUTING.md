@@ -40,6 +40,11 @@ Everything in `.env.development` is optional for a first run. It holds analytics
 
 `bun run dev:setup` does the same install with a frozen lockfile, which is what CI does.
 
+To change how `claw-server` groups tabs, cleans up sessions, or runs scripts, copy
+[the sample behaviour file](apps/claw-server/examples/neo.toml) and set
+`BROWSERCLAW_CONFIG_FILE` to the copy's absolute path before startup. The sample shows
+the defaults. Uncomment only the settings you want to change.
+
 ## Run live browser tests
 
 When a test expects `BROWSEROS_CDP_PORT`, run its existing command through:

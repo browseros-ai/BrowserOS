@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     api::mcp::test_support::{current_session, shop::Script, tool_call_with_behavior},
-    config::{Behavior, ServerMode},
+    config::Behavior,
     db::audit_log::ListDispatchesQuery,
 };
 use browseros_core::testing::TestConnection;
@@ -154,7 +154,6 @@ async fn driver(peer: Arc<TestConnection>) -> anyhow::Result<PageDriver> {
     let call = tool_call_with_behavior(
         "run",
         json!({}),
-        ServerMode::Desktop,
         Behavior {
             working_overlay: false,
             ..Behavior::default()

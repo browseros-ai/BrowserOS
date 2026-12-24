@@ -1,7 +1,6 @@
 use super::*;
 use crate::api::mcp::service::playwright::surface;
 use crate::api::mcp::test_support::desktop_playwright_call;
-use crate::config::ServerMode;
 use crate::services::{
     agent_settings::HumanHelp,
     neo::methods::{
@@ -155,7 +154,6 @@ async fn instructions_and_run_description_follow_grouping_policy() -> anyhow::Re
         let call = crate::api::mcp::test_support::tool_call_with_behavior(
             "run",
             json!({}),
-            ServerMode::Desktop,
             Behavior {
                 tab_grouping,
                 ..Behavior::default()

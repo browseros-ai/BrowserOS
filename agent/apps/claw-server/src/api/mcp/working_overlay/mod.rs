@@ -30,10 +30,9 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let embedded = call.state.config.mode.is_desktop();
     let hint = match (call.tool().name, call.raw_args["ref"].as_str(), &call.view) {
         ("act", Some(ref_id), Some(view)) => match view.input(page.clone()).await {
-            Ok(input) => input.target_hint(&Ref(ref_id.to_string()), !embedded).await,
+            Ok(input) => input.target_hint(&Ref(ref_id.to_string()), false).await,
             Err(_) => None,
         },
         _ => None,
@@ -54,14 +53,12 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
         )
         .await?;
     // Drawing the shield can deliver a takeover that arrived during setup.
-    if embedded {
-        let info = call
-            .page_snapshot
-            .as_ref()
-            .ok_or("The page is no longer open")?;
-        if call.state.neo.owner_has_control(info.tab_id) {
-            return Err(crate::services::page_hold::person_control_message());
-        }
+    let info = call
+        .page_snapshot
+        .as_ref()
+        .ok_or("The page is no longer open")?;
+    if call.state.neo.owner_has_control(info.tab_id) {
+        return Err(crate::services::page_hold::person_control_message());
     }
     Ok(())
 }

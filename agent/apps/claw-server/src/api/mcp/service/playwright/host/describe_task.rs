@@ -4,7 +4,7 @@ use super::super::{after_run::naming, run};
 use super::*;
 use crate::{
     api::mcp::{service::ClawMcpService, test_support},
-    config::{Behavior, ServerMode, TabGrouping},
+    config::{Behavior, TabGrouping},
     db::audit_log::ListTasksQuery,
     ids::SessionId,
 };
@@ -13,7 +13,6 @@ async fn fixture() -> anyhow::Result<(ClawMcpService, RunHost)> {
     let call = test_support::tool_call_with_behavior(
         "run",
         json!({}),
-        ServerMode::Desktop,
         Behavior {
             tab_grouping: TabGrouping::Explicit,
             ..Behavior::default()

@@ -11,7 +11,7 @@ use axum::{
 };
 use claw_server::{
     AppState, build_router,
-    config::{Config, ServerMode},
+    config::Config,
     services::billing::{Billing, RefreshOutcome},
 };
 use fake_gateway::{FakeGateway, FakePlan, KEY, RESET_KEY, now_ms};
@@ -99,8 +99,7 @@ fn config_for(dir: &Path) -> Arc<Config> {
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: ServerMode::Desktop,
-        behavior: claw_server::config::Behavior::defaults(ServerMode::Desktop),
+        behavior: claw_server::config::Behavior::default(),
         behavior_ignored: Vec::new(),
     })
 }

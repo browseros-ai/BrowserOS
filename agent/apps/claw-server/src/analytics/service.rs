@@ -4,10 +4,7 @@ use super::{
     events::{self, EventDefinition},
     state::{AnalyticsState, TelemetryState, load_or_create_state, persist_state, state_path},
 };
-use crate::{
-    config::ServerMode,
-    error::{AppError, AppResult},
-};
+use crate::error::{AppError, AppResult};
 use posthog_rs::{Client, ClientOptionsBuilder, Event};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -48,18 +45,15 @@ struct AnalyticsConfig {
 }
 
 impl AnalyticsConfig {
-    fn from_env(mode: ServerMode) -> Self {
+    fn from_env() -> Self {
         let runtime_project_key = env::var("CLAW_POSTHOG_KEY").ok();
         let runtime_host = env::var("CLAW_POSTHOG_HOST").ok();
         let project_key = configured_value(runtime_project_key.as_deref(), BUILD_POSTHOG_KEY);
         let host = configured_value(runtime_host.as_deref(), BUILD_POSTHOG_HOST)
             .unwrap_or_else(|| DEFAULT_POSTHOG_HOST.to_string());
-        // Hosted instances must stay out of the desktop PostHog project. Gate delivery here
-        // so an inherited key or a later consent update cannot enable it for this process.
-        let delivery_enabled = !mode.is_hosted()
-            && env::var("CLAW_ANALYTICS_ENABLED").ok().is_none_or(|value| {
-                !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false")
-            });
+        let delivery_enabled = env::var("CLAW_ANALYTICS_ENABLED").ok().is_none_or(|value| {
+            !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false")
+        });
         Self {
             project_key,
             host,
@@ -107,7 +101,6 @@ struct ActiveClient {
 
 /// Owns the persisted analytics identity shared with the cockpit and the
 /// consent-gated clients for product events and historical identity links.
-/// Hosted mode disables delivery without changing the saved desktop consent.
 pub struct AnalyticsService {
     path: PathBuf,
     distinct_id: Option<String>,
@@ -120,8 +113,8 @@ pub struct AnalyticsService {
 }
 
 impl AnalyticsService {
-    pub async fn new(browserclaw_dir: impl AsRef<Path>, mode: ServerMode) -> AppResult<Self> {
-        Self::new_with_config(browserclaw_dir.as_ref(), AnalyticsConfig::from_env(mode)).await
+    pub async fn new(browserclaw_dir: impl AsRef<Path>) -> AppResult<Self> {
+        Self::new_with_config(browserclaw_dir.as_ref(), AnalyticsConfig::from_env()).await
     }
 
     async fn new_with_config(browserclaw_dir: &Path, config: AnalyticsConfig) -> AppResult<Self> {
@@ -150,8 +143,8 @@ impl AnalyticsService {
 
     /// Adds `playwright_run: true` to product events on desktop.
     #[must_use]
-    pub fn with_playwright_run(mut self, enabled: bool) -> Self {
-        self.report_playwright_run = enabled;
+    pub fn with_playwright_run(mut self) -> Self {
+        self.report_playwright_run = true;
         self
     }
 
@@ -541,7 +534,7 @@ mod tests {
         let (host, mut requests, endpoint) = local_endpoint().await?;
         let service = AnalyticsService::new_with_config(directory.path(), test_config(host, true))
             .await?
-            .with_playwright_run(true);
+            .with_playwright_run();
         assert!(service.set_consent(true).await?.enabled);
 
         service.capture(SERVER_STARTED, json!({ "playwright_run": false }));

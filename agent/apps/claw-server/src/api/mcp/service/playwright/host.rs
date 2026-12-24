@@ -567,7 +567,7 @@ mod tests {
     use super::*;
     use crate::{
         api::mcp::test_support::{self, ProfileConnection, current_session},
-        config::{Behavior, ServerMode},
+        config::Behavior,
         ids::SessionId,
         services::agent_settings::HumanHelp,
     };
@@ -648,13 +648,8 @@ mod tests {
     }
 
     async fn wait_across_runs(note: Option<&str>) -> anyhow::Result<()> {
-        let call = test_support::tool_call_with_behavior(
-            "run",
-            json!({}),
-            ServerMode::Desktop,
-            Behavior::default(),
-        )
-        .await?;
+        let call =
+            test_support::tool_call_with_behavior("run", json!({}), Behavior::default()).await?;
         call.state
             .browser
             .set_session_for_testing(current_session(

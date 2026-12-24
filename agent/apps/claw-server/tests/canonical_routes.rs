@@ -301,7 +301,6 @@ async fn test_app() -> anyhow::Result<TestApp> {
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });

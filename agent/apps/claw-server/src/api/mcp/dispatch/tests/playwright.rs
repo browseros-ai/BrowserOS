@@ -1,16 +1,9 @@
 use super::*;
-use crate::config::{Behavior, ServerMode};
 
 #[tokio::test]
 async fn terminal_audit_counts_the_final_wire_content_once() -> anyhow::Result<()> {
-    let mode = ServerMode::Desktop;
-    let call = crate::api::mcp::test_support::tool_call_with_behavior(
-        "tabs",
-        json!({ "action": "list" }),
-        mode,
-        Behavior::defaults(mode),
-    )
-    .await?;
+    let call =
+        crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
     let initial = ToolResult::text("initial", Some(json!({ "internal": true })));
     let final_result = run_effects(
         ToolEffectContext {

@@ -5,14 +5,12 @@
 //! the default for an unknown section, key or value and reports it, suggesting the nearest known
 //! key for likely typos. Only invalid TOML stops startup, since none of the file can be applied.
 
-use super::ServerMode;
 use serde::Deserialize;
 use std::{fmt, num::NonZeroU32, time::Duration};
 
 /// The server's behavior settings, fixed for the process.
 ///
-/// [`ServerMode`] supplies the defaults. Deployments can override the settings registered in
-/// [`KNOBS`] through `neo.toml`.
+/// Override any of the settings registered in [`KNOBS`] through `neo.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Behavior {
     pub tab_grouping: TabGrouping,
@@ -32,32 +30,17 @@ pub struct Behavior {
     pub run_policy: browseros_mcp::RunPolicy,
 }
 
-impl Behavior {
-    #[must_use]
-    pub fn defaults(mode: ServerMode) -> Self {
+impl Default for Behavior {
+    fn default() -> Self {
         Self {
-            tab_grouping: match mode {
-                ServerMode::Desktop => TabGrouping::Automatic,
-                ServerMode::Hosted => TabGrouping::Explicit,
-            },
+            tab_grouping: TabGrouping::Automatic,
             // A conversation that resumes takes its group back, so a finished group only
             // needs to outlast a short pause before it stops crowding the tab strip.
             tab_close_after: Duration::from_secs(30 * 60),
             isolated_world: true,
-            // A hosted harness drives tabs nobody sits in front of.
-            working_overlay: match mode {
-                ServerMode::Desktop => true,
-                ServerMode::Hosted => false,
-            },
+            working_overlay: true,
             run_policy: browseros_mcp::RunPolicy::default(),
         }
-    }
-}
-
-/// The desktop defaults, matching [`ServerMode`]'s own default.
-impl Default for Behavior {
-    fn default() -> Self {
-        Self::defaults(ServerMode::Desktop)
     }
 }
 
@@ -66,11 +49,10 @@ impl Default for Behavior {
 #[serde(rename_all = "lowercase")]
 pub enum TabGrouping {
     /// The server keeps each session's pages in a `<client>/<task>` group that it creates,
-    /// titles, collapses and closes. The desktop app's behaviour.
+    /// titles, collapses and closes.
     #[serde(rename = "auto")]
     Automatic,
-    /// The server never creates, moves, titles or closes a group: a page joins one only when the
-    /// call names `groupId`. For hosts whose own harness owns the tab layout.
+    /// The caller manages the tab layout. A page joins a group only when the call names `groupId`.
     Explicit,
 }
 
@@ -90,7 +72,7 @@ impl TabGrouping {
     }
 }
 
-/// A behaviour file applied to the mode's defaults, with every entry this build could not apply.
+/// A behaviour file applied to the defaults, with every entry this build could not apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     pub behavior: Behavior,
@@ -270,12 +252,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Behavior, Ignored, KNOBS, TabGrouping, read};
-    use crate::config::ServerMode;
     use std::time::Duration;
-
-    fn hosted() -> Behavior {
-        Behavior::defaults(ServerMode::Hosted)
-    }
 
     fn ignored(key: &str, reason: &str) -> Ignored {
         Ignored {
@@ -286,7 +263,7 @@ mod tests {
 
     #[test]
     fn run_wall_timeout_is_a_recognized_deployment_setting() -> Result<(), toml::de::Error> {
-        let applied = read("[run]\nwall_timeout_seconds = 120\n", hosted())?;
+        let applied = read("[run]\nwall_timeout_seconds = 120\n", Behavior::default())?;
         assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
         assert_eq!(
             applied.behavior.run_policy.wall_timeout(),
@@ -296,16 +273,14 @@ mod tests {
     }
 
     #[test]
-    fn invalid_run_budgets_warn_and_retain_the_mode_default() -> Result<(), toml::de::Error> {
-        for mode in [ServerMode::Desktop, ServerMode::Hosted] {
-            let defaults = Behavior::defaults(mode);
-            assert_eq!(defaults.run_policy.wall_timeout(), Duration::from_secs(60));
-            for raw in ["0", "-1", "1.5", "true", "\"120\"", "4294967296"] {
-                let applied = read(&format!("[run]\nwall_timeout_seconds = {raw}\n"), defaults)?;
-                assert_eq!(applied.behavior, defaults);
-                assert_eq!(applied.ignored.len(), 1);
-                assert_eq!(applied.ignored[0].key, "run.wall_timeout_seconds");
-            }
+    fn invalid_run_budgets_warn_and_retain_the_default() -> Result<(), toml::de::Error> {
+        let defaults = Behavior::default();
+        assert_eq!(defaults.run_policy.wall_timeout(), Duration::from_secs(60));
+        for raw in ["0", "-1", "1.5", "true", "\"120\"", "4294967296"] {
+            let applied = read(&format!("[run]\nwall_timeout_seconds = {raw}\n"), defaults)?;
+            assert_eq!(applied.behavior, defaults);
+            assert_eq!(applied.ignored.len(), 1);
+            assert_eq!(applied.ignored[0].key, "run.wall_timeout_seconds");
         }
         Ok(())
     }
@@ -314,20 +289,20 @@ mod tests {
     fn tests_that_known_keys_override_the_defaults_and_absent_ones_keep_them()
     -> Result<(), toml::de::Error> {
         let applied = read(
-            "[tabs]\ngrouping = \"auto\"\n[scripts]\nisolated_world = false\n",
-            hosted(),
+            "[tabs]\ngrouping = \"explicit\"\n[scripts]\nisolated_world = false\n",
+            Behavior::default(),
         )?;
-        assert_eq!(applied.behavior.tab_grouping, TabGrouping::Automatic);
+        assert_eq!(applied.behavior.tab_grouping, TabGrouping::Explicit);
         assert!(!applied.behavior.isolated_world);
         assert!(applied.ignored.is_empty());
 
         for unset in [
             "",
-            "# [tabs]\n# grouping = \"auto\"\n",
+            "# [tabs]\n# grouping = \"explicit\"\n",
             "[tabs]\n[scripts]\n",
         ] {
-            let applied = read(unset, hosted())?;
-            assert_eq!(applied.behavior, hosted(), "{unset:?}");
+            let applied = read(unset, Behavior::default())?;
+            assert_eq!(applied.behavior, Behavior::default(), "{unset:?}");
             assert!(applied.ignored.is_empty(), "{unset:?}");
         }
         Ok(())
@@ -338,9 +313,9 @@ mod tests {
     -> Result<(), toml::de::Error> {
         let applied = read(
             "[tabs]\ngrouping = \"manual\"\nlimit = 4\n[scripts]\nisolated_world = \"yes\"\n[memory]\nbudget = 1\n",
-            hosted(),
+            Behavior::default(),
         )?;
-        assert_eq!(applied.behavior, hosted());
+        assert_eq!(applied.behavior, Behavior::default());
         assert_eq!(
             applied.ignored,
             [
@@ -362,10 +337,10 @@ mod tests {
     #[test]
     fn tests_that_a_near_miss_names_the_key_it_probably_meant() -> Result<(), toml::de::Error> {
         let applied = read(
-            "grouping = \"auto\"\n[tab]\ngrouping = \"auto\"\n[scripts]\nisolated_wrold = false\n",
-            hosted(),
+            "grouping = \"explicit\"\n[tab]\ngrouping = \"explicit\"\n[scripts]\nisolated_wrold = false\n",
+            Behavior::default(),
         )?;
-        assert_eq!(applied.behavior, hosted());
+        assert_eq!(applied.behavior, Behavior::default());
         assert_eq!(
             applied.ignored,
             [
@@ -382,8 +357,8 @@ mod tests {
 
     #[test]
     fn tests_that_a_named_value_written_as_a_table_is_reported() -> Result<(), toml::de::Error> {
-        let applied = read("[tabs]\ngrouping = { auto = {} }\n", hosted())?;
-        assert_eq!(applied.behavior, hosted());
+        let applied = read("[tabs]\ngrouping = { auto = {} }\n", Behavior::default())?;
+        assert_eq!(applied.behavior, Behavior::default());
         assert_eq!(
             applied.ignored,
             [ignored(
@@ -396,8 +371,8 @@ mod tests {
 
     #[test]
     fn tests_that_a_known_section_written_as_a_value_is_reported() -> Result<(), toml::de::Error> {
-        let applied = read("tabs = \"auto\"\n", hosted())?;
-        assert_eq!(applied.behavior, hosted());
+        let applied = read("tabs = \"auto\"\n", Behavior::default())?;
+        assert_eq!(applied.behavior, Behavior::default());
         assert_eq!(
             applied.ignored,
             [ignored("tabs", "expected a table, found string")]
@@ -407,7 +382,7 @@ mod tests {
 
     #[test]
     fn tests_that_a_file_that_is_not_toml_is_an_error() {
-        assert!(read("[tabs\ngrouping = auto\n", hosted()).is_err());
+        assert!(read("[tabs\ngrouping = auto\n", Behavior::default()).is_err());
     }
 
     /// The server tolerates unknown settings, so check the sample in both directions.
@@ -425,8 +400,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let applied = read(&uncommented, hosted())?;
+        let applied = read(&uncommented, Behavior::default())?;
         assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
+        assert_eq!(applied.behavior, Behavior::default());
         let documented: toml::Table = uncommented.parse()?;
         for knob in KNOBS {
             assert!(

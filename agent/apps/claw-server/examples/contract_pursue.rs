@@ -30,7 +30,6 @@ async fn main() -> anyhow::Result<()> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing contract root"))?;
     let config = Config::load(&fixture.config)?;
-    anyhow::ensure!(!config.mode.is_hosted());
     let config = Arc::new(config);
     browseros_core::page_js::set_isolated_world_enabled(config.behavior.isolated_world);
     browseros_core::overlay::set_enabled(config.behavior.working_overlay);

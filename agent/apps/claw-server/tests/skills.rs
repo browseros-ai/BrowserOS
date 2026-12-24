@@ -54,7 +54,6 @@ async fn test_app() -> anyhow::Result<TestApp> {
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
@@ -1091,7 +1090,6 @@ async fn playwright_catalog_skill_draft_retains_steps_pages_and_search_without_e
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
@@ -1495,7 +1493,6 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
@@ -1921,7 +1918,6 @@ async fn playwright_skill_draft_strips_embedded_url_search_terms_at_write_and_re
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
@@ -2248,7 +2244,6 @@ async fn playwright_skill_draft_scrubs_detached_assignments_and_split_tails_in_w
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
@@ -2610,7 +2605,6 @@ async fn playwright_skill_draft_reopens_sqlite_and_scrubs_spaced_brackets_and_le
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         })

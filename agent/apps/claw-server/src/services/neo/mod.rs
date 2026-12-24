@@ -71,16 +71,15 @@ pub struct EngineLaunch {
 }
 
 impl EngineLaunch {
-    /// A launch exists only on a host that will advertise the SDK's tool.
     #[must_use]
-    pub fn from_config(config: &Config, config_path: &Path) -> Option<Self> {
-        config.mode.is_desktop().then(|| Self {
+    pub fn from_config(config: &Config, config_path: &Path) -> Self {
+        Self {
             state_dir: config.browserclaw_dir.clone(),
             resources_dir: config.resources_dir.clone(),
             config_path: config_path.to_path_buf(),
             cdp_port: config.cdp_port,
             capabilities: config.native.capabilities,
-        })
+        }
     }
 }
 
@@ -217,51 +216,49 @@ impl NeoEngine {
 
     pub async fn start(
         &self,
-        launch: Option<EngineLaunch>,
+        launch: EngineLaunch,
         overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
         native_holds: Arc<browseros_core::capture_holds::CaptureHolds>,
         attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
     ) {
-        if let Some(launch) = launch {
-            if !self.inner.state.send_if_modified(|state| {
-                if self.inner.stopped.load(Ordering::Relaxed)
-                    || !matches!(state, EngineState::Disabled(_))
-                {
-                    return false;
-                }
-                *state = EngineState::Starting;
-                true
-            }) {
-                return;
+        if !self.inner.state.send_if_modified(|state| {
+            if self.inner.stopped.load(Ordering::Relaxed)
+                || !matches!(state, EngineState::Disabled(_))
+            {
+                return false;
             }
-            let result = embedded::start(launch, overlay, native_holds)
-                .await
-                .map(Arc::new);
-            if let Ok(sdk) = &result {
-                attach(sdk).await;
-            }
-            // Shutdown may have won while the trace store opened. In that case dropping
-            // the unpublished engine releases its executor without advertising it.
-            self.inner.state.send_if_modified(|state| {
-                if !matches!(state, EngineState::Starting) {
-                    return false;
-                }
-                *state = match result {
-                    Ok(sdk) => {
-                        let _ = self.inner.sdk.set(sdk);
-                        tracing::info!("started the embedded Playwright engine");
-                        EngineState::Ready
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not start the Playwright engine");
-                        EngineState::Unavailable {
-                            reason: error.to_string(),
-                        }
-                    }
-                };
-                true
-            });
+            *state = EngineState::Starting;
+            true
+        }) {
+            return;
         }
+        let result = embedded::start(launch, overlay, native_holds)
+            .await
+            .map(Arc::new);
+        if let Ok(sdk) = &result {
+            attach(sdk).await;
+        }
+        // Shutdown may have won while the trace store opened. In that case dropping
+        // the unpublished engine releases its executor without advertising it.
+        self.inner.state.send_if_modified(|state| {
+            if !matches!(state, EngineState::Starting) {
+                return false;
+            }
+            *state = match result {
+                Ok(sdk) => {
+                    let _ = self.inner.sdk.set(sdk);
+                    tracing::info!("started the embedded Playwright engine");
+                    EngineState::Ready
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the Playwright engine");
+                    EngineState::Unavailable {
+                        reason: error.to_string(),
+                    }
+                }
+            };
+            true
+        });
     }
 
     /// Browser connectivity can change without changing the tool definition.

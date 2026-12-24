@@ -3,7 +3,6 @@ use crate::{
     api::mcp::dispatch::{
         ToolCall, ToolObserver, ToolObserverContext, extract_page_id, result_page_id,
     },
-    config::ServerMode,
     db::{
         audit_log::{RecordToolDispatchInput, redacted_args_json, result_meta},
         profile_marks::{self, ProfileMark},
@@ -206,7 +205,7 @@ async fn build_event(
                 .as_ref()
                 .is_none_or(browseros_mcp::AuditHints::is_empty)
         {
-            local_run_source(call.state.config.mode, &call.raw_args)
+            local_run_source(&call.raw_args)
         } else {
             None
         },
@@ -216,12 +215,11 @@ async fn build_event(
 
 /// Desktop audit keeps only the submitted script. Generated flows
 /// embed skill inputs, and even a script that never ran may contain credentials.
-pub(in crate::api::mcp) fn local_run_source(mode: ServerMode, args: &Value) -> Option<String> {
+pub(in crate::api::mcp) fn local_run_source(args: &Value) -> Option<String> {
     // Bound the worker queue like the run journal. Never offer partial code to copy.
     const MAX_SOURCE_BYTES: usize = 64 * 1024;
     let code = args.get("code")?.as_str()?;
-    if mode.is_hosted()
-        || code.len() > MAX_SOURCE_BYTES
+    if code.len() > MAX_SOURCE_BYTES
         || code.trim().is_empty()
         || is_flow_script(code)
         || browseros_mcp::tools::sensitive::source_may_hold_secrets(code)
@@ -686,11 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn run_source_excludes_hosted_sensitive_generated_and_incomplete_scripts() {
-        assert_eq!(
-            local_run_source(ServerMode::Hosted, &json!({"code":"return 1"})),
-            None
-        );
+    fn run_source_excludes_sensitive_generated_and_incomplete_scripts() {
         for invalid in [
             json!({}),
             json!({"code": 1}),
@@ -699,45 +693,8 @@ mod tests {
             json!({"code": "await page.getByLabel('Password').fill('synthetic')"}),
             json!({"code": "a".repeat(64 * 1024 + 1)}),
         ] {
-            assert_eq!(local_run_source(ServerMode::Desktop, &invalid), None);
+            assert_eq!(local_run_source(&invalid), None);
         }
-    }
-
-    async fn assert_catalog_source_storage(
-        call: ToolCall,
-        source: &str,
-        keep_local: bool,
-    ) -> anyhow::Result<()> {
-        let session = call.session_id.as_str();
-        for sensitive in [false, true] {
-            call.sensitive_input
-                .store(sensitive, std::sync::atomic::Ordering::Relaxed);
-            let result = ToolResult::text("synthetic result", None);
-            let event = build_event(&call, &result, 5, false)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("missing run"))?;
-            assert_eq!(
-                serde_json::from_str::<Value>(&event.input.args_json)?,
-                json!({"code":"[redacted]", "password":"[redacted]", "text":"[redacted]"})
-            );
-            call.state.audit_worker.submit(event).await?;
-            call.state.audit_worker.flush_session(session).await?;
-            let rows = call
-                .state
-                .audit_log
-                .list_dispatches(ListDispatchesQuery::default())
-                .await?;
-            assert!(!serde_json::to_string(&rows)?.contains(source));
-            assert_eq!(
-                call.state
-                    .audit_log
-                    .local_run_source(session, rows.rows[0].id)
-                    .await?
-                    .as_deref(),
-                (keep_local && !sensitive).then_some(source)
-            );
-        }
-        Ok(())
     }
 
     #[tokio::test]
@@ -799,6 +756,4 @@ mod tests {
         assert!(event.preview.is_some());
         Ok(())
     }
-
-    mod hosted;
 }

@@ -76,12 +76,11 @@ impl super::PageActions {
         else {
             return ToolResult::error("pursue needs a goal");
         };
-        if self.state.config.mode.is_hosted()
-            || !self
-                .state
-                .billing
-                .has_feature(crate::services::billing::ULTRAFAST_FEATURE)
-                .await
+        if !self
+            .state
+            .billing
+            .has_feature(crate::services::billing::ULTRAFAST_FEATURE)
+            .await
         {
             if started.session.pursue_handed_back() {
                 return already_handed_back(page);

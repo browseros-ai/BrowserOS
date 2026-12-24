@@ -6,7 +6,7 @@ use browseros_core::{
 };
 use claw_server::{
     AppState, build_router,
-    config::{Behavior, Config, ServerMode},
+    config::{Behavior, Config},
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -200,8 +200,7 @@ impl HttpPeer {
                 capabilities: current_native(),
                 asserted: false,
             },
-            mode: ServerMode::Desktop,
-            behavior: Behavior::defaults(ServerMode::Desktop),
+            behavior: Behavior::default(),
             behavior_ignored: Vec::new(),
         };
         let state = AppState::new_with_home(Arc::new(config), dir.path().join("home")).await?;

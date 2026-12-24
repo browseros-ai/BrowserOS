@@ -149,13 +149,8 @@ fn log_native_identity(config: &claw_server::config::Config) {
     } else {
         info!(%native, "native BrowserOS identity from launch config");
     }
-    info!(
-        mode = config.mode.as_str(),
-        env = claw_server::config::HOSTED_MODE_ENV,
-        "server mode"
-    );
     // Old launchers may still set the retired switch. It never selects a tool family.
-    if config.mode.is_desktop() && std::env::var("CLAW_PLAYWRIGHT_RUN").as_deref() == Ok("0") {
+    if std::env::var("CLAW_PLAYWRIGHT_RUN").as_deref() == Ok("0") {
         warn!("The old desktop tools were retired. BrowserOS neo now serves only run.");
     }
     // The effective values, so a deployment can confirm its behaviour file took hold.
@@ -187,7 +182,7 @@ async fn run(
     runtime: &mut AppRuntime,
     config: Arc<claw_server::config::Config>,
     stdio_mode: bool,
-    launch: Option<EngineLaunch>,
+    launch: EngineLaunch,
 ) -> anyhow::Result<()> {
     let state = runtime.state();
     state.browser.wait_for_initial_attempt().await;
@@ -286,7 +281,7 @@ fn init_tracing(config: Arc<claw_server::config::Config>) -> anyhow::Result<Work
 async fn serve(
     runtime: &mut AppRuntime,
     config: Arc<claw_server::config::Config>,
-    launch: Option<EngineLaunch>,
+    launch: EngineLaunch,
 ) -> anyhow::Result<()> {
     let state = runtime.state();
     let heal_state = state.clone();
@@ -497,7 +492,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
@@ -512,7 +506,6 @@ mod tests {
         let state = desktop_state(&root, port).await?;
         // A late startup would try to read this missing file, even without a browser.
         let launch = EngineLaunch::from_config(&state.config, &root.path().join("missing.json"));
-        assert!(launch.is_some());
         let shutdown = state.shutdown.clone();
         let mut runtime = AppRuntime::start(state.clone());
         let analytics = Arc::new(RecordingAnalytics::default());
@@ -565,8 +558,7 @@ mod tests {
     fn desktop_launch(state: &AppState) -> anyhow::Result<EngineLaunch> {
         let path = state.config.browserclaw_dir.join("config.json");
         std::fs::write(&path, "{}")?;
-        EngineLaunch::from_config(&state.config, &path)
-            .ok_or_else(|| anyhow::anyhow!("desktop fixture must enable run"))
+        Ok(EngineLaunch::from_config(&state.config, &path))
     }
 
     #[tokio::test]
@@ -580,7 +572,7 @@ mod tests {
         state
             .neo
             .start(
-                Some(launch),
+                launch,
                 state.page_hold.clone(),
                 Arc::default(),
                 async |_| {
@@ -600,7 +592,7 @@ mod tests {
         // Stop after the SDK opens but before the host can publish Ready.
         engine
             .start(
-                Some(desktop_launch(&state)?),
+                desktop_launch(&state)?,
                 state.page_hold.clone(),
                 Arc::default(),
                 async |_| {
@@ -620,7 +612,7 @@ mod tests {
     async fn desktop_engine_starts_and_shuts_down_once() -> anyhow::Result<()> {
         let root = tempdir()?;
         let state = desktop_state(&root, 0).await?;
-        state.start_neo(Some(desktop_launch(&state)?)).await;
+        state.start_neo(desktop_launch(&state)?).await;
         // The watch reports SDK publication independently of live CDP connectivity.
         let mut states = state.neo.watch();
         assert!(matches!(*states.borrow(), EngineState::Ready));

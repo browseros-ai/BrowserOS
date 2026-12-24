@@ -908,7 +908,7 @@ impl PageActions {
             Ok(detail) => detail,
             Err(error) => return ToolResult::error(error.to_string()),
         };
-        if let Some(reply) = super::pending_rewrite_reply(&self.state, &detail) {
+        if let Some(reply) = super::pending_rewrite_reply(&detail) {
             return ToolResult::text(reply, None);
         }
         let name = detail.view.model.name;

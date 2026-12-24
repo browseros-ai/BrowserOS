@@ -12,8 +12,7 @@
 //! session ends: Working/Between -> Finished (the page fades it)
 //! ```
 //!
-//! Taking over removes the overlay. In Playwright mode the help request holds the tab
-//! until hand-back. The catalog interrupts active calls and refuses the next write once.
+//! Taking over removes the overlay. A help request holds the tab until hand-back.
 //!
 //! The overlay itself keeps no server state alive: a beat every [`BEAT_EVERY`] keeps it drawn,
 //! re-draws it after the page navigates, and drains the events it queued in case a binding call

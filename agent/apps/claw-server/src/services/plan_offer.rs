@@ -5,10 +5,7 @@
 //! decides selling: billing keeps a computer that already has a licence on its plan whatever
 //! the flag says.
 
-use crate::{
-    analytics::{AnalyticsService, TelemetryState},
-    config::ServerMode,
-};
+use crate::analytics::{AnalyticsService, TelemetryState};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -43,14 +40,10 @@ pub struct FlagSource {
 }
 
 /// The source a release build reads the flag from, or `None` when it sells without asking (dev,
-/// staging, hosted) or has no PostHog project to ask (sales then stay closed).
+/// staging) or has no PostHog project to ask (sales then stay closed).
 #[must_use]
-pub fn flag_source(
-    mode: ServerMode,
-    dev_mode: bool,
-    posthog: Option<(String, String)>,
-) -> Option<FlagSource> {
-    if mode.is_hosted() || !sells_behind_flag(dev_mode) {
+pub fn flag_source(dev_mode: bool, posthog: Option<(String, String)>) -> Option<FlagSource> {
+    if !sells_behind_flag(dev_mode) {
         return None;
     }
     let (host, project_key) = posthog?;
@@ -240,7 +233,7 @@ mod tests {
             "https://us.i.posthog.com/".to_owned(),
             " phc_test ".to_owned(),
         ));
-        let source = flag_source(ServerMode::Desktop, false, posthog.clone());
+        let source = flag_source(false, posthog.clone());
         if cfg!(feature = "billing-staging") {
             assert!(source.is_none());
         } else {
@@ -252,16 +245,9 @@ mod tests {
                 })
             );
         }
-        assert!(flag_source(ServerMode::Desktop, true, posthog.clone()).is_none());
-        assert!(flag_source(ServerMode::Desktop, false, None).is_none());
-        assert!(
-            flag_source(
-                ServerMode::Desktop,
-                false,
-                Some((String::new(), "phc".into()))
-            )
-            .is_none()
-        );
+        assert!(flag_source(true, posthog.clone()).is_none());
+        assert!(flag_source(false, None).is_none());
+        assert!(flag_source(false, Some((String::new(), "phc".into()))).is_none());
     }
 
     #[test]

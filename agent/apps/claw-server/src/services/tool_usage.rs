@@ -33,8 +33,8 @@ pub async fn record_tool_call(
 }
 
 /// Sends one event per finished UTC day and forgets a day once PostHog has it. A failed send keeps
-/// the day for the next attempt. When events cannot leave this process (opted out, no project
-/// key, hosted), the held counts are dropped instead.
+/// the day for the next attempt. When events cannot leave this process (opted out or no
+/// project key), the held counts are dropped instead.
 pub async fn flush_finished_days(
     repo: &ToolCallsDailyRepository,
     analytics: &AnalyticsService,

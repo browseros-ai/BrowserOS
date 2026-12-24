@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 /// The live list can describe an observed tab without granting a jump to it.
 pub(crate) struct WatchAccess<'a> {
     pub bindings: &'a TargetBindings,
-    pub sdk: bool,
     pub profile_choice: bool,
 }
 
@@ -102,7 +101,7 @@ impl WatchTarget {
         if access.is_implicit(profiles, profile) {
             return Some(TargetSource::Default);
         }
-        (access.sdk && access.profile_choice).then_some(TargetSource::Explicit)
+        access.profile_choice.then_some(TargetSource::Explicit)
     }
 
     pub(crate) fn token(&self, session: &str, revision: u64, directory: &str) -> Option<String> {

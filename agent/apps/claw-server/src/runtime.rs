@@ -89,7 +89,7 @@ impl AppRuntime {
                                         &state.browser,
                                         crate::clock::now_epoch_ms(),
                                         state.config.session_retention,
-                                        state.config.mode.is_desktop().then_some(state.config.cdp_port),
+                                        state.config.cdp_port,
                                     )
                                     .await
                                     {
@@ -240,10 +240,7 @@ impl AppRuntime {
                 }),
             },
         ];
-        // The cohort module resolves deployment policy and source precedence together; no source
-        // means this process must not start a refresh task, even with embedded analytics keys.
         if let Some(source) = crate::services::feedback_cohort::configured_source(
-            state.config.mode,
             state.analytics.remote_config_credentials(),
         ) {
             tasks.push(BackgroundTask {
@@ -466,7 +463,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
@@ -524,7 +520,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
@@ -576,7 +571,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
@@ -633,7 +627,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
@@ -794,7 +787,6 @@ mod tests {
             replay_retention_days: 7,
             dev_mode: false,
             native: Default::default(),
-            mode: Default::default(),
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
