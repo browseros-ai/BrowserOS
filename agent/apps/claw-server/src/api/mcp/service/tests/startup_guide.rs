@@ -2,22 +2,23 @@
 
 use crate::{
     AppState,
-    config::{Config, ConfigEnv, HOSTED_MODE_ENV},
+    config::{Behavior, Config, ConfigEnv, ServerMode},
 };
 use std::{fs, sync::Arc};
 
 #[tokio::test]
 async fn only_hosted_startup_loads_the_catalog_guide() -> anyhow::Result<()> {
     let guide = "---\nname: browseros-neo\ndescription: Test guide\n---\nHosted catalog\n";
-    for hosted in ["0", "1"] {
+    for mode in [ServerMode::Desktop, ServerMode::Hosted] {
         let root = tempfile::tempdir()?;
         let sidecar = root.path().join("sidecar.json");
         fs::write(&sidecar, "{}")?;
-        let env = ConfigEnv::with_vars(
-            [(HOSTED_MODE_ENV.into(), hosted.into())].into(),
-            root.path().to_owned(),
-        );
-        let config = Config::load_with_env(sidecar, &env)?;
+        let env = ConfigEnv::with_vars(Default::default(), root.path().to_owned());
+        let config = Config {
+            mode,
+            behavior: Behavior::defaults(mode),
+            ..Config::load_with_env(sidecar, &env)?
+        };
         let resources = config.resources_dir.join("skills/browserclaw");
         fs::create_dir_all(&resources)?;
         fs::write(resources.join("SKILL.catalog.md"), guide)?;
@@ -26,7 +27,7 @@ async fn only_hosted_startup_loads_the_catalog_guide() -> anyhow::Result<()> {
             .harness
             .startup_guide()
             .ok_or_else(|| anyhow::anyhow!("missing startup guide"))?;
-        if hosted == "1" {
+        if mode.is_hosted() {
             assert_eq!(managed, guide);
         } else {
             assert!(managed.contains("neo.createTask"));

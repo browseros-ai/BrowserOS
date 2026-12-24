@@ -3,9 +3,9 @@
 import { expectOk, waitUntil } from '../helpers'
 import { McpSession, textOf } from '../mcp-client'
 import type { ContractServer } from '../rust-server'
-import { type CaseContext, contractCases } from './cases'
+import type { CaseContext } from './cases'
 
-async function connectAttached(
+export async function connectAttached(
   server: ContractServer,
   clientName: string,
 ): Promise<McpSession> {
@@ -25,7 +25,7 @@ async function connectAttached(
   return mcp
 }
 
-async function openPage(
+export async function openPage(
   run: Pick<CaseContext, 'mcp'>,
   url: string,
   session = run.mcp,
@@ -45,7 +45,7 @@ async function openPage(
  * This profile belongs entirely to the suite. Enumerating it also reclaims tabs
  * created before a script throws, which cannot be tracked from its return value.
  */
-async function cleanupCase(
+export async function cleanupCase(
   run: Pick<CaseContext, 'browser' | 'mcp'>,
 ): Promise<void> {
   if (!(await run.browser.isRunning())) return
@@ -55,13 +55,4 @@ async function cleanupCase(
     }),
     'close case tabs',
   )
-}
-
-export const playwrightRunner = {
-  name: 'playwright',
-  cases: contractCases,
-  connectAttached,
-  openPage,
-  cleanupCase,
-  caseContext: (context: CaseContext) => context,
 }

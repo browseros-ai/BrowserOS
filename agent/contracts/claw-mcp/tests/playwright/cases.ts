@@ -31,7 +31,7 @@ export interface ContractCase {
   name: string
   /** Browser arguments scoped to this case; changing them restarts the isolated runtime. */
   browserArgs?: string[]
-  /** Override the suite's launch mode; visual batches can match hosted Neo's headed X server. */
+  /** Override the suite's launch mode for cases that require a display. */
   headless?: boolean
   /** Core browser and transport cases run by test:claw-mcp-smoke. */
   smoke?: boolean

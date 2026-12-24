@@ -2,16 +2,11 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { buildRustServer } from './rust-server'
-import { type Surface, selectSurface, surfaceEnv } from './surface'
 
 const args = process.argv.slice(2)
-let surface: Surface
-try {
-  surface = selectSurface(args)
-} catch (error) {
+if (args.some((arg) => arg === '--surface' || arg.startsWith('--surface='))) {
   console.error(
-    'claw-mcp contract suite:',
-    error instanceof Error ? error.message : error,
+    'claw-mcp contract suite: --surface was removed. Only desktop is supported. Omit --surface to run it.',
   )
   process.exit(2)
 }
@@ -23,14 +18,14 @@ if (!process.env.BROWSEROS_BINARY) {
   process.exit(0)
 }
 
-buildRustServer(surface === 'playwright')
+buildRustServer()
 
-const env = surfaceEnv(surface, process.env)
+const env: NodeJS.ProcessEnv = { ...process.env, BROWSERCLAW_HOSTED_MODE: '0' }
 if (args.includes('--smoke')) env.CLAW_MCP_SMOKE = '1'
 
 const junitPath = env.BROWSEROS_JUNIT_PATH?.trim()
 if (junitPath) mkdirSync(dirname(junitPath), { recursive: true })
-console.log('claw-mcp contract suite:', surface)
+console.log('claw-mcp contract suite: desktop')
 const result = Bun.spawnSync({
   cmd: [
     process.execPath,

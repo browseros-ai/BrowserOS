@@ -1,6 +1,5 @@
 /** Verify the CI registry and endpoint selection without starting the live suite. */
 import { expect, test } from 'bun:test'
-import { hostedCases } from './cases'
 import { contractCases } from './playwright/cases'
 import { decisionsPort } from './rust-server'
 
@@ -11,15 +10,11 @@ const shopCases = [
   'parity: saved flow nowrite-rejected',
 ]
 
-function parityNames(cases: { name: string }[]) {
-  return cases
+test('the desktop shop cases run once', () => {
+  const parityNames = contractCases
     .map(({ name }) => name)
     .filter((name) => name.startsWith('parity:'))
-}
-
-test('the desktop shop cases run once and stay out of hosted mode', () => {
-  expect(parityNames(contractCases)).toEqual(shopCases)
-  expect(parityNames(hostedCases)).toEqual([])
+  expect(parityNames).toEqual(shopCases)
 })
 
 test('Pursue defaults to the stub and accepts only a loopback port number', () => {

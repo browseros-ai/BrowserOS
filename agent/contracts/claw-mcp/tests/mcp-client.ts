@@ -13,7 +13,7 @@
  * tools that declare an outputSchema.
  */
 
-export interface McpContent {
+interface McpContent {
   type: string
   text?: string
   data?: string
@@ -253,14 +253,6 @@ export function textOf(result: McpToolResult): string {
     .filter((item) => item.type === 'text')
     .map((item) => item.text ?? '')
     .join('\n')
-}
-
-export function imageOf(
-  result: McpToolResult,
-): { data: string; mimeType: string } | undefined {
-  const image = result.content.find((item) => item.type === 'image')
-  if (!image?.data || !image.mimeType) return undefined
-  return { data: image.data, mimeType: image.mimeType }
 }
 
 /** Modern HTTP has no transport session. A run can return a separate task handle. */
