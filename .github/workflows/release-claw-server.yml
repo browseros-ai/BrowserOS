@@ -500,7 +500,7 @@ jobs:
           if project_key not in binary:
               raise SystemExit("Compiled BrowserClaw server does not contain CLAW_POSTHOG_KEY")
           # Check the actual bytes even when building an older source ref.
-          if b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+          if b"browseros-claw-surface=run-only;" not in binary or b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
               raise SystemExit("Compiled BrowserClaw server must be run-only")
           PY
 
@@ -699,7 +699,7 @@ jobs:
               extension = ".exe" if target == "windows-x64" else ""
               with zipfile.ZipFile(io.BytesIO(data)) as archive:
                   binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
-              if b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+              if b"browseros-claw-surface=run-only;" not in binary or b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
                   raise SystemExit(f"{target}: BrowserClaw server ZIP must be run-only")
 
           def existing_object(key: str):
@@ -942,7 +942,7 @@ jobs:
           extension = ".exe" if target == "windows-x64" else ""
           with zipfile.ZipFile(path) as archive:
               binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
-          if b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+          if b"browseros-claw-surface=run-only;" not in binary or b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
               raise SystemExit(f"{target}: only a run-only BrowserClaw server can be finalized")
           PY
           done

@@ -171,7 +171,7 @@ describe('BrowserClaw Rust compiler', () => {
     const encodedKey = Buffer.from(posthogKey).toString('hex')
     await writeFile(
       binaryPath,
-      `binary:browseros-claw-posthog-key=${encodedKey};browseros-claw-server-version=1.2.3;browseros-claw-playwright-run=1;`,
+      `binary:browseros-claw-posthog-key=${encodedKey};browseros-claw-server-version=1.2.3;browseros-claw-playwright-run=1;browseros-claw-surface=run-only;`,
     )
 
     await expect(
@@ -218,7 +218,16 @@ describe('BrowserClaw Rust compiler', () => {
     await writeFile(binaryPath, binary)
     await expect(validate()).rejects.toThrow('must be run-only')
 
+    // A historical default-on binary still offered a switch back to the old tools.
     await writeFile(binaryPath, `${binary}browseros-claw-playwright-run=1;`)
+    await expect(validate()).rejects.toThrow('must be run-only')
+    await writeFile(binaryPath, `${binary}browseros-claw-surface=run-only;`)
+    await expect(validate()).rejects.toThrow('must be run-only')
+
+    await writeFile(
+      binaryPath,
+      `${binary}browseros-claw-playwright-run=1;browseros-claw-surface=run-only;`,
+    )
     await expect(validate()).resolves.toBeUndefined()
 
     await writeFile(binaryPath, `${binary}browseros-claw-playwright-run=0;`)
@@ -226,7 +235,7 @@ describe('BrowserClaw Rust compiler', () => {
 
     await writeFile(
       binaryPath,
-      `${binary}browseros-claw-playwright-run=0;browseros-claw-playwright-run=1;`,
+      `${binary}browseros-claw-playwright-run=0;browseros-claw-playwright-run=1;browseros-claw-surface=run-only;`,
     )
     await expect(validate()).rejects.toThrow('must be run-only')
   })

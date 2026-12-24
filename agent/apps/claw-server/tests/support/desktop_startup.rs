@@ -41,6 +41,6 @@ fn non_unicode_leftover_does_not_stop_startup() -> anyhow::Result<()> {
 fn build_always_bakes_the_run_marker() {
     assert_eq!(
         env!("CLAW_PLAYWRIGHT_RUN_MARKER"),
-        "browseros-claw-playwright-run=1;"
+        "browseros-claw-playwright-run=1;browseros-claw-surface=run-only;"
     );
 }

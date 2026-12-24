@@ -6,7 +6,9 @@ fn main() {
     ledger::embedded();
 
     // The release checks inspect this marker in the final binary.
-    println!("cargo:rustc-env=CLAW_PLAYWRIGHT_RUN_MARKER=browseros-claw-playwright-run=1;");
+    println!(
+        "cargo:rustc-env=CLAW_PLAYWRIGHT_RUN_MARKER=browseros-claw-playwright-run=1;browseros-claw-surface=run-only;"
+    );
 
     println!("cargo:rerun-if-env-changed=CLAW_POSTHOG_KEY");
     let Some(key) = std::env::var_os("CLAW_POSTHOG_KEY").and_then(|value| value.into_string().ok())

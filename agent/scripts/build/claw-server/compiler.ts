@@ -16,6 +16,8 @@ const LINUX_GLIBC_VERSION = '2.17'
 const VERSION_MARKER_PREFIX = 'browseros-claw-server-version='
 const POSTHOG_KEY_MARKER_PREFIX = 'browseros-claw-posthog-key='
 const PLAYWRIGHT_RUN_MARKER_PREFIX = 'browseros-claw-playwright-run='
+// Older dual-surface binaries also enabled run by default.
+const RUN_ONLY_MARKER = 'browseros-claw-surface=run-only;'
 const MARKER_SUFFIX = ';'
 
 interface RustBuildSpec {
@@ -239,6 +241,7 @@ export async function validateCompiledBinary(
     )
   }
   if (
+    !binary.includes(RUN_ONLY_MARKER) ||
     !binary.includes(`${PLAYWRIGHT_RUN_MARKER_PREFIX}1${MARKER_SUFFIX}`) ||
     binary.includes(`${PLAYWRIGHT_RUN_MARKER_PREFIX}0${MARKER_SUFFIX}`)
   ) {

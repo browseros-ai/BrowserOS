@@ -43,9 +43,11 @@ def claw_server_zip_name(target: str) -> str:
     return f"browseros-claw-server-rust-resources-{target}.zip"
 
 
-RUN_MARKER = b"browseros-claw-playwright-run=1;"
+DEFAULT_ON = b"browseros-claw-playwright-run=1;"
+RUN_ONLY = b"browseros-claw-surface=run-only;"
+RUN_MARKER = DEFAULT_ON + RUN_ONLY
 OLD_MARKER = b"browseros-claw-playwright-run=0;"
-SERVER_MARKERS = (RUN_MARKER, OLD_MARKER, b"", RUN_MARKER + OLD_MARKER)
+SERVER_MARKERS = (RUN_MARKER, DEFAULT_ON, RUN_ONLY, OLD_MARKER, b"", RUN_MARKER + OLD_MARKER)
 
 
 def claw_server_zip_bytes(target: str, marker: bytes, build: bytes = b"server") -> bytes:
