@@ -1,6 +1,7 @@
 use crate::{
     AppState, VERSION,
     api::mcp::{
+        naming::{SESSION_NAME_INPUT_MAX_LEN, normalize_small_name},
         page_naming::{self, NamedPage},
         session_handle, tab_grouping,
     },
@@ -939,6 +940,11 @@ impl ServerHandler for ClawMcpService {
             .map(str::to_string);
         if let Value::Object(map) = &mut raw_args {
             map.remove(AGENT_NAME_ARG);
+            if let Err(message) = strip_legacy_task_name(map) {
+                return Ok(
+                    CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]).into(),
+                );
+            }
         }
         let presented_handle = provided_handle.clone();
         let wire_structured = structured_opt_in_from_extensions(&context.extensions)
@@ -1017,6 +1023,27 @@ impl ServerHandler for ClawMcpService {
         }
         Ok(result.into())
     }
+}
+
+// Desktop has always validated and ignored taskName. Older clients still send it,
+// and the SDK rejects unknown arguments.
+fn strip_legacy_task_name(args: &mut JsonObject) -> Result<(), &'static str> {
+    let Some(value) = args.remove("taskName") else {
+        return Ok(());
+    };
+    let Value::String(raw) = value else {
+        return Err("taskName must be a string");
+    };
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if raw.chars().count() > SESSION_NAME_INPUT_MAX_LEN {
+        return Err("taskName must be at most 64 characters");
+    }
+    if normalize_small_name(&raw).is_empty() {
+        return Err("taskName must contain letters or digits, e.g. \"invoice processing\"");
+    }
+    Ok(())
 }
 
 async fn finish_tool_call(
