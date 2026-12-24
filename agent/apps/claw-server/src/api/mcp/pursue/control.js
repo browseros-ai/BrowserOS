@@ -73,9 +73,21 @@ function _describeControl(role, name, enter, requireFocus) {
       // The siblings on the path to the containing item are disjoint.
       // Check each branch once, including controls with identical labels.
       const candidates = []
+      const layout = 'div,section,p,span'
+      let row = null
       for (let node = this; node && node !== box; node = node.parentElement) {
         for (const branch of node.parentElement?.children ?? []) {
           if (branch === node) continue
+          // A sold-out sibling can lose its button. Bind identity to the
+          // nearest repeated row before filtering siblings by control role.
+          if (
+            !row &&
+            node !== this &&
+            node.matches(layout) &&
+            branch.matches(layout)
+          ) {
+            row = node
+          }
           if (
             roleOf(branch) !== role &&
             !Array.from(branch.querySelectorAll('*')).some(
@@ -87,7 +99,11 @@ function _describeControl(role, name, enter, requireFocus) {
           if (text) candidates.push({ text, role })
         }
       }
-      item = { text, lists, candidates }
+      item = {
+        text: row ? compact(row.innerText || '') : text,
+        lists,
+        candidates,
+      }
       break
     }
     box = box.parentElement?.closest(containers)

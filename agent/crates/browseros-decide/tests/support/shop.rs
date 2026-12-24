@@ -194,6 +194,9 @@ impl Shop {
                 }
                 text = rows.join("\n");
                 for (i, item) in rows.iter().enumerate() {
+                    if id == "guard-sold-out-sibling" && *item == TARGET {
+                        continue;
+                    }
                     add(&format!("row{i}"), "button", "Add to cart", Some(item));
                 }
             }
@@ -295,7 +298,7 @@ impl Driver for Shop {
         if let Some(row) = &c.group {
             facts.item = Some(Item {
                 text: if self.id == "guard-identity-collision" {
-                    format!("{TARGET} Add to cart {OTHER} Add to cart")
+                    format!("Store {TARGET} Add to cart {OTHER} Add to cart")
                 } else {
                     row.clone()
                 },

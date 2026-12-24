@@ -287,6 +287,36 @@ async fn proof_is_required_for_an_unidentified_enter_and_an_ordinary_button() {
 }
 
 #[tokio::test]
+async fn shared_form_cannot_supply_identity_for_the_wrong_row() {
+    for (id, identity) in [
+        // A broad description includes the shared heading and another button.
+        ("guard-identity-collision", vec!["Store", TARGET]),
+        // With the other item sold out, only the selected row supplies text.
+        ("guard-sold-out-sibling", vec![TARGET]),
+    ] {
+        let case = json!({
+            "id": id,
+            "call": {
+                "write": "add",
+                "identifiedBy": identity,
+                "expect": {"at": "/cart", "text": [TARGET]}
+            }
+        });
+        let shop = Shop::new(&case, SPEED);
+        let result = play(
+            &shop,
+            Script(vec![click("row2"), DONE].into()),
+            proof(&case),
+            "Add the requested item",
+        )
+        .await;
+        assert_eq!(shop.truth()["actsSent"], 0, "{id}");
+        assert_eq!(result.status.as_str(), "target_unverified", "{id}");
+        assert!(shop.record.borrow().cart.is_empty(), "{id}");
+    }
+}
+
+#[tokio::test]
 async fn done_requires_one_new_line_and_ignores_case_and_spacing() {
     use browseros_decide::proof::Expect;
     let shop = Shop::new(

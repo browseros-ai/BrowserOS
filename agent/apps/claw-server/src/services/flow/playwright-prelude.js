@@ -95,7 +95,7 @@ async function _runPlaywrightFlow(
 
   // Each sibling on the path to the item is a disjoint subtree. Compare
   // those branches by role, even when every button has the same label.
-  async function hasCloserIdentityControl(element, identity) {
+  async function ambiguousItem(element, identity) {
     const roles = {
       button:
         'self::button or self::input[@type="button" or @type="submit" or @type="image" or @type="reset"]',
@@ -125,12 +125,21 @@ async function _runPlaywrightFlow(
         : '@role or self::button or self::input or self::a or self::select or self::textarea'
     const branch = `*[descendant-or-self::*[${control}]]`
     const siblings = `xpath=preceding-sibling::${branch} | following-sibling::${branch}`
+    // A repeated layout branch must supply its own identity, even when
+    // its sibling is sold out. Adjacent table cells still belong to the row.
+    const layout = 'self::div or self::section or self::p or self::span'
+    const peer = `preceding-sibling::*[${layout}] or following-sibling::*[${layout}]`
+    const canWiden = `xpath=self::*[not((${layout}) and (${peer}))]`
     let node = element
     while (node) {
       if (await node.$(`xpath=self::*[${container}]`)) return false
+      if (node !== element && !(await node.$(canWiden))) {
+        const local = normalize(await node.innerText())
+        if (!identity.every((part) => local.includes(part))) return true
+      }
       for (const other of await node.$$(siblings)) {
         const text = normalize(await other.innerText())
-        if (identity.every((part) => text.includes(part))) return true
+        if (identity.some((part) => text.includes(part))) return true
       }
       node = await node.$('xpath=..')
     }
@@ -271,9 +280,9 @@ async function _runPlaywrightFlow(
       handBack('target_mismatch', {
         message: 'The item containing the control does not match identifiedBy.',
       })
-    if (item && (await hasCloserIdentityControl(element, identity)))
+    if (item && (await ambiguousItem(element, identity)))
       handBack('target_ambiguous', {
-        message: 'Another control of the same role is closer to identifiedBy.',
+        message: 'The selected control cannot be tied to one matching item.',
       })
     if (Date.now() >= deadline) handBack('time_cap')
     if (live) committed = 'unknown'

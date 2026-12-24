@@ -340,11 +340,11 @@ impl Guard {
                 )));
             }
         }
+        // A shared heading can supply the rest of a multi-part identity.
+        // Reject a competing control that could supply even one of its terms.
         if item.candidates.iter().any(|candidate| {
-            candidate.role == activation.role
-                && ids
-                    .iter()
-                    .all(|id| compact(&candidate.text).contains(&compact(id)))
+            let other = compact(&candidate.text);
+            candidate.role == activation.role && ids.iter().any(|id| other.contains(&compact(id)))
         }) {
             return Err(unverified(
                 "another control of the same role is closer to identifiedBy".into(),

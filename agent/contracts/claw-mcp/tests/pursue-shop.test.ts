@@ -119,6 +119,15 @@ function handle(node: HTMLElement) {
       }
       if (selector === 'xpath=..')
         return node.parentElement && handle(node.parentElement)
+      if (selector.startsWith('xpath=self::*[not((')) {
+        const layout = 'div,section,p,span'
+        return node.matches(layout) &&
+          Array.from(node.parentElement?.children ?? []).some(
+            (other) => other !== node && other.matches(layout),
+          )
+          ? null
+          : this
+      }
       if (selector.startsWith('xpath=self::')) {
         return node.matches(
           selector.includes('self::button') ? 'button' : containers,
@@ -144,7 +153,7 @@ function handle(node: HTMLElement) {
   }
 }
 
-async function selectItem(html: string, foreign = false) {
+async function selectItem(html: string, foreign = false, identity = ['Book']) {
   const { document } = parseHTML(html)
   const button = document.querySelector<HTMLElement>('#target')
   assert(button)
@@ -173,7 +182,7 @@ async function selectItem(html: string, foreign = false) {
           commit: true,
           src: `({page,commit}) => commit(
         page.locator('#target', {has:page.locator('label')}).filter({hasNot:page.locator('sold')}),
-        {identifiedBy:['Book']})`,
+        {identifiedBy:${JSON.stringify(identity)}})`,
         },
       ],
     },
@@ -211,7 +220,7 @@ const layouts = [
 for (const [name, html, allowed] of layouts) {
   test(`flow and Pursue associate the same item with the button in ${name}`, async () => {
     const { item } = inspect(html, '#target')
-    expect(item.text).toContain('Book')
+    expect(item.text).toContain(allowed ? 'Book' : 'Extra')
     expect(
       item.candidates.some(
         (c: { text: string; role: string }) =>
@@ -225,6 +234,34 @@ for (const [name, html, allowed] of layouts) {
     expect(clicks).toBe(Number(allowed))
   })
 }
+
+for (const [name, first, identity] of [
+  ['shared heading', 'Book<button>Add</button>', ['Store', 'Book']],
+  ['sold-out sibling', 'Book (sold out)', ['Book']],
+  ['heading alone', 'Book (sold out)', ['Store']],
+] as const) {
+  test(`the selected row must prove identity with a ${name}`, async () => {
+    const html = `<form id="f"><h2>Store</h2><div>${first}</div><div>Extra<button id="target">Add</button></div></form>`
+    const { outcome, clicks } = await selectItem(html, false, [...identity])
+    expect(clicks).toBe(0)
+    expect(outcome.kind).toBe('target_ambiguous')
+    const { item } = inspect(html, '#target')
+    expect(item.text).toContain('Extra')
+    expect(item.text).not.toContain('Book')
+    expect(item.text).not.toContain('Store')
+  })
+}
+
+test('a selected row can prove every term with its own text', async () => {
+  const html =
+    '<form id="f"><div>Extra (sold out)</div><div>Blue Book<button id="target">Add</button></div></form>'
+  const { item } = inspect(html, '#target')
+  expect(item.text).toContain('Blue Book')
+  expect(item.text).not.toContain('Extra')
+  const { outcome, clicks } = await selectItem(html, false, ['Blue', 'Book'])
+  expect(outcome.status).toBe('submitted')
+  expect(clicks).toBe(1)
+})
 
 test('nested hasNot still enforces the SDK frame boundary before clicking', async () => {
   const { outcome, clicks } = await selectItem(layouts[2][1], true)
