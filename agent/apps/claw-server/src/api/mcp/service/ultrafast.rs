@@ -285,11 +285,6 @@ impl PageActions {
                 );
             }
         }
-        let exec = SessionFlowExec {
-            service: self,
-            started,
-            cancel: client_cancel,
-        };
         let session_id = started.session.id().as_str().to_string();
         if let Err(error) = before_write() {
             return ToolResult::error(error.to_string());
@@ -298,28 +293,44 @@ impl PageActions {
             Ok(binding) => binding,
             Err(error) => return ToolResult::error(error.to_string()),
         };
-        let Some(browser) = self.state.browser.session().await else {
-            return ToolResult::error("Cannot safely track this write without a browser session.");
+        // The durable key, the evidence reads and the input must use the
+        // same target even if the session changes profiles between phases.
+        let bound = self.with_frozen_target(binding.clone());
+        let exec = SessionFlowExec {
+            service: &bound,
+            started,
+            cancel: client_cancel,
         };
-        let view = super::capture_view(&self.state, browser, binding, false).await;
-        let Some(profile) = super::pursue::writes::profile_directory(&view, None).await else {
-            return ToolResult::error("Cannot resolve the browser profile for this write.");
+        let result = if doc.playwright_write() {
+            let Some(browser) = self.state.browser.session().await else {
+                return ToolResult::error(
+                    "Cannot safely track this write without a browser session.",
+                );
+            };
+            let view = super::capture_view(&self.state, browser, binding, false).await;
+            let Some(profile) = super::pursue::writes::profile_directory(&view, None).await else {
+                return ToolResult::error("Cannot resolve the browser profile for this write.");
+            };
+            let guard = write::Guard {
+                store: &self.state.open_skill_writes,
+                name: &name,
+                profile: &profile,
+                after_check: raw_args.get("afterCheck").and_then(Value::as_bool) == Some(true),
+            };
+            write::live(
+                &exec,
+                &doc,
+                &inputs,
+                guard,
+                write::CONFIRM_BUDGET,
+                write::INTERVAL,
+            )
+            .await
+        } else {
+            Ok(write::Live::Ran(
+                exec.exec(&doc, &inputs, Mode::Live, None).await,
+            ))
         };
-        let guard = write::Guard {
-            store: &self.state.open_skill_writes,
-            name: &name,
-            profile: &profile,
-            after_check: raw_args.get("afterCheck").and_then(Value::as_bool) == Some(true),
-        };
-        let result = write::live(
-            &exec,
-            &doc,
-            &inputs,
-            guard,
-            write::CONFIRM_BUDGET,
-            write::INTERVAL,
-        )
-        .await;
         let outcome = match result {
             Err(error) => {
                 warn!(%error, "could not track the saved write");

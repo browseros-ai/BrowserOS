@@ -21,9 +21,12 @@ async fn interrupted_cart_write_survives_restart_and_only_rechecks_after_acknowl
     drop(runs);
 
     let state = crate::AppState::new_with_home(config, home).await?;
+    let store = state.open_skill_writes.clone();
     let (service, mut runs) = attach(state).await;
     let mut input = json!({"name":"neo-cart", "inputs":{"count":1, "title":"Book"}});
-    for check in [json!(false), json!("true")] {
+    // A restarted process cannot distinguish a crash from a second
+    // server still sending the original write. Even an explicit recheck waits.
+    for check in [json!(false), json!("true"), json!(true)] {
         input["afterCheck"] = check;
         let packet = run_cart(&service, &mut runs, input.clone(), |_| {
             panic!("refusal invoked the browser")
@@ -39,6 +42,7 @@ async fn interrupted_cart_write_survives_restart_and_only_rechecks_after_acknowl
         );
     }
 
+    assert_eq!(store.age_owner_deadlines().await?, 1);
     input["afterCheck"] = json!(true);
     let mut reads = 0;
     let packet = run_cart(&service, &mut runs, input, |read| {
