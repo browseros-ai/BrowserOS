@@ -9,6 +9,7 @@ use crate::{
 };
 use browseros_core::testing::TestConnection;
 use browseros_decide::offer::Destination;
+use std::cell::Cell;
 
 #[test]
 fn control_facts_ignore_controls_and_popups_without_expanded_state() -> anyhow::Result<()> {
@@ -429,7 +430,7 @@ fn form_replies(on_focus: &str) -> anyhow::Result<Vec<Value>> {
         const items = ['Book']
         const form = {...visible, method:'get', id:'cart',
             get innerText() { return items.join('\n') },
-            querySelectorAll: () => [{...visible, children:items.map(innerText => ({...visible, innerText}))}]}
+            querySelectorAll: selector => selector === "*" ? [] : [{...visible, children:items.map(innerText => ({...visible, innerText}))}]}
         const field = Object.assign(new HTMLInputElement(), {form, type:'text'})
         const image = Object.assign(new HTMLInputElement(), {form, type:'image', formMethod:'post', alt:'Continue'})
         const other = Object.assign(new HTMLInputElement(), {form, type:'submit', formMethod:'get'})
@@ -450,7 +451,28 @@ fn form_replies(on_focus: &str) -> anyhow::Result<Vec<Value>> {
     Ok(replies)
 }
 
-async fn enter(on_focus: &str, proof: bool) -> anyhow::Result<()> {
+#[derive(Default)]
+struct ReservationLog {
+    begins: Cell<usize>,
+    not_sent: Cell<usize>,
+}
+
+impl browseros_decide::proof::Journal for ReservationLog {
+    async fn begin(
+        &self,
+        _: &browseros_decide::proof::OpenWrite,
+    ) -> Result<(), browseros_decide::gate::Handback> {
+        self.begins.set(self.begins.get() + 1);
+        Ok(())
+    }
+
+    async fn not_sent(&self) -> Result<(), browseros_decide::gate::Handback> {
+        self.not_sent.set(self.not_sent.get() + 1);
+        Ok(())
+    }
+}
+
+async fn enter(on_focus: &str, proof: bool, expected_dispatch: bool) -> anyhow::Result<()> {
     use browseros_decide::{
         gate::Handback,
         proof::{Expect, Proof},
@@ -471,6 +493,7 @@ async fn enter(on_focus: &str, proof: bool) -> anyhow::Result<()> {
     } else {
         Proof::default()
     };
+    let journal = ReservationLog::default();
     let outcome = advance_verified(
         &Script(vec![("ACT", "PRESS", "e2", "Enter")].into()),
         &checkout,
@@ -484,10 +507,27 @@ async fn enter(on_focus: &str, proof: bool) -> anyhow::Result<()> {
         ),
         evidence,
         Duration::ZERO,
-        &(),
+        &journal,
     )
     .await;
     let calls = peer.calls()?;
+    assert_eq!(journal.begins.get(), usize::from(proof));
+    assert_eq!(
+        journal.not_sent.get(),
+        usize::from(proof && !expected_dispatch)
+    );
+    if expected_dispatch {
+        let releases = calls
+            .iter()
+            .filter(|c| {
+                c.method == "Input.dispatchKeyEvent"
+                    && c.params["key"] == "Enter"
+                    && c.params["type"] == "keyUp"
+            })
+            .count();
+        assert_eq!(releases, 1, "{:?}", outcome.status);
+        return Ok(());
+    }
     assert!(
         !calls.iter().any(|c| c.method.starts_with("Input.")),
         "no submission is allowed"
@@ -520,7 +560,7 @@ async fn enter(on_focus: &str, proof: bool) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn implicit_image_post_needs_proof_before_focus_or_input() -> anyhow::Result<()> {
-    enter("", false).await
+    enter("", false, false).await
 }
 
 #[tokio::test]
@@ -530,7 +570,12 @@ async fn focus_cannot_add_an_item_redirect_enter_or_change_method() -> anyhow::R
         "root.activeElement = other",
         "image.formMethod = 'get'",
     ] {
-        enter(change, true).await?;
+        enter(change, true, false).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn enter_on_an_unchanged_form_is_dispatched_once() -> anyhow::Result<()> {
+    enter("", true, true).await
 }
