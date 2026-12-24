@@ -99,8 +99,12 @@ impl CapturePermit<'_> {
         let Some(documents) = self.holds.read_documents().await else {
             return false;
         };
-        permit_document_still_valid(&documents, self.tab, self.document.as_deref(), current.as_deref())
-            && self.holds.generation.load(Ordering::SeqCst) == self.generation
+        permit_document_still_valid(
+            &documents,
+            self.tab,
+            self.document.as_deref(),
+            current.as_deref(),
+        ) && self.holds.generation.load(Ordering::SeqCst) == self.generation
     }
 }
 
@@ -110,9 +114,8 @@ pub(crate) fn valid_document(id: &str) -> bool {
 }
 
 fn protects(held: &Documents, tab: TabId, document: &str) -> bool {
-    held.get(&tab).is_some_and(|documents| {
-        documents.whole_tab || documents.documents.contains(document)
-    })
+    held.get(&tab)
+        .is_some_and(|documents| documents.whole_tab || documents.documents.contains(document))
 }
 
 fn add_document(held: &mut Documents, tab: TabId, document: DocumentId) {
@@ -159,9 +162,7 @@ fn permit_document_still_valid(
         // No hold was present before capture. Any hold that appeared before the
         // post-capture read is enough to discard these pixels without probing.
         None => !held.contains_key(&tab),
-        Some(document) => {
-            document_after_pixels == Some(document) && !protects(held, tab, document)
-        }
+        Some(document) => document_after_pixels == Some(document) && !protects(held, tab, document),
     }
 }
 
@@ -300,7 +301,14 @@ impl CaptureHolds {
                 document: None,
             });
         }
-        let open_tabs: HashSet<_> = browser.pages.list().await.ok()?.into_iter().map(|page| page.tab_id).collect();
+        let open_tabs: HashSet<_> = browser
+            .pages
+            .list()
+            .await
+            .ok()?
+            .into_iter()
+            .map(|page| page.tab_id)
+            .collect();
         let pruned = prune_closed_tabs(&documents, &open_tabs);
         if pruned != documents {
             self.prune_closed(&documents, &open_tabs).await;
@@ -320,7 +328,9 @@ impl CaptureHolds {
             .await
             .ok()?
             .filter(|id| valid_document(id))?;
-        if self.generation.load(Ordering::SeqCst) != generation || protects(&documents, tab, &current) {
+        if self.generation.load(Ordering::SeqCst) != generation
+            || protects(&documents, tab, &current)
+        {
             return None;
         }
         Some(CapturePermit {
@@ -380,12 +390,23 @@ mod tests {
             .await
             .expect("unprotected tab remains capturable");
         assert!(camera_permit.valid(&browser, PageId(7)).await);
-        assert!(second.hold(TabId(2), "main:document-b".into()).await.is_err());
-        first.hold(TabId(2), "main:document-a".into()).await.unwrap();
+        assert!(
+            second
+                .hold(TabId(2), "main:document-b".into())
+                .await
+                .is_err()
+        );
+        first
+            .hold(TabId(2), "main:document-a".into())
+            .await
+            .unwrap();
         let shared = second.read_documents().await.expect("read owner's hold");
         assert!(protects(&shared, TabId(2), "main:document-a"));
 
-        first.hold(TabId(3), "main:document-c".into()).await.unwrap();
+        first
+            .hold(TabId(3), "main:document-c".into())
+            .await
+            .unwrap();
         assert!(!camera_permit.valid(&browser, PageId(7)).await);
 
         drop(first);

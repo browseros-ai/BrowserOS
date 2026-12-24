@@ -74,3 +74,55 @@ async fn cancellation_holds_the_capture_queue_until_bounded_cleanup()
     assert!(queue.try_lock().is_ok());
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn lost_hide_reply_restores_only_the_interrupted_capture_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    for overlay in [true, false] {
+        for cancel in [true, false] {
+            let connection = TestConnection::new([
+                ("Runtime.evaluate", cdp_pending()),
+                ("Runtime.evaluate", json!({"result":{"value":true}})),
+            ]);
+            connection.always(
+                "Page.getFrameTree",
+                json!({"frameTree":{"frame":{"id":"main"}}}),
+            )?;
+            connection.always("Page.createIsolatedWorld", json!({"executionContextId":1}))?;
+            let session =
+                ProtocolSession::for_session(connection.clone(), SessionId::from("capture-hide"));
+            let queue = screenshot_mutex(&session);
+            let mut guard = AnnotationGuard::new(&session, queue.clone().lock_owned().await);
+            let token = create_overlay_token();
+            let layer = if overlay {
+                Layer::Overlay(token.clone())
+            } else {
+                Layer::Pointer(token.clone())
+            };
+            if cancel {
+                let task = tokio::spawn(async move {
+                    guard.hide_layer(layer).await;
+                    guard.finish().await;
+                });
+                tokio::task::yield_now().await;
+                assert!(!task.is_finished());
+                task.abort();
+                assert!(task.await.is_err());
+            } else {
+                guard.hide_layer(layer).await;
+                guard.finish().await;
+            }
+            let _next = timeout(Duration::from_secs(6), queue.clone().lock_owned()).await?;
+            let calls = connection.calls()?;
+            let js: Vec<_> = calls
+                .iter()
+                .filter_map(|call| call.params["expression"].as_str())
+                .collect();
+            assert_eq!(js.len(), 2);
+            assert!(js[0].contains("p.hide()"));
+            assert!(js[1].contains(if overlay { "p.reveal()" } else { "p.show()" }));
+            assert!(js.iter().all(|script| script.contains(&token)));
+        }
+    }
+    Ok(())
+}
