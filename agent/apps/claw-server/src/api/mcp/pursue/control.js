@@ -1,11 +1,22 @@
-function _describeControl(role, name, enter) {
-  if (!this.isConnected) return null
+function _describeControl(role, name, enter, requireFocus) {
+  if (
+    !this.isConnected ||
+    (requireFocus && this.getRootNode().activeElement !== this)
+  )
+    return null
   const form = 'form' in this ? this.form : this.closest('form')
   const submits = (el) =>
     (el instanceof HTMLButtonElement || el instanceof HTMLInputElement) &&
     ['image', 'submit'].includes(el.type)
-  const submit =
-    form && (submits(this) ? this : Array.from(form.elements).find(submits))
+  // form.elements omits image inputs. The default submitter is the first
+  // in tree order with this form owner, including controls outside the form.
+  const defaultSubmitter = () => {
+    if (!enter) return null
+    for (const el of this.getRootNode().querySelectorAll('button,input')) {
+      if (el.form === form && submits(el)) return el
+    }
+  }
+  const submit = form && (submits(this) ? this : defaultSubmitter())
   const label = (el) =>
     el.getAttribute('aria-label') || el.innerText || el.value || el.alt || ''
   const compact = (s) => s.replace(/\s+/g, ' ').trim()

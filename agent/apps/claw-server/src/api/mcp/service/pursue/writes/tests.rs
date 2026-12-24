@@ -2,6 +2,7 @@
 //! database. Count input and orders on the browser side of the boundary.
 use super::super::{Ending, PageReads, finished, tell};
 use super::*;
+use crate::api::mcp::test_support::shop::{self, DONE, SITE, Script, Shop, TARGET, click};
 use crate::db::{DATABASE_FILENAME, Database};
 use anyhow::Context;
 use browseros_decide::{
@@ -11,11 +12,6 @@ use browseros_decide::{
     writer::NoWriter,
 };
 use tokio::sync::Notify;
-
-#[allow(dead_code)]
-#[path = "../../../../../../../../crates/browseros-decide/tests/support/shop.rs"]
-mod shop;
-use shop::{DONE, SITE, Script, Shop, TARGET, click};
 
 // Emit only the synthetic ledger when running the table with --nocapture.
 #[allow(clippy::print_stdout)]

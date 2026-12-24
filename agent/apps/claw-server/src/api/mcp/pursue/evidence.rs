@@ -11,6 +11,7 @@ pub(super) async fn describe(
     page: PageId,
     reference: &str,
     enter: bool,
+    require_focus: bool,
 ) -> Option<ControlFacts> {
     let observer = view.observe(page).await.ok()?;
     let el = observer.resolve_ref(&Ref(reference.into())).await.ok()?;
@@ -18,13 +19,21 @@ pub(super) async fn describe(
     if let Some(frame) = &el.entry.frame_id {
         js = js.in_frame(frame);
     }
-    js.call(
-        el.backend_node_id,
-        include_str!("control.js"),
-        &[json!(el.entry.role), json!(el.entry.name), json!(enter)],
-    )
-    .await
-    .ok()
+    let mut facts: ControlFacts = js
+        .call(
+            el.backend_node_id,
+            include_str!("control.js"),
+            &[
+                json!(el.entry.role),
+                json!(el.entry.name),
+                json!(enter),
+                json!(require_focus),
+            ],
+        )
+        .await
+        .ok()?;
+    facts.backend_node_id = el.backend_node_id;
+    Some(facts)
 }
 
 #[derive(serde::Deserialize)]

@@ -138,7 +138,10 @@ impl BrowserView {
             };
             let before = frame().await?;
             if let (Some((holds, tab)), Some(document)) = (protect, &before) {
-                holds.hold(tab, document.clone());
+                holds
+                    .hold(tab, document.clone())
+                    .await
+                    .map_err(|_| "store_error".to_owned())?;
             }
             let context = endpoint
                 .send_value(&domain.method("getContext"), json!({}))

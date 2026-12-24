@@ -103,9 +103,13 @@ impl std::fmt::Display for ActError {
 
 /// DOM facts for the exact snapshot reference about to receive input.
 /// A missing description or item provides no evidence of safety.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlFacts {
+    /// A ref can resolve to a replacement with the same role and name.
+    /// The browser adapter supplies identity independently of page script.
+    #[serde(skip)]
+    pub backend_node_id: i64,
     pub url: String,
     pub role: String,
     pub name: String,
@@ -116,7 +120,7 @@ pub struct ControlFacts {
     pub item: Option<Item>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Form {
     pub id: String,
@@ -126,7 +130,7 @@ pub struct Form {
     pub is_submit: bool,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct Item {
     pub text: String,
     pub lists: Vec<Vec<String>>,
@@ -161,6 +165,17 @@ pub trait Driver {
         _enter: bool,
     ) -> impl Future<Output = Option<ControlFacts>> {
         async { None }
+    }
+
+    /// Drivers that focus before acting must revalidate the checked control
+    /// after focus handlers run. This happens before reserving a write, and
+    /// perform must not focus again between this check and sending the key.
+    fn prepare(
+        &self,
+        _decision: &Decision,
+        _checked: Option<&ControlFacts>,
+    ) -> impl Future<Output = bool> {
+        async { true }
     }
 
     /// Runs one move.

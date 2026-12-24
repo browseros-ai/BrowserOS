@@ -1289,7 +1289,7 @@ pub(super) struct DesktopHarness {
     pub(super) base_url: String,
     pub(super) http: reqwest::Client,
     server: JoinHandle<()>,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl DesktopHarness {
@@ -1322,8 +1322,7 @@ impl DesktopHarness {
         let dir = TempDir::new()?;
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir)?;
-        let config_path = dir.path().join("claw-config.json");
-        std::fs::write(&config_path, "{}")?;
+        std::fs::write(dir.path().join("claw-config.json"), "{}")?;
         let config = Config {
             server_port: 9200,
             cdp_port: cdp.port,
@@ -1345,8 +1344,29 @@ impl DesktopHarness {
             behavior: Behavior::defaults(ServerMode::Desktop),
             behavior_ignored: Vec::new(),
         };
-        let mut state = AppState::new_with_home(Arc::new(config), dir.path().join("home")).await?;
-        if let Some(url) = options.decisions_url {
+        Self::start_server(cdp, dir, Arc::new(config), ultrafast, options.decisions_url).await
+    }
+
+    /// Recreate both server connections without replacing the browser or its tabs.
+    pub(super) async fn restart(self) -> anyhow::Result<Self> {
+        self.server.abort();
+        self.state.neo.shutdown().await;
+        let config = self.state.config.clone();
+        let ultrafast = self.state.ultrafast.is_on();
+        drop(self.state);
+        Self::start_server(self.cdp, self.dir, config, ultrafast, None).await
+    }
+
+    async fn start_server(
+        cdp: SyntheticCdp,
+        dir: TempDir,
+        config: Arc<Config>,
+        ultrafast: bool,
+        decisions_url: Option<url::Url>,
+    ) -> anyhow::Result<Self> {
+        let config_path = dir.path().join("claw-config.json");
+        let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
+        if let Some(url) = decisions_url {
             state.decisions = Arc::new(Decisions::new(Some(url)));
         }
         state.ultrafast.set(ultrafast);
@@ -1382,7 +1402,7 @@ impl DesktopHarness {
             base_url,
             http,
             server,
-            _dir: dir,
+            dir,
         })
     }
 

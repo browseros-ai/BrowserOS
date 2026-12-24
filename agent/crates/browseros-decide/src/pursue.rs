@@ -771,8 +771,8 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
             }
         }
 
-        let activation = match guard.check(driver, &view, &next).await {
-            Ok(activation) => activation,
+        let checked = match guard.check(driver, &view, &next).await {
+            Ok(checked) => checked,
             Err(status) => {
                 if let Status::NeedsInput(_, why) = &status {
                     run.decided[chosen].verdict = "not_done";
@@ -828,8 +828,20 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
             ));
         }
 
-        let proof_act = activation.is_some();
-        if let Some(control) = activation
+        if let Move::Act(act) = &next
+            && !driver.prepare(act, checked.facts.as_ref()).await
+        {
+            let why = "could not verify the target after focus";
+            run.decided[chosen].not_done(why);
+            let status = if driver.stopped() {
+                Status::Cancelled
+            } else {
+                Status::NeedsInput(Handback::TargetUnverified, why.into())
+            };
+            return end(&run, status, Some(view), &space, trail, goal_met);
+        }
+        let proof_act = checked.activation.is_some();
+        if let Some(control) = checked.activation
             && let Err(status) = guard.reserve(journal, control).await
         {
             run.decided[chosen].not_done("the write could not be reserved");

@@ -10,8 +10,8 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use browseros_core::{
-    BrowserSession, PageId, TargetId, pages::PageInfo, screenshot::ScreenshotCaptureOptions,
-    snapshot::DocumentId,
+    BrowserSession, PageId, TargetId, capture_holds::CaptureHolds, pages::PageInfo,
+    screenshot::ScreenshotCaptureOptions, snapshot::DocumentId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -152,7 +152,7 @@ pub struct SessionVisualService {
     card_documents: CardDocuments,
     /// Desktop script calls reach native on the SDK's own connection, so
     /// both cameras share these holds by TabId, independent of local PageIds.
-    pub(crate) native_holds: Arc<browseros_core::capture_holds::CaptureHolds>,
+    pub(crate) native_holds: Arc<CaptureHolds>,
 }
 
 impl SessionVisualService {
@@ -163,6 +163,7 @@ impl SessionVisualService {
         browser: Arc<BrowserService>,
         tab_activity: Arc<TabActivityService>,
         viewports: Option<Arc<browseros_core::viewport::Viewports>>,
+        native_holds: Arc<CaptureHolds>,
     ) -> Arc<Self> {
         Arc::new(Self {
             sessions,
@@ -172,7 +173,7 @@ impl SessionVisualService {
             viewports,
             in_flight: Arc::new(InFlightCaptures::default()),
             card_documents: CardDocuments::default(),
-            native_holds: Arc::default(),
+            native_holds,
         })
     }
 

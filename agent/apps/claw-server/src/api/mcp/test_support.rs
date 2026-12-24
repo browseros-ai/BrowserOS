@@ -10,6 +10,11 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
+// One scripted decision source for the server journal and the real page driver.
+#[allow(dead_code)]
+#[path = "../../../../../crates/browseros-decide/tests/support/shop.rs"]
+pub(crate) mod shop;
+
 /// The first native release with profile targeting. Host fixtures model that browser unless a
 /// test is about an older or unknown one.
 pub(crate) fn current_native() -> browseros_core::NativeCapabilities {

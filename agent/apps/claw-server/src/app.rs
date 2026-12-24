@@ -331,6 +331,9 @@ impl AppState {
             browser.clone(),
             tab_activity.clone(),
             viewports.clone(),
+            Arc::new(
+                browseros_core::capture_holds::CaptureHolds::open(&config.browserclaw_dir).await,
+            ),
         );
         let shutdown = ShutdownHandle::new();
         let capture = CaptureHub::new(

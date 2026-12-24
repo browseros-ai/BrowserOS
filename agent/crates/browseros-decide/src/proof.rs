@@ -170,6 +170,15 @@ pub(crate) struct Guard {
     sent: Vec<Activation>,
     pub budget: Duration,
 }
+
+/// Carry the exact observation that admitted the move through focus, even
+/// for a GET that could become a POST before the key is sent.
+#[derive(Default)]
+pub(crate) struct Checked {
+    pub facts: Option<ControlFacts>,
+    pub activation: Option<Activation>,
+}
+
 impl Guard {
     pub async fn start(
         mut proof: Proof,
@@ -209,18 +218,18 @@ impl Guard {
         driver: &impl Driver,
         view: &PageView,
         next: &Move,
-    ) -> Result<Option<Activation>, Status> {
+    ) -> Result<Checked, Status> {
         if matches!(next, Move::Travel(Journey::Again)) && !self.sent.is_empty() {
             return Err(repeat());
         }
         let Move::Act(decision) = next else {
-            return Ok(None);
+            return Ok(Checked::default());
         };
         let Some(how) = decision.how else {
-            return Ok(None);
+            return Ok(Checked::default());
         };
         if matches!(how, How::Scroll | How::Fill | How::Hover) {
-            return Ok(None);
+            return Ok(Checked::default());
         }
         let enter = decision.key.as_deref() == Some("Enter");
         let reference = decision.target.as_deref().unwrap_or_default();
@@ -244,7 +253,10 @@ impl Guard {
         if facts.as_ref().is_some_and(|f| read_only(f, enter, how))
             && !names_something_expensive(name)
         {
-            return Ok(None);
+            return Ok(Checked {
+                facts,
+                activation: None,
+            });
         }
         let Some(expect) = self
             .proof
@@ -262,8 +274,8 @@ impl Guard {
             return Err(unverified(format!("could not describe {name:?}")));
         };
         let activation = Activation {
-            role: facts.role,
-            name: facts.name,
+            role: facts.role.clone(),
+            name: facts.name.clone(),
             form: facts
                 .form
                 .as_ref()
@@ -289,6 +301,7 @@ impl Guard {
         }
         let Some(item) = facts
             .item
+            .as_ref()
             .filter(|i| !i.text.trim().is_empty() && compact(&i.text) != compact(&activation.name))
         else {
             return Err(unverified(format!(
@@ -317,7 +330,10 @@ impl Guard {
                 )));
             }
         }
-        Ok(Some(activation))
+        Ok(Checked {
+            facts: Some(facts),
+            activation: Some(activation),
+        })
     }
 
     pub async fn reserve(

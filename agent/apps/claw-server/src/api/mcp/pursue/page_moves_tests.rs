@@ -3,33 +3,40 @@
 
 use super::*;
 use crate::{
-    api::mcp::test_support::{current_session, tool_call_with_behavior},
+    api::mcp::test_support::{current_session, shop::Script, tool_call_with_behavior},
     config::{Behavior, ServerMode},
     db::audit_log::ListDispatchesQuery,
 };
 use browseros_core::testing::TestConnection;
-use browseros_decide::{gate::Decision, offer::Destination};
+use browseros_decide::offer::Destination;
 
 const URL: &str = "https://example.test/results";
 
 fn browser() -> anyhow::Result<Arc<TestConnection>> {
     // Replies to the isolated-world calls for one button and one sensitive field.
     let point = json!({"points": [{"x": 20, "y": 30}]});
-    let replies = [
+    let field =
+        json!({"url": URL, "role":"textbox", "name":"Query", "disclosure":false, "summary":false});
+    browser_with([
         json!(true), // focus button
         point.clone(),
         point.clone(),
-        point,       // stable click point, then recheck
-        json!(true), // focus field
-        json!(true), // sensitive
-        json!(true), // validate fill
-        Value::Null, // no blocker
-        json!(true), // focus during fill
-        json!(true), // select existing text
-        json!(""),   // previous value
-        json!(true), // selection has focus
-        json!(true), // focus before key press
-    ];
+        point,         // stable click point, then recheck
+        json!(true),   // focus field
+        json!(true),   // sensitive
+        json!(true),   // validate fill
+        Value::Null,   // no blocker
+        json!(true),   // focus during fill
+        json!(true),   // select existing text
+        json!(""),     // previous value
+        json!(true),   // selection has focus
+        field.clone(), // the checked control
+        json!(true),   // focus before key press
+        field,         // still the same control
+    ])
+}
+
+fn browser_with(replies: impl IntoIterator<Item = Value>) -> anyhow::Result<Arc<TestConnection>> {
     let peer = TestConnection::new(replies.into_iter().map(|value| {
         (
             "Runtime.callFunctionOn",
@@ -170,6 +177,14 @@ async fn page_moves_preserve_input_and_audit() -> anyhow::Result<()> {
         Move::Travel(Journey::Back),
         Move::Travel(Journey::Again),
     ] {
+        if let Move::Act(decision) = &step {
+            let checked = if decision.how == Some(How::Press) {
+                driver.describe(field, true).await
+            } else {
+                None
+            };
+            assert!(driver.prepare(decision, checked.as_ref()).await);
+        }
         assert_eq!(
             driver.perform(&step).await,
             Ok(Performed::Moved),
@@ -317,5 +332,168 @@ async fn tab_switch_is_refused_before_dispatch() -> anyhow::Result<()> {
         Err(ActError::NotOffered(Operation::Tabs))
     );
     assert_eq!(peer.calls()?, before);
+    Ok(())
+}
+
+// Drive the production snapshot, guard, focus and input path. Only the
+// independent orders page is stubbed out, with an empty baseline.
+struct Checkout(PageDriver);
+
+impl Driver for Checkout {
+    fn stopped(&self) -> bool {
+        self.0.stopped()
+    }
+
+    async fn observe(&self) -> Result<PageView, String> {
+        self.0.observe().await
+    }
+
+    async fn lines_at(&self, _: &str) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+
+    async fn describe(&self, reference: &str, enter: bool) -> Option<ControlFacts> {
+        self.0.describe(reference, enter).await
+    }
+
+    async fn prepare(&self, decision: &Decision, checked: Option<&ControlFacts>) -> bool {
+        self.0.prepare(decision, checked).await
+    }
+
+    async fn perform(&self, next: &Move) -> Result<Performed, ActError> {
+        self.0.perform(next).await
+    }
+}
+
+fn form_replies(on_focus: &str) -> anyhow::Result<Vec<Value>> {
+    use rquickjs::{Context, Runtime};
+
+    // Supply the actual descriptor's results as isolated-world CDP replies.
+    // The image precedes the listed GET submitter but is absent from elements.
+    let script = [
+        include_str!("control.js"),
+        r#"
+        class HTMLInputElement {
+            isConnected = true
+            matches(selector) { return selector.startsWith('input,') }
+            getRootNode() { return root }
+            getAttribute() { return null }
+            hasAttribute(key) { return key === 'formmethod' }
+            focus() { root.activeElement = this
+        "#,
+        on_focus,
+        r#"
+            }
+        }
+        class HTMLButtonElement {}
+        const location = {href:'https://example.test/'}
+        const getComputedStyle = () => ({visibility:'visible'})
+        const visible = {getClientRects: () => [{}]}
+        const items = ['Book']
+        const form = {...visible, method:'get', id:'cart',
+            get innerText() { return items.join('\n') },
+            querySelectorAll: () => [{...visible, children:items.map(innerText => ({...visible, innerText}))}]}
+        const field = Object.assign(new HTMLInputElement(), {form, type:'text'})
+        const image = Object.assign(new HTMLInputElement(), {form, type:'image', formMethod:'post', alt:'Continue'})
+        const other = Object.assign(new HTMLInputElement(), {form, type:'submit', formMethod:'get'})
+        form.elements = [field, other]
+        const foreign = Object.assign(new HTMLInputElement(), other, {form:null})
+        const root = {querySelectorAll: () => [foreign, field, image, other]}
+        const read = focused => _describeControl.call(field, 'textbox', 'Query', true, focused)
+        const before = read(false)
+        field.focus()
+        JSON.stringify([before, true, read(true)])
+        "#,
+    ].join("\n");
+    let runtime = Runtime::new()?;
+    let result = Context::full(&runtime)?.with(|ctx| ctx.eval::<String, _>(script))?;
+    let replies: Vec<Value> = serde_json::from_str(&result)?;
+    assert_eq!(replies[0]["form"]["method"], "post");
+    assert_eq!(replies[0]["form"]["submitName"], "Continue");
+    Ok(replies)
+}
+
+async fn enter(on_focus: &str, proof: bool) -> anyhow::Result<()> {
+    use browseros_decide::{
+        gate::Handback,
+        proof::{Expect, Proof},
+        pursue::{Status, advance_verified},
+        run::{Budget, Run},
+        writer::NoWriter,
+    };
+    let peer = browser_with(form_replies(on_focus)?)?;
+    let checkout = Checkout(driver(peer.clone()).await?);
+    let evidence = if proof {
+        Proof {
+            identified_by: vec!["Book".into()],
+            expect: Some(Expect {
+                at: "/orders".into(),
+                text: vec!["Book".into()],
+            }),
+        }
+    } else {
+        Proof::default()
+    };
+    let outcome = advance_verified(
+        &Script(vec![("ACT", "PRESS", "e2", "Enter")].into()),
+        &checkout,
+        None::<&NoWriter>,
+        Run::new(
+            "Submit Book",
+            Budget {
+                max_steps: 1,
+                ..Default::default()
+            },
+        ),
+        evidence,
+        Duration::ZERO,
+        &(),
+    )
+    .await;
+    let calls = peer.calls()?;
+    assert!(
+        !calls.iter().any(|c| c.method.starts_with("Input.")),
+        "no submission is allowed"
+    );
+    let scripts: Vec<_> = calls
+        .iter()
+        .filter(|c| c.method == "Runtime.callFunctionOn")
+        .collect();
+    let expected = if proof {
+        Handback::TargetUnverified
+    } else {
+        Handback::ProofRequired
+    };
+    assert!(
+        matches!(outcome.status, Status::NeedsInput(reason, _) if reason == expected),
+        "{:?}",
+        outcome.status
+    );
+    assert_eq!(scripts.len(), if proof { 3 } else { 1 });
+    if proof {
+        assert!(
+            scripts[1].params["functionDeclaration"]
+                .as_str()
+                .is_some_and(|s| s.contains("this.focus()"))
+        );
+        assert_eq!(scripts[2].params["arguments"][3]["value"], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn implicit_image_post_needs_proof_before_focus_or_input() -> anyhow::Result<()> {
+    enter("", false).await
+}
+
+#[tokio::test]
+async fn focus_cannot_add_an_item_redirect_enter_or_change_method() -> anyhow::Result<()> {
+    for change in [
+        "items.push('Extra')",
+        "root.activeElement = other",
+        "image.formMethod = 'get'",
+    ] {
+        enter(change, true).await?;
+    }
     Ok(())
 }

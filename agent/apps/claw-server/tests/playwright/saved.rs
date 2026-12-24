@@ -92,11 +92,12 @@ async fn pictured(h: &DesktopHarness, session: &str, tab: i64) -> anyhow::Result
     value(h, session, "await page.mouse.wheel(0, 10); return true").await?;
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
-            if rows(h, session)
-                .await?
-                .iter()
-                .any(|row| row.id > before && row.tab_id == Some(tab) && row.has_screenshot)
-            {
+            if rows(h, session).await?.iter().any(|row| {
+                row.id > before
+                    && row.tab_id == Some(tab)
+                    && row.tool_name == "input.scroll"
+                    && row.has_screenshot
+            }) {
                 return Ok::<_, anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -160,6 +161,11 @@ async fn native_actions_withhold_both_cameras_and_source_until_document_change()
     let h = DesktopHarness::start(world(), true).await?;
     let session = h.connect("saved-actions").await?;
     let tab = open(&h, &session).await?;
+    // Even a failed read is journalled when its source is an allowed pure read.
+    h.run(&session, "return await page.title()").await?;
+    assert!(!journal::read(&h.state.config.browserclaw_dir, &session).is_empty());
+    // Wait for a later scroll picture before counting private captures.
+    // Otherwise the clean title read can still be in the replay queue.
     pictured(&h, &session, tab).await?;
     let clean = rows(&h, &session).await?;
     let parent = clean
@@ -168,9 +174,6 @@ async fn native_actions_withhold_both_cameras_and_source_until_document_change()
         .max_by_key(|row| row.id)
         .ok_or_else(|| anyhow::anyhow!("no positive control"))?;
     assert!(source(&h, &session, parent.id).await?.is_string());
-    // Even a failed read is journalled when its source is an allowed pure read.
-    h.run(&session, "return await page.title()").await?;
-    assert!(!journal::read(&h.state.config.browserclaw_dir, &session).is_empty());
     for (code, key, expected, next) in [
         (SAVED_LOGIN.into(), "credentialId", "login-id", "second"),
         (SAVED_CARD.into(), "cardId", "card-id", "third"),
@@ -226,6 +229,73 @@ async fn native_actions_withhold_both_cameras_and_source_until_document_change()
         document(&h, Some(next));
         pictured(&h, &session, tab).await?;
     }
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_hold_survives_server_restart_for_both_cameras() -> anyhow::Result<()> {
+    let h = DesktopHarness::start(world(), true).await?;
+    let session = h.connect("before-restart").await?;
+    let tab = open(&h, &session).await?;
+    let task = value(&h, &session, "return page.taskId").await?;
+    assert_eq!(value(&h, &session, SAVED_CARD).await?["status"], "filled");
+
+    let h = h.restart().await?;
+    let session = h.connect("after-restart").await?;
+    h.cdp.clear_calls();
+    let resumed = value(
+        &h,
+        &session,
+        &format!("const t = await neo.task({task}); return t.pages().map(p => p.tabId)"),
+    )
+    .await?;
+    assert_eq!(resumed, json!([tab]));
+    assert!(
+        h.state
+            .visuals
+            .capture(&session, Some(tab))
+            .await?
+            .is_none()
+    );
+    value(&h, &session, "await page.mouse.wheel(0, 10); return true").await?;
+    let held_rows = rows(&h, &session).await?;
+    assert!(
+        held_rows
+            .iter()
+            .any(|row| row.tab_id == Some(tab) && row.tool_name == "input.scroll")
+    );
+    assert!(h.cdp.calls("Page.captureScreenshot").is_empty());
+
+    // A later replay picture fences the earlier job. Even a picture delivered
+    // after the loader changed must never attach to the private step.
+    document(&h, Some("reloaded"));
+    pictured(&h, &session, tab).await?;
+    for row in rows(&h, &session).await? {
+        if held_rows.iter().any(|held| held.id == row.id) {
+            assert!(!row.has_screenshot, "private picture on {}", row.tool_name);
+        }
+    }
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cannot_dispatch_a_fill_without_a_durable_hold() -> anyhow::Result<()> {
+    let h = DesktopHarness::start(world(), true).await?;
+    let session = h.connect("failed-hold").await?;
+    open(&h, &session).await?;
+    // Make atomic replacement fail even under a privileged test runner.
+    std::fs::create_dir(
+        h.state
+            .config
+            .browserclaw_dir
+            .join("native-capture-holds.json"),
+    )?;
+    let reply = value(&h, &session, SAVED_CARD).await?;
+    assert_eq!(reply["error"]["code"], "store_error");
+    assert!(h.cdp.calls("Payments.getContext").is_empty());
+    assert!(h.cdp.calls("Payments.fillCard").is_empty());
     h.shutdown().await;
     Ok(())
 }

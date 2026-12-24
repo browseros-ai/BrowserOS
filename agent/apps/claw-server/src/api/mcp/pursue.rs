@@ -14,7 +14,8 @@ use browseros_core::{
     BrowserSession, BrowserView, DocumentMark, PageId,
     snapshot::{SnapshotMode, SnapshotOptions},
 };
-use browseros_decide::drive::{ActError, Driver, Journey, Move, Performed};
+use browseros_decide::drive::{ActError, ControlFacts, Driver, Journey, Move, Performed};
+use browseros_decide::gate::Decision;
 use browseros_decide::view::PageView;
 use browseros_decide::vocabulary::{How, Operation};
 use browseros_mcp::{
@@ -234,7 +235,7 @@ impl PageDriver {
     }
 
     /// The act tool's arguments for one decision.
-    fn args_for(&self, decision: &browseros_decide::gate::Decision) -> Option<Value> {
+    fn args_for(&self, decision: &Decision) -> Option<Value> {
         let how = decision.how?;
         // The loop observes the page itself, so the act tool's readback is built
         // and then dropped. `resolve_diff_detail(None)` is `Full`, so leaving
@@ -263,28 +264,10 @@ impl PageDriver {
         Some(args)
     }
 
-    async fn act(&self, decision: &browseros_decide::gate::Decision) -> Result<(), ActError> {
+    async fn act(&self, decision: &Decision) -> Result<(), ActError> {
         let Some(args) = self.args_for(decision) else {
             return Err(ActError::NotSent("the action was missing an argument"));
         };
-        // Press and submit send a key to whatever has focus, so failure to
-        // focus the chosen control must stop those steps. For other actions
-        // focus scrolls the control into view, but controls that cannot take
-        // focus may still work. Recheck takeover and cancellation on both calls.
-        if let Some(reference) = decision.target.as_deref() {
-            let focusing = self
-                .run(
-                    &ACT,
-                    json!({ "page": self.page, "kind": "focus", "ref": reference }),
-                )
-                .await;
-            if matches!(decision.how, Some(How::Press | How::Submit)) || self.stopped() {
-                focusing.map_err(|error| match error {
-                    ActError::NotSent(_) | ActError::NotOffered(_) => error,
-                    _ => ActError::NotSent("the browser could not confirm focus on the control"),
-                })?;
-            }
-        }
         self.run(&ACT, args).await?;
         // No sleep here. The observe that follows waits for the page to stop
         // changing, and sleeping first only delays the start of that wait.
@@ -345,12 +328,34 @@ impl Driver for PageDriver {
         Ok(view)
     }
 
-    async fn describe(
-        &self,
-        reference: &str,
-        enter: bool,
-    ) -> Option<browseros_decide::drive::ControlFacts> {
-        evidence::describe(&self.view, PageId(self.page), reference, enter).await
+    async fn describe(&self, reference: &str, enter: bool) -> Option<ControlFacts> {
+        evidence::describe(&self.view, PageId(self.page), reference, enter, false).await
+    }
+
+    async fn prepare(&self, decision: &Decision, checked: Option<&ControlFacts>) -> bool {
+        let key = matches!(decision.how, Some(How::Press | How::Submit));
+        let Some(reference) = decision.target.as_deref() else {
+            return !key;
+        };
+        let focus = self
+            .run(
+                &ACT,
+                json!({ "page": self.page, "kind": "focus", "ref": reference }),
+            )
+            .await;
+        // Non-key actions can work on unfocusable controls. A key, however,
+        // always goes to the active element, irrespective of the supplied ref.
+        if self.stopped() || (key && focus.is_err()) {
+            return false;
+        }
+        let Some(checked) = checked else {
+            return !key;
+        };
+        let enter = decision.key.as_deref() == Some("Enter");
+        evidence::describe(&self.view, PageId(self.page), reference, enter, key)
+            .await
+            .as_ref()
+            == Some(checked)
     }
 
     async fn lines_at(&self, address: &str) -> Result<Vec<String>, String> {
