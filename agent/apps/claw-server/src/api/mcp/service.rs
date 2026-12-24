@@ -3668,12 +3668,11 @@ mod tests {
     #[tokio::test]
     async fn tests_that_only_automatic_grouping_text_promises_groups() -> anyhow::Result<()> {
         use crate::config::{Behavior, TabGrouping};
-        const PROMISES: [&str; 9] = [
+        const PROMISES: [&str; 8] = [
             "own group",
             "grouped as",
             "tabs group as",
-            "read as yours again",
-            "take it back",
+            "an earlier task's group",
             "<yourName>/<task>",
             "keep going to that group",
             "group id instead",
@@ -3704,6 +3703,8 @@ mod tests {
                     .filter(|promise| surface.contains(*promise))
                     .collect::<Vec<_>>();
                 let case = format!("{mode:?} {tab_grouping:?}");
+                // Joining a group never transfers the existing tabs' ownership in either mode.
+                assert!(!surface.contains("read as yours again"), "{case}");
                 if tab_grouping.is_automatic() {
                     assert!(!promised.is_empty(), "{case}");
                 } else {

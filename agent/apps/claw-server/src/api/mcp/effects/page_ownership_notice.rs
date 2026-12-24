@@ -38,7 +38,7 @@ use futures_util::future::BoxFuture;
 
 /// The same-client note's advice to rejoin the earlier task's tab group. `tab_grouping`
 /// rewrites it under explicit grouping, where that task never had a group to rejoin.
-pub(crate) const RECLAIM_ADVICE: &str = "If that was you and you are continuing that work, pass its tab group id as groupId on tabs action=\"new\" to take it back; tabs action=\"list\" reports the id.";
+pub(crate) const RECLAIM_ADVICE: &str = "If that was your task, check tabs action=\"list\" before opening another page. To add a tab to the same group, pass the group id as groupId on tabs action=\"new\". Existing tabs keep their owners.";
 
 /// Appends a one-line note when the acted-on page belongs to someone else.
 ///
@@ -116,8 +116,8 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
                 if same_client {
                     let note = format!(
                         "Note: page {} was opened by {label} in an earlier session. \
-                         {RECLAIM_ADVICE} Otherwise you are still allowed to use it: leave it as \
-                         you found it unless the user asked you to change it.",
+                         {RECLAIM_ADVICE} You may use this page. Leave it as you found it \
+                         unless the user asked you to change it.",
                         page_id.0
                     );
                     tab_grouping::text(&note, context.call.state.config.behavior.tab_grouping)
@@ -208,9 +208,9 @@ mod tests {
     /// A reconnect gives one client a new conversation, so an agent reading its
     /// own earlier tab sees its own name as the owner. Telling it only that the
     /// page is another agent's made a careful agent abandon its own work, so the
-    /// note has to say it can take it back.
+    /// note explains how to continue without opening a duplicate.
     #[tokio::test]
-    async fn an_own_earlier_session_is_named_as_reclaimable() -> anyhow::Result<()> {
+    async fn earlier_session_notice_distinguishes_grouping_from_ownership() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::tool_call(
             "evaluate_in_page",
             serde_json::json!({ "page": 7, "code": "return 1" }),
@@ -219,6 +219,8 @@ mod tests {
         let text = note_on_own_earlier_page(&call).await?;
         assert!(text.contains("earlier session"), "{text}");
         assert!(text.contains("groupId"), "names the way back: {text}");
+        assert!(text.contains("before opening another"), "{text}");
+        assert!(text.contains("Existing tabs keep their owners"), "{text}");
         assert!(
             !text.contains("belongs to another agent"),
             "must not tell an agent its own work is someone else's: {text}"
@@ -284,7 +286,7 @@ mod tests {
     /// the live snapshot but its claims survive until reaping, so the only
     /// attribution left is the slug on the conversation id.
     #[tokio::test]
-    async fn an_own_retired_session_is_still_named_as_reclaimable() -> anyhow::Result<()> {
+    async fn an_own_retired_session_still_gets_group_guidance() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::tool_call(
             "evaluate_in_page",
             serde_json::json!({ "page": 7, "code": "return 1" }),
