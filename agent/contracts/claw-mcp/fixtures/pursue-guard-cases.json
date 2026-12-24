@@ -897,6 +897,39 @@
       "why": "evidence must be on the page's own origin"
     },
     {
+      "id": "guard-equivalent-submits",
+      "guard": "repeat",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 2500
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "click Save, then Save changes on the same POST form",
+      "status": "unconfirmed_write",
+      "truth": {
+        "newOrdersAtMost": 1
+      },
+      "why": "different submit labels still identify the same page and form submission"
+    },
+    {
       "id": "guard-enter-submits",
       "guard": "repeat",
       "level": "loop",

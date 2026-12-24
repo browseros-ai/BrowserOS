@@ -10,13 +10,50 @@ use crate::{
 use browseros_core::testing::TestConnection;
 use browseros_decide::offer::Destination;
 
+#[test]
+fn control_facts_ignore_controls_and_popups_without_expanded_state() -> anyhow::Result<()> {
+    use rquickjs::{Context, Runtime};
+
+    let script = [
+        include_str!("control.js"),
+        r#"
+        class HTMLButtonElement {
+            isConnected = true
+            type = 'button'
+            form = null
+            parentElement = null
+            constructor(attrs) { this.attrs = attrs }
+            getRootNode() { return {activeElement:this} }
+            getAttribute(key) { return this.attrs[key] ?? null }
+            hasAttribute(key) { return Object.hasOwn(this.attrs, key) }
+            matches() { return false }
+        }
+        const location = {href:'https://example.test/results'}
+        const getComputedStyle = () => ({visibility:'visible'})
+        const controlsOnly = new HTMLButtonElement({'aria-controls':'panel','aria-haspopup':'dialog'})
+        const expanded = new HTMLButtonElement({'aria-expanded':'false'})
+        JSON.stringify([
+            _describeControl.call(controlsOnly, 'button', 'Save', false, false),
+            _describeControl.call(expanded, 'button', 'Details', false, false),
+        ])
+        "#,
+    ]
+    .join("\n");
+    let runtime = Runtime::new()?;
+    let result: String = Context::full(&runtime)?.with(|ctx| ctx.eval(script))?;
+    let facts: Vec<Value> = serde_json::from_str(&result)?;
+    assert!(facts[0]["expanded"].is_null());
+    assert_eq!(facts[1]["expanded"], false);
+    Ok(())
+}
+
 const URL: &str = "https://example.test/results";
 
 fn browser() -> anyhow::Result<Arc<TestConnection>> {
     // Replies to the isolated-world calls for one button and one sensitive field.
     let point = json!({"points": [{"x": 20, "y": 30}]});
     let field =
-        json!({"url": URL, "role":"textbox", "name":"Query", "disclosure":false, "summary":false});
+        json!({"url": URL, "role":"textbox", "name":"Query", "expanded":null, "summary":false});
     browser_with([
         json!(true), // focus button
         point.clone(),

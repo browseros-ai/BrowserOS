@@ -30,6 +30,8 @@ pub struct Activation {
     pub role: String,
     pub name: String,
     pub form: Option<String>,
+    #[serde(default)]
+    pub submission: Option<String>,
     pub enter: bool,
 }
 
@@ -152,7 +154,11 @@ fn read_only(facts: &ControlFacts, enter: bool, how: How) -> bool {
         return false;
     }
     facts.summary
-        || facts.disclosure
+        || (facts.expanded.is_some()
+            && facts
+                .form
+                .as_ref()
+                .is_none_or(|form| form.method.eq_ignore_ascii_case("get")))
         || facts.role == "tab"
         || (facts.role == "link"
             && facts
@@ -252,15 +258,6 @@ impl Guard {
         } else {
             name
         };
-        if enter
-            && let Some(form) = facts.as_ref().and_then(|f| f.form.as_ref())
-            && self
-                .sent
-                .iter()
-                .any(|prev| prev.form.as_ref() == Some(&form.id))
-        {
-            return Err(repeat());
-        }
         if facts.as_ref().is_some_and(|f| read_only(f, enter, how))
             && !names_something_expensive(name)
         {
@@ -292,11 +289,22 @@ impl Guard {
                 .as_ref()
                 .filter(|f| f.is_submit || enter)
                 .map(|f| f.id.clone()),
+            submission: facts.form.as_ref().and_then(|form| {
+                let page = Url::parse(&facts.url).ok()?;
+                Some(format!(
+                    "{}{}|{}|{}|{}",
+                    page.origin().ascii_serialization(),
+                    page.path(),
+                    form.id,
+                    form.action,
+                    form.method.to_ascii_lowercase(),
+                ))
+            }),
             enter,
         };
         if self.sent.iter().any(|prev| {
             (prev.role == activation.role && compact(&prev.name) == compact(&activation.name))
-                || (prev.enter && prev.form.is_some() && prev.form == activation.form)
+                || (prev.submission.is_some() && prev.submission == activation.submission)
         }) {
             return Err(repeat());
         }

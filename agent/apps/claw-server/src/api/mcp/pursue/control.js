@@ -87,12 +87,15 @@ function _describeControl(role, name, enter, requireFocus) {
     name,
     href: this.matches('a[href],area[href]') ? this.href : null,
     summary: this.matches('summary'),
-    disclosure: this.matches('[aria-expanded],[aria-haspopup],[aria-controls]'),
+    expanded: this.hasAttribute('aria-expanded')
+      ? this.getAttribute('aria-expanded') === 'true'
+      : null,
     form: form
       ? {
           id:
             form.id ||
             `${form.action}#${Array.from(document.forms).indexOf(form)}`,
+          action: form.action,
           method:
             (enter || submits(this)) && submit?.hasAttribute('formmethod')
               ? submit.formMethod

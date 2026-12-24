@@ -115,7 +115,7 @@ pub struct ControlFacts {
     pub name: String,
     pub href: Option<String>,
     pub form: Option<Form>,
-    pub disclosure: bool,
+    pub expanded: Option<bool>,
     pub summary: bool,
     pub item: Option<Item>,
 }
@@ -124,6 +124,8 @@ pub struct ControlFacts {
 #[serde(rename_all = "camelCase")]
 pub struct Form {
     pub id: String,
+    #[serde(default)]
+    pub action: String,
     /// Effective method including a submitter's formmethod override.
     pub method: String,
     pub submit_name: Option<String>,

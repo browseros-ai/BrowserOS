@@ -329,12 +329,14 @@ impl Driver for Fake {
             href: (c.role == "link").then(|| "https://example.test/next".into()),
             form: (c.role == "searchbox").then(|| Form {
                 id: "query".into(),
+                action: "https://shop.example/search".into(),
                 method: "get".into(),
                 is_submit: false,
                 submit_name: Some("Go".into()),
             }),
             // The cycling tests open and close a disclosure.
-            disclosure: self.toggles.contains(&reference.to_owned()) || self.cycle.is_some(),
+            expanded: (self.toggles.contains(&reference.to_owned()) || self.cycle.is_some())
+                .then_some(false),
             item: Some(Item {
                 text: "Sample product".into(),
                 lists: vec![],

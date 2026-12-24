@@ -3,6 +3,23 @@ use crate::api::mcp::test_support::current_session;
 use browseros_core::testing::{TestConnection, cdp_error, cdp_pending};
 use serde_json::Value;
 
+#[test]
+fn requested_evidence_address_is_pinned() -> anyhow::Result<()> {
+    let asked = Url::parse("https://shop.test/orders?state=paid&sort=new#recent")?;
+    assert!(same_address(
+        &asked,
+        &Url::parse("https://shop.test/orders/?sort=new&state=paid#recent")?
+    ));
+    for landed in [
+        "https://shop.test/dashboard?state=paid&sort=new#recent",
+        "https://shop.test/orders?sort=new#recent",
+        "https://shop.test/orders?state=paid&sort=new#all",
+    ] {
+        assert!(!same_address(&asked, &Url::parse(landed)?), "{landed}");
+    }
+    Ok(())
+}
+
 enum Mode {
     Read,
     DropReader,
@@ -10,6 +27,14 @@ enum Mode {
 }
 
 async fn exercise(answer: Value, mode: Mode) -> anyhow::Result<Result<Vec<String>, String>> {
+    exercise_at(answer, mode, "https://shop.test/orders").await
+}
+
+async fn exercise_at(
+    answer: Value,
+    mode: Mode,
+    address: &str,
+) -> anyhow::Result<Result<Vec<String>, String>> {
     let tab = |id: u32| json!({"tabId":id,"targetId":format!("tab-{id}"),"windowId":1,"index":0,"url":"https://shop.test/","title":"Shop","isActive":id==1,"isLoading":false,"loadProgress":1.0,"isPinned":false,"isHidden":false});
     let ready =
         json!({"result":{"value":{"n":0,"installed":false,"showing":true,"complete":true}}});
@@ -49,8 +74,9 @@ async fn exercise(answer: Value, mode: Mode) -> anyhow::Result<Result<Vec<String
     let page = session.pages.list().await?.remove(0).page_id;
     let view = BrowserView::unbound(session, None);
     let cancel = CancellationToken::new();
-    let task =
-        tokio::spawn(async move { read(&view, page, "https://shop.test/orders", &cancel).await });
+    let expected_address = address.to_owned();
+    let task_address = expected_address.clone();
+    let task = tokio::spawn(async move { read(&view, page, &task_address, &cancel).await });
     if matches!(mode, Mode::DropReader) {
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
             while !peer.calls()?.iter().any(|c| c.params["expression"] == READ) {
@@ -91,10 +117,7 @@ async fn exercise(answer: Value, mode: Mode) -> anyhow::Result<Result<Vec<String
             .all(|c| c.params["targetId"] == "tab-2")
     );
     assert_eq!(named("Page.navigate").len(), 1);
-    assert_eq!(
-        named("Page.navigate")[0].params["url"],
-        "https://shop.test/orders"
-    );
+    assert_eq!(named("Page.navigate")[0].params["url"], expected_address);
     Ok(result)
 }
 

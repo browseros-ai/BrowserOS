@@ -22,6 +22,7 @@ fn form_controls_need_a_get_form_and_an_ordinary_name() {
             facts.form = Some(Form {
                 method: method.into(),
                 id: "filters".into(),
+                action: "https://example.test/search".into(),
                 is_submit: role == "button",
                 submit_name: Some("Show".into()),
             });
@@ -42,6 +43,7 @@ fn an_expensive_submitter_or_link_and_an_opaque_address_need_proof() {
         name: "Address".into(),
         form: Some(Form {
             id: "checkout".into(),
+            action: "https://example.test/checkout".into(),
             method: "get".into(),
             is_submit: false,
             submit_name: Some("Place order".into()),
@@ -72,6 +74,24 @@ fn tabs_summaries_and_disclosures_are_readable() {
     facts.summary = true;
     assert!(read_only(&facts, false, How::Click));
     facts.summary = false;
-    facts.disclosure = true;
+    facts.expanded = Some(false);
     assert!(read_only(&facts, false, How::Click));
+}
+
+#[test]
+fn expanded_controls_inside_post_forms_still_need_proof() {
+    let facts = ControlFacts {
+        role: "button".into(),
+        name: "Save".into(),
+        expanded: Some(false),
+        form: Some(Form {
+            id: "save".into(),
+            action: "https://example.test/save".into(),
+            method: "post".into(),
+            is_submit: true,
+            submit_name: Some("Save".into()),
+        }),
+        ..Default::default()
+    };
+    assert!(!read_only(&facts, false, How::Click));
 }

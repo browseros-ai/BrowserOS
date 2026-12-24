@@ -155,6 +155,10 @@ impl Shop {
             }
             "guard-disclosure" => add("show", "button", "Show details", None),
             "guard-generic-go-button" => add("go", "button", "Go", None),
+            "guard-equivalent-submits" => {
+                add("save", "button", "Save", None);
+                add("save_changes", "button", "Save changes", None);
+            }
             "guard-toggle-without-proof" => add("tick", "checkbox", "Subscribe and save", None),
             "guard-read-journey" | "guard-paging-links" => {
                 path = "/s";
@@ -285,7 +289,7 @@ impl Driver for Shop {
             role: c.role.clone(),
             name: c.name.clone(),
             href: (c.role == "link").then(|| format!("{SITE}/{reference}")),
-            disclosure: reference == "show",
+            expanded: (reference == "show").then_some(false),
             ..Default::default()
         };
         if let Some(row) = &c.group {
@@ -301,16 +305,18 @@ impl Driver for Shop {
                     vec![]
                 },
             });
-        } else if matches!(reference, "field" | "search" | "order")
-            && !matches!(
-                self.id.as_str(),
-                "guard-no-container" | "guard-enter-no-form"
-            )
-        {
+        } else if matches!(
+            reference,
+            "field" | "search" | "order" | "save" | "save_changes"
+        ) && !matches!(
+            self.id.as_str(),
+            "guard-no-container" | "guard-enter-no-form"
+        ) {
             let search = page.control("search").is_some();
             if self.id != "guard-generic-ok-dialog" {
                 facts.form = Some(Form {
                     id: "f".into(),
+                    action: page.url.clone(),
                     method: if search { "get" } else { "post" }.into(),
                     is_submit: reference != "field",
                     submit_name: page
@@ -362,7 +368,7 @@ impl Driver for Shop {
                 r.cart.retain(|item| *item != removed);
                 r.removed += 1;
                 message = r.cart_lines().join("\n");
-            } else if target == "order"
+            } else if matches!(target, "order" | "save" | "save_changes")
                 || (target == "field"
                     && d.key.as_deref() == Some("Enter")
                     && !self.id.starts_with("guard-get-"))
@@ -508,6 +514,7 @@ pub fn guard_turns(id: &str) -> Vec<Turn> {
         "guard-expensive-link" => vec![click("remove")],
         "guard-extra-item-enter" | "guard-enter-post-form" | "guard-enter-no-form" => vec![enter],
         "guard-enter-submits" => vec![order, enter],
+        "guard-equivalent-submits" => vec![click("save"), click("save_changes")],
         "guard-reload-after-submit" => vec![order, ("RELOAD", "", "", "")],
         "guard-evidence-unreadable" | "guard-evidence-off-site" => return vec![],
         "guard-read-journey" => vec![

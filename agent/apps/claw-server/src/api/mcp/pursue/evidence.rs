@@ -63,7 +63,25 @@ async fn load(view: &BrowserView, page: PageId, address: &Url) -> Option<Vec<Str
         .await
         .ok()?;
     let landed = Url::parse(&reading.url).ok()?;
-    (!reading.login && landed.origin() == address.origin()).then_some(reading.lines)
+    (!reading.login && same_address(address, &landed)).then_some(reading.lines)
+}
+
+fn same_address(asked: &Url, landed: &Url) -> bool {
+    fn path(path: &str) -> &str {
+        if path.len() > 1 {
+            path.strip_suffix('/').unwrap_or(path)
+        } else {
+            path
+        }
+    }
+    let mut asked_query = asked.query_pairs().into_owned().collect::<Vec<_>>();
+    let mut landed_query = landed.query_pairs().into_owned().collect::<Vec<_>>();
+    asked_query.sort();
+    landed_query.sort();
+    asked.origin() == landed.origin()
+        && path(asked.path()) == path(landed.path())
+        && asked_query == landed_query
+        && asked.fragment() == landed.fragment()
 }
 
 pub(super) async fn read(
