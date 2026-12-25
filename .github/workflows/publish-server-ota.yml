@@ -211,13 +211,14 @@ jobs:
           security list-keychains -d user -s "$keychain_path"
           security default-keychain -d user -s "$keychain_path"
 
+      # Temurin 11 is preinstalled on this runner. check-latest would still
+      # call the Adoptium API, so an outage there would block signing.
       - name: Setup Java for Windows signing
         if: runner.os == 'Windows'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "11"
-          check-latest: true
 
       - name: Install SSL.com CodeSignTool
         if: runner.os == 'Windows'
