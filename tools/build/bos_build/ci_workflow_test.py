@@ -3097,6 +3097,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                 command.write_text(script, encoding="utf-8")
                 command.chmod(0o755)
             work = root / "work"
+            work.mkdir()
             for relative, content in files.items():
                 path = work / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -3140,6 +3141,56 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                 for line in writes.read_text(encoding="utf-8").splitlines()
             ]
         return result, calls
+
+    def assert_publishes_drafts_as_latest(self, step, *, env, drafts):
+        releases = {
+            tag: {"isDraft": draft, "targetCommitish": self.SOURCE, "assets": {}}
+            for tag, draft in drafts.items()
+        }
+        result, calls = self.run_release_step(
+            step, files={}, releases=releases, env=env
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            [call["tag"] for call in calls],
+            [tag for tag, draft in drafts.items() if draft],
+        )
+        for call in calls:
+            self.assertEqual(call["command"], "edit")
+            self.assertCountEqual(call["args"], ["--draft=false", "--latest"])
+
+    def test_finalize_marks_only_newly_published_components_as_latest(self):
+        for workflow, tag in (
+            ("release-server.yml", "agent-server/v1.2.3"),
+            ("release-claw-server.yml", self.SERVER_TAG),
+            ("release-app-onboard.yml", "app-onboard/v1.2.3"),
+            ("release-claw-onboard.yml", "claw-onboard/v1.2.3"),
+        ):
+            step = self.script(workflow, "finalize", "Publish private draft")
+            for draft in (True, False):
+                with self.subTest(workflow=workflow, draft=draft):
+                    self.assert_publishes_drafts_as_latest(
+                        step, env={"RELEASE_TAG": tag}, drafts={tag: draft}
+                    )
+
+    def test_finalize_marks_only_newly_published_extensions_as_latest(self):
+        step = self.script(
+            "release-extensions.yml", "finalize", "Publish private drafts"
+        )
+        self.assert_publishes_drafts_as_latest(
+            step,
+            env={
+                "NAMES": "agent browserclaw controller bugreporter",
+                "VERSION": "1.2.3.0",
+            },
+            drafts={
+                "ext-agent/v1.2.3.0": True,
+                self.EXTENSION_TAG: False,
+                "ext-controller/v1.2.3.0": True,
+                "ext-bugreporter/v1.2.3.0": False,
+            },
+        )
 
     def run_server(
         self,
