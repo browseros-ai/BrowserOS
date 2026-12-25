@@ -2346,6 +2346,25 @@ print(json.dumps({
                     )
                     self.assertEqual(len(copied), copy_count)
 
+    def test_windows_signing_uses_preinstalled_java(self):
+        # Temurin 11 is preinstalled on the Windows signing runners. These
+        # setup-java options contact api.adoptium.net even when it is, so an
+        # Adoptium outage blocks the release (run 51715806012).
+        for workflow_name, job in (
+            ("build-browseros.yml", "build"),
+            ("publish-server-ota.yml", "build-payloads"),
+        ):
+            with self.subTest(workflow=workflow_name):
+                java = self.named_step(
+                    self.load_workflow(workflow_name),
+                    job,
+                    "Setup Java for Windows signing",
+                )["with"]
+                self.assertEqual(java["distribution"], "temurin")
+                self.assertEqual(java["java-version"], "11")
+                for option in ("check-latest", "force-download"):
+                    self.assertFalse(java.get(option, False), option)
+
     def test_server_ota_hands_assembled_snapshot_to_suite_owner(self):
         workflow = self.load_workflow("publish-server-ota.yml")
         triggers = workflow.get("on", workflow.get(True))
