@@ -52,9 +52,9 @@ jobs:
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
-          $url = 'https://cdn.browseros.com/releases/browserclaw/0.52.1.1/win/BrowserOS_neo_v0.52.1.1_x64_installer.exe'
+          $url = 'https://cdn.browseros.com/releases/browserclaw/0.54.0.7/win/BrowserOS_neo_v0.54.0.7_x64_installer.exe'
           Invoke-WebRequest -Uri $url -OutFile neo.exe
-          if ((Get-FileHash neo.exe).Hash -ne 'f9a8493dd8cbcf11b349ff41e434f5d67c301d99613ccc221f418385e361f2cd') {
+          if ((Get-FileHash neo.exe).Hash -ne '0d778c52c209c37d24f15c0338d7016e69999651b99944e4db50b98cbc57f418') {
             throw 'Unexpected BrowserOS neo installer digest'
           }
           7z e -tPE -r -y neo.exe CHROME.PACKED.7Z

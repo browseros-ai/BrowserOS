@@ -7,18 +7,18 @@
     <language>en</language>
 
     <item>
-      <title>BrowserOS neo - 0.52.1.1</title>
+      <title>BrowserOS neo - 0.54.0.7</title>
       <description sparkle:format="plain-text">
       </description>
-      <sparkle:version>10000.0.52.1.1</sparkle:version>
-      <sparkle:shortVersionString>0.52.1.1</sparkle:shortVersionString>
-      <pubDate>Sun, 01 Nov 2026 04:57:19 +0000</pubDate>
+      <sparkle:version>10000.0.54.0.7</sparkle:version>
+      <sparkle:shortVersionString>0.54.0.7</sparkle:shortVersionString>
+      <pubDate>Fri, 25 Dec 2026 13:46:50 +0000</pubDate>
       <link>https://www.browseros.com/</link>
       <enclosure
-        url="https://cdn.browseros.com/releases/browserclaw/0.52.1.1/win/BrowserOS_neo_v0.52.1.1_x64_installer.exe"
+        url="https://cdn.browseros.com/releases/browserclaw/0.54.0.7/win/BrowserOS_neo_v0.54.0.7_x64_installer.exe"
         sparkle:os="windows"
-        sparkle:edSignature="ZPZmCHqp52OH8dm1MYePqgLT7wp/mz4EjVBik/bS9CHjeUW/4oy1BaSrlNbzIh/1QOZiuZrf9FY8Hpvjwzu7Dg=="
-        length="140804064"
+        sparkle:edSignature="Y5hfPO+zSSRqT6xmy16KRg7Ev0Me7pJrhUhxDolmkshIUtMqFWZkQiq/YUz1yi4enzZk8QaI7k7VzZY9b0UQDw=="
+        length="151775200"
         type="application/octet-stream" />
     </item>
 
