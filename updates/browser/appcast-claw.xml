@@ -7,17 +7,17 @@
     <language>en</language>
 
     <item>
-      <title>BrowserOS neo - 0.52.1.1</title>
+      <title>BrowserOS neo - 0.54.0.7</title>
       <description sparkle:format="plain-text">
       </description>
-      <sparkle:version>10000.0.52.1.1</sparkle:version>
-      <sparkle:shortVersionString>0.52.1.1</sparkle:shortVersionString>
-      <pubDate>Sun, 01 Nov 2026 03:38:23 +0000</pubDate>
+      <sparkle:version>10000.0.54.0.7</sparkle:version>
+      <sparkle:shortVersionString>0.54.0.7</sparkle:shortVersionString>
+      <pubDate>Fri, 25 Dec 2026 11:27:46 +0000</pubDate>
       <link>https://www.browseros.com/</link>
       <enclosure
-        url="https://cdn.browseros.com/releases/browserclaw/0.52.1.1/macos/BrowserOS_neo_v0.52.1.1_universal.dmg"
-        sparkle:edSignature="gj4/kIcY7A7W+3IbsACGCfCm7rJ1rUIBylgYD97DMTmuf57pBUUU3IhNeJ6+2wIN4pcU59Atj3QFeXDRhlXZCg=="
-        length="307861295"
+        url="https://cdn.browseros.com/releases/browserclaw/0.54.0.7/macos/BrowserOS_neo_v0.54.0.7_universal.dmg"
+        sparkle:edSignature="a9mUaeu8JRQBAsEf6ndW9yNBhGiLpTFE2GdslULAT7th5JG4T5FRk/BGwOmC6eOQ0ICf3oqjfzjWp7s/+HhXBw=="
+        length="334023937"
         type="application/octet-stream" />
       <sparkle:minimumSystemVersion>10.15</sparkle:minimumSystemVersion>
     </item>
