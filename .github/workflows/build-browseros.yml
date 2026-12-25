@@ -401,13 +401,14 @@ jobs:
           sudo apt-get install -y libfuse2 dpkg libc-bin
           "$CHROMIUM_SRC/build/install-build-deps.sh" --no-prompt
 
+      # Temurin 11 is preinstalled on this runner. check-latest would still
+      # call the Adoptium API, so an outage there would block signing.
       - name: Setup Java for Windows signing
         if: inputs.sign && inputs.platform == 'windows'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "11"
-          check-latest: true
 
       - name: Install SSL.com CodeSignTool
         if: inputs.sign && inputs.platform == 'windows'
