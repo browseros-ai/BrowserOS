@@ -4,7 +4,7 @@
     <updatecheck codebase="https://cdn.browseros.com/extensions/bugreporter-58.0.0.1.crx" version="58.0.0.1" />
   </app>
   <app appid="bflpfmnmnokmjhmgnolecpppdbdophmk">
-    <updatecheck codebase="https://cdn.browseros.com/extensions/agent-0.0.161.0.crx" version="0.0.161.0" />
+    <updatecheck codebase="https://cdn.browseros.com/extensions/agent-0.0.162.0.crx" version="0.0.162.0" />
   </app>
   <app appid="pjimfkbpehlcllblajnpfamdfjhhlgkc">
     <updatecheck codebase="https://cdn.browseros.com/extensions/browserclaw-0.2.72.0.crx" version="0.2.72.0" />
