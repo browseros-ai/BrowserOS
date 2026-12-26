@@ -383,8 +383,11 @@ jobs:
           def read_report(path):
               root = ET.parse(path).getroot()
               suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
-              if not suites or any(s.tag != "testsuite" for s in suites):
+              if any(s.tag != "testsuite" for s in suites):
                   raise ValueError("invalid JUnit root")
+              # run-bun-test.ts emits only the wrapper when it finds no test files.
+              if not suites and (len(root) or root.get("tests") != "0" or root.get("failures") != "0"):
+                  raise ValueError("missing JUnit suites")
 
               # Bun nests describe blocks. Only sum the outermost suites.
               total = failures = errors = skipped = 0

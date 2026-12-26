@@ -189,6 +189,11 @@ class TestMatrixWorkflowTest(unittest.TestCase):
         self.assertNotIn("No suites affected", deferred)
         self.assertNotIn("passed", deferred)
 
+    def test_bun_wrapper_can_report_zero_tests_without_a_child_suite(self):
+        report = '<testsuites tests="0" failures="0"></testsuites>'
+        body = self.comment(needs(), {"agent": report}, passes=True)
+        self.assertIn("agent` | Executed (no counts)", body)
+
     def test_discovery_and_setup_failures(self):
         discovery = self.comment(needs(discovery="failure"), {}, passes=False)
         self.assertIn("discovery failed", discovery)
@@ -204,6 +209,9 @@ class TestMatrixWorkflowTest(unittest.TestCase):
             "<broken",
             "<unrelated/>",
             "<testsuites/>",
+            '<testsuites tests="1" failures="0"/>',
+            '<testsuites tests="0" failures="0" errors="1"/>',
+            '<testsuites tests="0" failures="0"><testcase><failure/></testcase></testsuites>',
             "<testsuite/>",
             '<testsuite tests="bad"/>',
             '<testsuite tests="-1"/>',
