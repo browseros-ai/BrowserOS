@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::{
-    SolveCtx, config::ForcedMethod, page::CaptchaPage, providers::CaptchaBackend, types::*,
+    SolveCtx, config::ForcedMethod, detect, page::CaptchaPage, providers::CaptchaBackend, types::*,
 };
 
 const WAIT: Duration = Duration::from_secs(6);
@@ -857,12 +857,32 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
                 "/*recaptcha:clear*/document.readyState==='complete'&&!document.querySelector('iframe[src*=\"recaptcha\"],iframe[src*=\"challenges.cloudflare.com\"],iframe[src*=\"hcaptcha\"],.g-recaptcha,.cf-turnstile,.h-captcha')"
             )).await?)?;
             let frames = self.bounded(self.ctx.page.frames()).await?;
-            clear
+            let no_captcha = clear
                 && !frames.iter().any(|f| {
                     f.url.contains("recaptcha")
                         || f.url.contains("hcaptcha")
                         || f.url.contains("challenges.cloudflare.com")
-                })
+                });
+            // A site that loads reCAPTCHA on every page leaves a frame or badge there: Neo's own
+            // scan then decides, as it does before a solve.
+            no_captcha || {
+                let ready: bool = decode(
+                    self.bounded(
+                        self.ctx
+                            .page
+                            .eval_main("/*recaptcha:clear*/document.readyState==='complete'"),
+                    )
+                    .await?,
+                )?;
+                ready
+                    && self
+                        .bounded(detect::moved_past(
+                            self.ctx.page,
+                            &self.ctx.document,
+                            self.sitekey(),
+                        ))
+                        .await?
+            }
         } else {
             let now: Main = decode(
                 self.bounded(self.ctx.page.eval_main(&self.script(
@@ -1032,6 +1052,9 @@ mod tests {
         loading_polls: u32,
         transient_navigation_errors: u32,
         dim_after_apply: bool,
+        /// What Neo's scan finds on the page the token led to, and that page's address.
+        next_page: Vec<Value>,
+        next_url: Option<String>,
         applied: bool,
         navigated: bool,
         fail: Option<PageError>,
@@ -1107,6 +1130,8 @@ mod tests {
                 loading_polls: 0,
                 transient_navigation_errors: 0,
                 dim_after_apply: false,
+                next_page: vec![],
+                next_url: None,
                 applied: false,
                 navigated: false,
                 fail: None,
@@ -1153,6 +1178,15 @@ mod tests {
             }),
         }
     }
+    impl State {
+        fn document(&self) -> DocumentId {
+            let mut document = document(self.navigated);
+            if let (true, Some(url)) = (self.navigated, &self.next_url) {
+                document.url = url.clone();
+            }
+            document
+        }
+    }
     fn document(navigated: bool) -> DocumentId {
         DocumentId {
             url: "https://example.test/form".into(),
@@ -1177,11 +1211,7 @@ mod tests {
     }
     impl CaptchaPage for FakePage {
         async fn document(&self) -> Result<DocumentId, PageError> {
-            self.read(|s| {
-                s.fail
-                    .clone()
-                    .map_or_else(|| Ok(document(s.navigated)), Err)
-            })
+            self.read(|s| s.fail.clone().map_or_else(|| Ok(s.document()), Err))
         }
         async fn frames(&self) -> Result<Vec<FrameRef>, PageError> {
             Ok(self.read(|s| {
@@ -1220,6 +1250,9 @@ mod tests {
                 });
                 return Ok(self.read(|s| json!({"written": s.written, "callback": s.callback})));
             }
+            if expression.contains("/* captcha:vendor */") {
+                return Ok(json!({"complete": true}));
+            }
             if expression.starts_with("/*recaptcha:token-present*/") {
                 let expected = extract_param_token(expression);
                 return Ok(self.read(|s| {
@@ -1234,7 +1267,10 @@ mod tests {
                     self.edit(|s| s.transient_navigation_errors -= 1);
                     return Err(PageError::Browser("execution context changed".into()));
                 }
-                let ready = self.read(|s| s.loading_polls == 0);
+                // A page that loads reCAPTCHA carries its frame whatever the scan makes of it.
+                let carries = self.read(|s| !s.next_page.is_empty())
+                    && expression.contains("iframe[src*=\"recaptcha\"]");
+                let ready = self.read(|s| s.loading_polls == 0) && !carries;
                 self.edit(|s| s.loading_polls = s.loading_polls.saturating_sub(1));
                 return Ok(json!(ready));
             }
@@ -1254,6 +1290,12 @@ mod tests {
                 json!({"tokens": s.tokens, "present": !missing_present && !(s.applied && s.transition),
                 "visible": !(s.applied && (s.transition || s.dim_after_apply)),
                 "hidden": s.applied && s.transition, "frameReady": true})
+            }))
+        }
+        async fn scan_dom(&self, _: Option<&FrameRef>, _: &str) -> Result<Value, PageError> {
+            Ok(self.read(|s| {
+                json!({"widgets": s.next_page, "frames": [], "expired": false, "complete": true,
+                    "top": true, "url": s.document().url})
             }))
         }
         async fn eval_in_frame(&self, f: &FrameRef, expression: &str) -> Result<Value, PageError> {
@@ -1851,6 +1893,51 @@ mod tests {
             assert_eq!(
                 (result.status, result.reason),
                 (SolveStatus::Solved, SolveReason::TokenAccepted)
+            );
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_next_page_loading_recaptcha_everywhere_accepts_the_token() {
+        let badge = json!({"kind": "recaptcha_v3", "state": "widget_only", "invisible": true,
+            "enterprise": false, "sitekey": "site-wide-key"});
+        let again = json!({"kind": "recaptcha_v2", "state": "active", "invisible": false,
+            "enterprise": false, "sitekey": "test-site-key"});
+        let form = json!({"kind": "recaptcha_v2", "state": "widget_only", "invisible": true,
+            "enterprise": false, "sitekey": "test-site-key"});
+        let (welcome, error) = (
+            "https://example.test/welcome",
+            "https://example.test/form?error=1",
+        );
+        let accepted = (SolveStatus::Solved, SolveReason::TokenAccepted);
+        let refused = (SolveStatus::Failed, SolveReason::AcceptanceUnconfirmed);
+        for (url, next_page, expected) in [
+            (welcome, vec![badge.clone()], accepted),
+            (welcome, vec![again], refused),
+            // A refused submit shows the form again: its own widget, its own address, or both.
+            (
+                "https://example.test/form/retry",
+                vec![form.clone()],
+                refused,
+            ),
+            (error, vec![badge.clone()], refused),
+            (error, vec![form, badge], refused),
+        ] {
+            let page = FakePage::new(true);
+            page.edit(|s| {
+                s.layout = "rc-imageselect-table-42".into();
+                s.navigation_after_apply = true;
+                s.next_page = next_page.clone();
+                s.next_url = Some(url.into());
+            });
+            let result = attempt(
+                &page,
+                &FakeBackend::new(vec![SolveAnswer::Token("test-token".into())]),
+            )
+            .await;
+            assert_eq!(
+                (result.status, result.reason),
+                expected,
+                "{url} {next_page:?}"
             );
         }
     }
