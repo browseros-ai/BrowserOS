@@ -164,24 +164,27 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/v1/connectors", get(connectors::overview))
         .route(
             "/api/v1/connectors/setup",
-            put(connectors::not_set_up).delete(connectors::not_set_up),
+            put(connectors::save_setup).delete(connectors::remove_setup),
         )
-        .route("/api/v1/connectors/requests", post(connectors::not_set_up))
+        .route(
+            "/api/v1/connectors/requests",
+            post(connectors::create_request),
+        )
         .route(
             "/api/v1/connectors/requests/{id}/confirm",
-            post(connectors::not_set_up),
+            post(connectors::confirm_request),
         )
         .route(
             "/api/v1/connectors/requests/{id}/cancel",
-            post(connectors::not_set_up),
+            post(connectors::cancel_request),
         )
         .route(
             "/api/v1/connectors/accounts/{id}",
-            patch(connectors::not_set_up).delete(connectors::not_set_up),
+            patch(connectors::update_account).delete(connectors::disconnect_account),
         )
         .route(
             "/api/v1/connectors/accounts/{id}/address",
-            post(connectors::not_set_up),
+            post(connectors::check_account_address),
         )
         .merge(dev_routes())
         .route("/api/v1/skills/{name}/flow", get(skills::flow))
