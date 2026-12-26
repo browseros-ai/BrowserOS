@@ -1047,6 +1047,9 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
         r#"const p = context.pages().find(p => p.tabId === 101);
            await context.addInitScript("'use strict';\nconst ctxShowtime = 7;\nglobalThis.__ctxStrict = (function () { return this === undefined; })();\nglobalThis.__ctxInitRan = true;");
            await p.addInitScript("'use strict';\nconst initialShowtime = 19;\nglobalThis.__pageStrict = (function () { return this === undefined; })();\nglobalThis.__stringInitRan = true;");
+           await p.addInitScript("'use strict'\n!function () { globalThis.__asiBangStrict = this === undefined; }();\nconst asiBangShowtime = 23;");
+           await p.addInitScript("'use strict'\n!= 'other';\n!function () { globalThis.__ineqStrict = this === undefined; }();\nconst ineqShowtime = 29;");
+           await p.addInitScript("'use strict'\n!== 'other';\n!function () { globalThis.__strictIneqStrict = this === undefined; }();\nconst strictIneqShowtime = 31;");
            await p.addInitScript("let sloppyBinding = 'ok';\nglobalThis.__sloppyIsGlobal = (function () { return this === globalThis; })();");
            await p.addInitScript(() => { globalThis.__initRan = true; });
            await p.exposeBinding('secretBridge', () => 'leak');
@@ -1074,8 +1077,8 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
         .filter(|source| !source.contains("removeBinding(\"secretBridge\")"))
         .collect();
     assert!(
-        new_doc_scripts.len() >= 6,
-        "expected 4 user init scripts + binding controller + binding stub, got {}",
+        new_doc_scripts.len() >= 9,
+        "expected 7 user init scripts + binding controller + binding stub, got {}",
         new_doc_scripts.len()
     );
 
@@ -1084,13 +1087,22 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
         init_ran: bool,
         ctx_init_ran: bool,
         string_init_ran: bool,
+        asi_bang_ran: bool,
+        ineq_ran: bool,
+        strict_ineq_ran: bool,
         binding_present: bool,
         raw_binding_present: bool,
         ctx_strict: bool,
         page_strict: bool,
+        asi_bang_strict: bool,
+        ineq_strict: bool,
+        strict_ineq_strict: bool,
         sloppy_is_global: bool,
         later_ctx_type: String,
         later_page_type: String,
+        later_asi_bang_type: String,
+        later_ineq_type: String,
+        later_strict_ineq_type: String,
         later_sloppy_type: String,
         blocked_throws: usize,
     }
@@ -1140,18 +1152,34 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
             let init_ran: bool = ctx.eval("Boolean(globalThis.__initRan)")?;
             let ctx_init_ran: bool = ctx.eval("Boolean(globalThis.__ctxInitRan)")?;
             let string_init_ran: bool = ctx.eval("Boolean(globalThis.__stringInitRan)")?;
+            let asi_bang_ran: bool = ctx.eval("typeof globalThis.__asiBangStrict === 'boolean'")?;
+            let ineq_ran: bool = ctx.eval("typeof globalThis.__ineqStrict === 'boolean'")?;
+            let strict_ineq_ran: bool =
+                ctx.eval("typeof globalThis.__strictIneqStrict === 'boolean'")?;
             let binding_present: bool =
                 ctx.eval("typeof globalThis.secretBridge === 'function'")?;
             let raw_binding_present: bool =
                 ctx.eval("typeof globalThis.__playwright__binding__ === 'function'")?;
             let ctx_strict: bool = ctx.eval("Boolean(globalThis.__ctxStrict)")?;
             let page_strict: bool = ctx.eval("Boolean(globalThis.__pageStrict)")?;
+            let asi_bang_strict: bool = ctx.eval("Boolean(globalThis.__asiBangStrict)")?;
+            let ineq_strict: bool = ctx.eval("Boolean(globalThis.__ineqStrict)")?;
+            let strict_ineq_strict: bool = ctx.eval("Boolean(globalThis.__strictIneqStrict)")?;
             let sloppy_is_global: bool = ctx.eval("Boolean(globalThis.__sloppyIsGlobal)")?;
             // Subsequent script in the same context checks top-level lexical declarations.
             let later_ctx_type: String = ctx
                 .eval("(() => { try { return typeof ctxShowtime; } catch { return 'tdz'; } })()")?;
             let later_page_type: String = ctx.eval(
                 "(() => { try { return typeof initialShowtime; } catch { return 'tdz'; } })()",
+            )?;
+            let later_asi_bang_type: String = ctx.eval(
+                "(() => { try { return typeof asiBangShowtime; } catch { return 'tdz'; } })()",
+            )?;
+            let later_ineq_type: String = ctx.eval(
+                "(() => { try { return typeof ineqShowtime; } catch { return 'tdz'; } })()",
+            )?;
+            let later_strict_ineq_type: String = ctx.eval(
+                "(() => { try { return typeof strictIneqShowtime; } catch { return 'tdz'; } })()",
             )?;
             let later_sloppy_type: String = ctx.eval(
                 "(() => { try { return typeof sloppyBinding; } catch { return 'tdz'; } })()",
@@ -1160,13 +1188,22 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
                 init_ran,
                 ctx_init_ran,
                 string_init_ran,
+                asi_bang_ran,
+                ineq_ran,
+                strict_ineq_ran,
                 binding_present,
                 raw_binding_present,
                 ctx_strict,
                 page_strict,
+                asi_bang_strict,
+                ineq_strict,
+                strict_ineq_strict,
                 sloppy_is_global,
                 later_ctx_type,
                 later_page_type,
+                later_asi_bang_type,
+                later_ineq_type,
+                later_strict_ineq_type,
                 later_sloppy_type,
                 blocked_throws,
             })
@@ -1188,11 +1225,16 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
     ] {
         let res = run_in_document(href, ancestors, true)?;
         assert!(
-            !res.init_ran && !res.ctx_init_ran && !res.string_init_ran,
+            !res.init_ran
+                && !res.ctx_init_ran
+                && !res.string_init_ran
+                && !res.asi_bang_ran
+                && !res.ineq_ran
+                && !res.strict_ineq_ran,
             "no user init script may run on person-only document {href}: {res:?}"
         );
         assert!(
-            res.blocked_throws >= 4,
+            res.blocked_throws >= 7,
             "every user init script must abort via the person-only guard on {href}: {res:?}"
         );
         assert!(
@@ -1210,9 +1252,28 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
     // to later scripts) and the binding installs normally.
     let res = run_in_document("https://site.synthetic.test/", &[], false)?;
     assert_eq!(res.blocked_throws, 0);
-    assert!(res.init_ran && res.ctx_init_ran && res.string_init_ran);
+    assert!(
+        res.init_ran
+            && res.ctx_init_ran
+            && res.string_init_ran
+            && res.asi_bang_ran
+            && res.ineq_ran
+            && res.strict_ineq_ran
+    );
     assert!(res.ctx_strict, "context strict-mode directive preserved");
     assert!(res.page_strict, "page strict-mode directive preserved");
+    assert!(
+        res.asi_bang_strict,
+        "newline before unary `!` must preserve `'use strict'` directive"
+    );
+    assert!(
+        !res.ineq_strict,
+        "`'use strict'\\n!= ...` must remain a non-directive sloppy expression"
+    );
+    assert!(
+        !res.strict_ineq_strict,
+        "`'use strict'\\n!== ...` must remain a non-directive sloppy expression"
+    );
     assert!(
         res.sloppy_is_global,
         "sloppy-mode script remains non-strict"
@@ -1224,6 +1285,18 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
     assert_eq!(
         res.later_page_type, "number",
         "subsequent script must see page init script's top-level const"
+    );
+    assert_eq!(
+        res.later_asi_bang_type, "number",
+        "subsequent script must see unary-bang strict init script's top-level const"
+    );
+    assert_eq!(
+        res.later_ineq_type, "number",
+        "subsequent script must see `!=` continuation init script's top-level const"
+    );
+    assert_eq!(
+        res.later_strict_ineq_type, "number",
+        "subsequent script must see `!==` continuation init script's top-level const"
     );
     assert_eq!(
         res.later_sloppy_type, "string",

@@ -237,11 +237,26 @@ struct RuntimeState {
     setup: SetupStatus,
     key_source: KeySource,
     account_list_cache: Option<(Vec<ProviderAccount>, Instant)>,
+    accounts_failed: bool,
     catalog_cache: Option<(Vec<ConnectorInfo>, Instant)>,
     catalog_by_id: HashMap<String, ConnectorInfo>,
     catalog_failed: bool,
     last_unreachable_at: Option<Instant>,
     action_cache: HashMap<String, (ActionSpec, Instant)>,
+}
+
+impl RuntimeState {
+    fn sync_overview_reachability(&mut self) {
+        if self.setup == SetupStatus::KeyRejected || self.setup == SetupStatus::NotSetUp {
+            return;
+        }
+        if self.accounts_failed || self.catalog_failed {
+            self.setup = SetupStatus::Unreachable;
+        } else {
+            self.setup = SetupStatus::Ready;
+            self.last_unreachable_at = None;
+        }
+    }
 }
 
 type PendingDropSettles = Arc<StdMutex<HashMap<String, Vec<watch::Receiver<bool>>>>>;
@@ -354,6 +369,7 @@ impl Connectors {
                 setup,
                 key_source,
                 account_list_cache: None,
+                accounts_failed: false,
                 catalog_cache: None,
                 catalog_by_id: HashMap::new(),
                 catalog_failed: false,
@@ -557,6 +573,7 @@ impl Connectors {
             let mut state = self.inner.state.lock().await;
             state.catalog_cache = None;
             state.catalog_by_id.clear();
+            state.accounts_failed = false;
             state.catalog_failed = false;
             state.last_unreachable_at = None;
             state.action_cache.clear();
@@ -610,6 +627,7 @@ impl Connectors {
             state.account_list_cache = None;
             state.catalog_cache = None;
             state.catalog_by_id.clear();
+            state.accounts_failed = false;
             state.catalog_failed = false;
             state.last_unreachable_at = None;
             state.action_cache.clear();
@@ -1030,6 +1048,7 @@ impl Connectors {
             initial_setup,
             key_source,
             cached_accounts,
+            mut accounts_failed,
             has_catalog_cache,
             catalog_failed,
             mut catalog_by_id,
@@ -1044,6 +1063,7 @@ impl Connectors {
                 state.setup,
                 state.key_source,
                 state.account_list_cache.clone(),
+                state.accounts_failed,
                 state.catalog_cache.is_some(),
                 state.catalog_failed,
                 state.catalog_by_id.clone(),
@@ -1122,18 +1142,23 @@ impl Connectors {
             } else if should_fetch_accounts {
                 match self.fetch_provider_accounts(&built.provider, true).await {
                     Ok(list) => {
-                        effective_setup = SetupStatus::Ready;
+                        accounts_failed = false;
+                        if !catalog_failed {
+                            effective_setup = SetupStatus::Ready;
+                        }
                         (list, true)
                     }
                     Err(ConnectorError::Refused {
                         kind: Refusal::KeyRejected,
                         ..
                     }) => {
+                        accounts_failed = false;
                         effective_setup = SetupStatus::KeyRejected;
                         (Vec::new(), false)
                     }
                     Err(_) => {
-                        self.mark_overview_unreachable(false).await;
+                        accounts_failed = true;
+                        self.mark_accounts_unreachable().await;
                         effective_setup = SetupStatus::Unreachable;
                         match cached_account_list {
                             Some(cached) => (cached, true),
@@ -1158,8 +1183,7 @@ impl Connectors {
                         for item in &items {
                             catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
                         }
-                        if effective_setup == SetupStatus::Unreachable {
-                            self.clear_overview_unreachable().await;
+                        if effective_setup == SetupStatus::Unreachable && !accounts_failed {
                             effective_setup = SetupStatus::Ready;
                         }
                         query_matches = Some(items);
@@ -1175,7 +1199,7 @@ impl Connectors {
                         ) {
                             effective_setup = SetupStatus::KeyRejected;
                         } else {
-                            self.mark_overview_unreachable(true).await;
+                            self.mark_catalog_unreachable().await;
                             effective_setup = SetupStatus::Unreachable;
                         }
                         query_matches = Some(Vec::new());
@@ -1186,10 +1210,11 @@ impl Connectors {
                         // search box; report `unreachable` on this search reply alone so the search
                         // remains retryable.
                         if !(initial_setup == SetupStatus::Ready
+                            && !accounts_failed
                             && has_catalog_cache
                             && provider_accounts_known)
                         {
-                            self.mark_overview_unreachable(true).await;
+                            self.mark_catalog_unreachable().await;
                         }
                         effective_setup = SetupStatus::Unreachable;
                         let needle = q.to_ascii_lowercase();
@@ -1242,8 +1267,7 @@ impl Connectors {
                         for item in &items {
                             catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
                         }
-                        if effective_setup == SetupStatus::Unreachable {
-                            self.clear_overview_unreachable().await;
+                        if effective_setup == SetupStatus::Unreachable && !accounts_failed {
                             effective_setup = SetupStatus::Ready;
                         }
                     }
@@ -1258,12 +1282,12 @@ impl Connectors {
                         ) {
                             effective_setup = SetupStatus::KeyRejected;
                         } else {
-                            self.mark_overview_unreachable(true).await;
+                            self.mark_catalog_unreachable().await;
                             effective_setup = SetupStatus::Unreachable;
                         }
                     }
                     Err(_) => {
-                        self.mark_overview_unreachable(true).await;
+                        self.mark_catalog_unreachable().await;
                         effective_setup = SetupStatus::Unreachable;
                     }
                 }
@@ -1523,26 +1547,21 @@ impl Connectors {
             state.catalog_cache = Some((items.to_vec(), Instant::now()));
         }
         state.catalog_failed = false;
+        state.sync_overview_reachability();
     }
 
-    async fn mark_overview_unreachable(&self, catalog_failed: bool) {
+    async fn mark_accounts_unreachable(&self) {
         let mut state = self.inner.state.lock().await;
-        if state.setup != SetupStatus::KeyRejected {
-            state.setup = SetupStatus::Unreachable;
-        }
-        if catalog_failed {
-            state.catalog_failed = true;
-        }
+        state.accounts_failed = true;
         state.last_unreachable_at = Some(Instant::now());
+        state.sync_overview_reachability();
     }
 
-    async fn clear_overview_unreachable(&self) {
+    async fn mark_catalog_unreachable(&self) {
         let mut state = self.inner.state.lock().await;
-        if state.setup == SetupStatus::Unreachable {
-            state.setup = SetupStatus::Ready;
-        }
-        state.catalog_failed = false;
-        state.last_unreachable_at = None;
+        state.catalog_failed = true;
+        state.last_unreachable_at = Some(Instant::now());
+        state.sync_overview_reachability();
     }
 
     /// Executes one connector action as the named local account label (design 5, 7.1, 7.2, 7.3, 7.8).
@@ -2474,17 +2493,19 @@ impl Connectors {
             Ok(list) => {
                 let mut state = self.inner.state.lock().await;
                 state.account_list_cache = Some((list.clone(), Instant::now()));
-                state.last_unreachable_at = None;
-                if state.setup == SetupStatus::KeyRejected
-                    || state.setup == SetupStatus::Unreachable
-                {
+                state.accounts_failed = false;
+                if state.setup == SetupStatus::KeyRejected {
                     state.setup = SetupStatus::Ready;
                 }
+                state.sync_overview_reachability();
                 Ok(list)
             }
             Err(ProviderError::Unauthorized) => {
                 let mut state = self.inner.state.lock().await;
                 state.account_list_cache = None;
+                state.accounts_failed = false;
+                state.catalog_failed = false;
+                state.last_unreachable_at = None;
                 state.setup = SetupStatus::KeyRejected;
                 Err(ConnectorError::refused(
                     Refusal::KeyRejected,

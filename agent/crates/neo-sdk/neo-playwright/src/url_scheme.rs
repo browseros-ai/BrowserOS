@@ -348,7 +348,6 @@ fn starts_expression_continuation(rest: &str) -> bool {
             | b'`'
             | b'?'
             | b'='
-            | b'!'
             | b'<'
             | b'>'
             | b'*'
@@ -360,6 +359,11 @@ fn starts_expression_continuation(rest: &str) -> bool {
             | b','
     ) {
         return true;
+    }
+    // Only `!=` and `!==` continue a preceding string expression; unary `!` starts a new
+    // statement after a line terminator so a preceding `'use strict'` directive stays active.
+    if first == b'!' {
+        return bytes.get(1) == Some(&b'=');
     }
     // `+` and `-` continue the expression unless they start a prefix `++` / `--` update expression
     // (after a line terminator, `[no LineTerminator here]` forces ASI before `++` / `--`).
@@ -374,7 +378,7 @@ fn starts_expression_continuation(rest: &str) -> bool {
             && !after
                 .chars()
                 .next()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
         {
             return true;
         }
@@ -470,12 +474,15 @@ mod tests {
             strict.ends_with("\n// leading comment\n'use strict';\nconst initialShowtime = 19;")
         );
 
-        // Escaped strings, non-directive expressions, and late strings are not Use Strict Directives.
+        // Escaped strings, non-directive expressions (including `!=` / `!==` continuations),
+        // and late strings are not Use Strict Directives.
         for non_strict in [
             "'use\\x20strict';\nconst a = 1;",
             "'use strict' + '!';",
             "('use strict');",
             "const a = 1;\n'use strict';",
+            "'use strict'\n!= 'other';\n!function () {}();",
+            "'use strict'\n!== 'other';\n!function () {}();",
         ] {
             let wrapped = guard_new_document_script(non_strict, false);
             assert!(
@@ -484,11 +491,15 @@ mod tests {
             );
         }
 
-        // Multiple directives in prologue and ASI without semicolon still activate strict mode.
+        // Multiple directives in prologue and ASI without semicolon (including before unary `!`)
+        // still activate strict mode.
         for strict_case in [
             "\"foo\"; 'use strict'; const a = 1;",
             "'use strict'\nconst a = 1;",
             "\u{feff}'use strict';\nconst a = 1;",
+            "'use strict'\n!function () { globalThis.strictThis = this === undefined }();\nconst initialShowtime = 19;",
+            "'use strict'\n!!flag;",
+            "\"foo\"\n'use strict'\n!function () {}();",
         ] {
             let wrapped = guard_new_document_script(strict_case, false);
             assert!(

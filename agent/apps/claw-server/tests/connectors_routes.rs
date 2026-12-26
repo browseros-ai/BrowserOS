@@ -2441,3 +2441,189 @@ async fn foreground_refresh_honors_30s_ttl_and_recovers_from_unreachable_while_i
 
     Ok(())
 }
+
+#[tokio::test]
+async fn partial_provider_outage_keeps_account_and_catalog_failures_independent()
+-> anyhow::Result<()> {
+    let s = SyntheticServer::new().await?;
+    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
+    let (_acc_id, prov_id) = s
+        .seed_account(
+            "gmail",
+            "work",
+            Some("work@example.test"),
+            true,
+            ProviderAccountStatus::Active,
+            Access::ReadAndChange,
+            false,
+        )
+        .await?;
+
+    let get_with_cc = |uri: &str, cc: Option<&str>| {
+        let router = s.router.clone();
+        let uri = uri.to_string();
+        let cc = cc.map(str::to_string);
+        async move {
+            let mut headers = vec![("sec-fetch-site", "none")];
+            if let Some(ref val) = cc {
+                headers.push(("cache-control", val.as_str()));
+            }
+            let reply = send(&router, "GET", &uri, &headers, None).await?;
+            assert_eq!(reply.status, StatusCode::OK, "GET {uri}: {}", reply.text());
+            Ok::<ConnectorsOverview, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+        }
+    };
+
+    // 1. Warm both caches (`Connected`, `Ready`).
+    let warm = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(warm.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        warm.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+
+    // 2. Account endpoint fails persistently while catalog stays healthy, and account is
+    //    deactivated upstream. Wait past the 30 s TTL: idle poll remains local (zero calls).
+    s.synthetic
+        .set_account_status(&prov_id, ProviderAccountStatus::Inactive);
+    s.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    advance_clock(Duration::from_secs(35)).await;
+    s.synthetic.clear_requests();
+
+    let idle_before_focus = s.get_overview(None).await?;
+    assert_eq!(idle_before_focus.setup, ConnectorsSetupState::Ready);
+    assert!(
+        s.synthetic.requests().is_empty(),
+        "idle poll before foreground focus must stay local: {:?}",
+        s.synthetic.requests()
+    );
+
+    // 3. Focus (`max-age=30`) attempts account refresh, fails, and reports Unreachable with cache.
+    let focused_fail = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(focused_fail.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(
+        focused_fail.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+
+    // 4. Try again (`no-cache`) while accounts still fails and catalog succeeds MUST keep BOTH
+    //    the reply AND shared state Unreachable (catalog success must not erase account failure).
+    s.synthetic.clear_requests();
+    let retry_partial = get_with_cc("/api/v1/connectors", Some("no-cache")).await?;
+    assert_eq!(
+        retry_partial.setup,
+        ConnectorsSetupState::Unreachable,
+        "catalog success during Try again must not hide a failed account refresh"
+    );
+    assert_eq!(
+        retry_partial.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+    assert_eq!(
+        s.synthetic
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, RecordedRequest::Accounts { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        s.synthetic
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, RecordedRequest::Catalog { .. }))
+            .count(),
+        1
+    );
+
+    // 5. Next idle read makes ZERO provider calls and still reports Unreachable.
+    s.synthetic.clear_requests();
+    let idle_after_partial = s.get_overview(None).await?;
+    assert_eq!(
+        idle_after_partial.setup,
+        ConnectorsSetupState::Unreachable,
+        "next idle read must remain Unreachable until accounts refresh succeeds"
+    );
+    assert!(
+        s.synthetic.requests().is_empty(),
+        "idle read after failed account refresh must make zero provider calls: {:?}",
+        s.synthetic.requests()
+    );
+
+    // 6. Successful catalog search while accounts are still failed must not clear Unreachable.
+    let search_partial = get_with_cc("/api/v1/connectors?query=gmail", None).await?;
+    assert_eq!(search_partial.setup, ConnectorsSetupState::Unreachable);
+    s.synthetic.clear_requests();
+    let idle_after_search = s.get_overview(None).await?;
+    assert_eq!(idle_after_search.setup, ConnectorsSetupState::Unreachable);
+    assert!(s.synthetic.requests().is_empty());
+
+    // 7. Account endpoint recovers: Try again returns Ready + Expired, and next idle stays local.
+    s.synthetic.set_persistent_accounts_error(None);
+    let recovered = get_with_cc("/api/v1/connectors", Some("no-cache")).await?;
+    assert_eq!(recovered.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        recovered.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Expired,
+        "successful account refresh must surface upstream deactivation"
+    );
+    s.synthetic.clear_requests();
+    let idle_recovered = s.get_overview(None).await?;
+    assert_eq!(idle_recovered.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        idle_recovered.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Expired
+    );
+    assert!(s.synthetic.requests().is_empty());
+
+    // 8. Symmetric case: catalog fails while accounts succeed keeps Unreachable until catalog recovers.
+    s.synthetic
+        .set_account_status(&prov_id, ProviderAccountStatus::Active);
+    s.synthetic
+        .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+    let catalog_retry_fail = get_with_cc("/api/v1/connectors", Some("no-cache")).await?;
+    // Accounts succeeded on Ready page, then catalog wasn't forced because catalog_cache was warm;
+    // induce catalog failure via search on cold/unreachable path or direct unreachable cycle:
+    assert_eq!(catalog_retry_fail.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        catalog_retry_fail.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+    // Fail both once so `Retry` probes both endpoints, then restore ONLY accounts while catalog stays down.
+    s.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    advance_clock(Duration::from_secs(35)).await;
+    let both_down = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(both_down.setup, ConnectorsSetupState::Unreachable);
+
+    s.synthetic.set_persistent_accounts_error(None);
+    let accounts_up_catalog_down = get_with_cc("/api/v1/connectors", Some("no-cache")).await?;
+    assert_eq!(
+        accounts_up_catalog_down.setup,
+        ConnectorsSetupState::Unreachable,
+        "account refresh success must not hide a failed catalog refresh"
+    );
+    s.synthetic.clear_requests();
+    let idle_catalog_down = s.get_overview(None).await?;
+    assert_eq!(idle_catalog_down.setup, ConnectorsSetupState::Unreachable);
+    assert!(s.synthetic.requests().is_empty());
+
+    // Recover catalog -> Try again returns Ready.
+    s.synthetic.set_persistent_catalog_error(None);
+    let both_recovered = get_with_cc("/api/v1/connectors", Some("no-cache")).await?;
+    assert_eq!(both_recovered.setup, ConnectorsSetupState::Ready);
+
+    // 9. Post-cooldown foreground recovery after a partial accounts-only outage.
+    s.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    advance_clock(Duration::from_secs(35)).await;
+    let partial_focus = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(partial_focus.setup, ConnectorsSetupState::Unreachable);
+    s.synthetic.set_persistent_accounts_error(None);
+    advance_clock(Duration::from_secs(120)).await;
+    let focus_recovered = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(focus_recovered.setup, ConnectorsSetupState::Ready);
+
+    Ok(())
+}

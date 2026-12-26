@@ -183,6 +183,8 @@ struct World {
     accounts_errors: VecDeque<Result<(), ProviderError>>,
     /// Persistent error override for `accounts()` when set.
     persistent_accounts_error: Option<ProviderError>,
+    /// Persistent error override for `catalog()` when set.
+    persistent_catalog_error: Option<ProviderError>,
     /// One-shot queued outcomes for `prepare()`.
     prepare_outcomes: VecDeque<Result<(), ProviderError>>,
     /// Persistent error override for `prepare()` when set.
@@ -253,6 +255,7 @@ impl Synthetic {
                 prepared_pins: HashMap::new(),
                 accounts_errors: VecDeque::new(),
                 persistent_accounts_error: None,
+                persistent_catalog_error: None,
                 prepare_outcomes: VecDeque::new(),
                 persistent_prepare_error: None,
                 action_outcomes: HashMap::new(),
@@ -466,6 +469,10 @@ impl Synthetic {
         self.lock_world().persistent_accounts_error = error;
     }
 
+    pub fn set_persistent_catalog_error(&self, error: Option<ProviderError>) {
+        self.lock_world().persistent_catalog_error = error;
+    }
+
     pub fn push_prepare_outcome(&self, outcome: Result<(), ProviderError>) {
         self.lock_world().prepare_outcomes.push_back(outcome);
     }
@@ -587,11 +594,14 @@ impl SyntheticProvider {
 impl Provider for SyntheticProvider {
     async fn catalog(&self, query: Option<&str>) -> Result<Vec<ConnectorInfo>, ProviderError> {
         let mut world = self.lock_world();
-        let _project = self.auth_project(&world)?;
         world.requests.push(RecordedRequest::Catalog {
             user_id: self.user_id.clone(),
             query: query.map(str::to_string),
         });
+        if let Some(err) = world.persistent_catalog_error.clone() {
+            return Err(err);
+        }
+        let _project = self.auth_project(&world)?;
         let needle = query
             .map(str::trim)
             .filter(|q| !q.is_empty())

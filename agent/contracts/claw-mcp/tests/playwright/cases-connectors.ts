@@ -133,16 +133,28 @@ export const connectorCases: ContractCase[] = [
         await context.addInitScript("'use strict';\\nconst ctxShowtime = 7;\\nglobalThis.__ctxStrict = (function () { return this === undefined; })();");
         const p = await context.newPage();
         await p.addInitScript("'use strict';\\nconst initialShowtime = 19;\\nglobalThis.__pageStrict = (function () { return this === undefined; })();");
+        await p.addInitScript("'use strict'\\n!function () { globalThis.__asiBangStrict = this === undefined; }();\\nconst asiBangShowtime = 23;");
+        await p.addInitScript("'use strict'\\n!= 'other';\\n!function () { globalThis.__ineqStrict = this === undefined; }();\\nconst ineqShowtime = 29;");
+        await p.addInitScript("'use strict'\\n!== 'other';\\n!function () { globalThis.__strictIneqStrict = this === undefined; }();\\nconst strictIneqShowtime = 31;");
         await p.addInitScript("let sloppyValue = 'ok';\\nglobalThis.__sloppyGlobal = (function () { return this === globalThis; })();");
         await p.goto(${JSON.stringify(ctx.fixture('/'))});
         const observed = await p.evaluate(() => ({
           ctxStrict: globalThis.__ctxStrict,
           pageStrict: globalThis.__pageStrict,
+          asiBangStrict: globalThis.__asiBangStrict,
+          ineqStrict: globalThis.__ineqStrict,
+          strictIneqStrict: globalThis.__strictIneqStrict,
           sloppyGlobal: globalThis.__sloppyGlobal,
           ctxType: typeof ctxShowtime,
           ctxVal: ctxShowtime,
           pageType: typeof initialShowtime,
           pageVal: initialShowtime,
+          asiBangType: typeof asiBangShowtime,
+          asiBangVal: asiBangShowtime,
+          ineqType: typeof ineqShowtime,
+          ineqVal: ineqShowtime,
+          strictIneqType: typeof strictIneqShowtime,
+          strictIneqVal: strictIneqShowtime,
           sloppyType: typeof sloppyValue,
           sloppyVal: sloppyValue,
         }));
@@ -153,11 +165,20 @@ export const connectorCases: ContractCase[] = [
       expect(result).toEqual({
         ctxStrict: true,
         pageStrict: true,
+        asiBangStrict: true,
+        ineqStrict: false,
+        strictIneqStrict: false,
         sloppyGlobal: true,
         ctxType: 'number',
         ctxVal: 7,
         pageType: 'number',
         pageVal: 19,
+        asiBangType: 'number',
+        asiBangVal: 23,
+        ineqType: 'number',
+        ineqVal: 29,
+        strictIneqType: 'number',
+        strictIneqVal: 31,
         sloppyType: 'string',
         sloppyVal: 'ok',
       })
