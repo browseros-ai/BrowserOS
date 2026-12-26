@@ -2,7 +2,9 @@ import { describe, expect, it } from 'bun:test'
 import {
   type AffectedPackage,
   computeAffectedSuites,
+  parseAffectedPackages,
   SUITES,
+  selectSuites,
 } from './affected-suites'
 
 function pkg(name: string, path: string): AffectedPackage {
@@ -238,7 +240,7 @@ describe('computeAffectedSuites', () => {
     }
   })
 
-  it('runs the full matrix on a test-harness change', () => {
+  it('marks the full catalogue affected on a test-harness change', () => {
     for (const harnessFile of [
       '.github/workflows/test.yml',
       'agent/ci/affected-suites.ts',
@@ -363,5 +365,108 @@ describe('computeAffectedSuites', () => {
       needs_browser: false,
       needs_rust: false,
     })
+  })
+})
+
+describe('selectSuites', () => {
+  const extended = [
+    'claw-server',
+    'claw-sdk-quality',
+    'claw-mcp',
+    'sdk-desktop-fixtures',
+  ]
+  const all = Object.values(SUITES)
+
+  it('partitions every harness suite once, in catalogue order', () => {
+    const affected = computeAffectedSuites([], ['.github/workflows/test.yml'])
+    const { selected, deferred } = selectSuites('pull_request', affected)
+    expect(selected).toHaveLength(19)
+    expect(selected).toEqual(all.filter((s) => !extended.includes(s.suite)))
+    expect(deferred).toEqual(extended)
+    expect([...selected.map((s) => s.suite), ...deferred].sort()).toEqual(
+      Object.keys(SUITES).sort(),
+    )
+  })
+
+  it('retains affected Rust lint and release checks alongside deferred work', () => {
+    const affected = computeAffectedSuites(
+      [pkg('@browseros/claw-server', 'apps/claw-server')],
+      ['.github/workflows/reusable-build-macos-nightly.yml'],
+    )
+    expect(selectSuites('pull_request', affected)).toEqual({
+      selected: [SUITES.release, SUITES['claw-server-quality']],
+      deferred: ['claw-server', 'claw-mcp'],
+    })
+    expect(SUITES['claw-server-quality']?.command).toContain(
+      'cargo fmt --all -- --check && cargo clippy',
+    )
+  })
+
+  it('distinguishes no affected suites from an entirely deferred change', () => {
+    expect(selectSuites('pull_request', [])).toEqual({
+      selected: [],
+      deferred: [],
+    })
+    const affected = computeAffectedSuites(
+      [],
+      ['agent/contracts/claw-mcp/tools.json'],
+    )
+    expect(selectSuites('pull_request', affected)).toEqual({
+      selected: [],
+      deferred: ['claw-mcp', 'sdk-desktop-fixtures'],
+    })
+  })
+
+  it('runs all extended suites on push and the full catalogue on dispatch', () => {
+    for (const affected of [[], all]) {
+      expect(selectSuites('push', affected)).toEqual({
+        selected: extended.map((name) => SUITES[name]),
+        deferred: [],
+      })
+      expect(selectSuites('workflow_dispatch', affected)).toEqual({
+        selected: all,
+        deferred: [],
+      })
+    }
+    expect(new Set(all.map((s) => s.suite)).size).toBe(23)
+  })
+
+  it('rejects unsupported events and a missing PR base before discovery', () => {
+    for (const event of [undefined, '', 'pull_request_target']) {
+      expect(() => selectSuites(event, all)).toThrow('Unsupported test event')
+    }
+    const result = Bun.spawnSync(
+      [process.execPath, `${import.meta.dir}/affected-suites.ts`],
+      {
+        env: { GITHUB_EVENT_NAME: 'pull_request', BROWSEROS_AFFECTED_BASE: '' },
+      },
+    )
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr.toString()).toContain('Missing pull request base SHA')
+    expect(result.stdout.toString()).toBe('')
+  })
+})
+
+describe('parseAffectedPackages', () => {
+  it('accepts Turbo results with and without affected packages', () => {
+    for (const items of [[], [pkg('@browseros/app', 'apps/app')]]) {
+      const raw = JSON.stringify({ packages: { count: items.length, items } })
+      expect(parseAffectedPackages(raw)).toEqual(items)
+    }
+  })
+
+  it('does not silently treat malformed or incomplete output as empty', () => {
+    for (const raw of [
+      'not json',
+      '{}',
+      '{"packages":{}}',
+      '{"packages":{"items":{},"count":0}}',
+      '{"packages":{"items":[],"count":1}}',
+      '{"packages":{"items":[null],"count":1}}',
+      '{"packages":{"items":[{"path":"apps/app"}],"count":1}}',
+      '{"packages":{"items":[{"name":"app","path":""}],"count":1}}',
+    ]) {
+      expect(() => parseAffectedPackages(raw)).toThrow()
+    }
   })
 })

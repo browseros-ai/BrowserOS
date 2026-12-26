@@ -258,9 +258,8 @@ const SDK_FIXTURE_ROOTS = [
 ]
 
 /**
- * A change to the test harness itself (this workflow, this discovery script, or
- * the shared test runners used by every suite) must run the full matrix, so a
- * harness regression cannot merge without any suite exercising it.
+ * Harness changes affect every suite. Event routing happens after this mapping
+ * so PRs still report the extended suites the change touches.
  */
 function isHarnessChange(changedFiles: string[]): boolean {
   return changedFiles.some(
@@ -369,23 +368,77 @@ export function computeAffectedSuites(
     .map((key) => SUITES[key] as SuiteConfig)
 }
 
+// Keep the split independent of setup needs. In particular, Rust formatting
+// and Clippy stay on PRs while workspace tests run after merge.
+const EXTENDED_SUITES = new Set([
+  'claw-server',
+  'claw-sdk-quality',
+  'claw-mcp',
+  'sdk-desktop-fixtures',
+])
+
+/** Push and dispatch coverage must be independent of any particular diff. */
+export function selectSuites(
+  event: string | undefined,
+  affected: SuiteConfig[],
+): { selected: SuiteConfig[]; deferred: string[] } {
+  for (const name of EXTENDED_SUITES) {
+    if (SUITES[name]?.suite !== name)
+      throw new Error(`Unknown extended suite: ${name}`)
+  }
+
+  const isExtended = ({ suite }: SuiteConfig) => EXTENDED_SUITES.has(suite)
+  switch (event) {
+    case 'pull_request':
+      return {
+        selected: affected.filter((s) => !isExtended(s)),
+        deferred: affected.filter(isExtended).map((s) => s.suite),
+      }
+    case 'push':
+      return {
+        selected: Object.values(SUITES).filter(isExtended),
+        deferred: [],
+      }
+    case 'workflow_dispatch':
+      return { selected: Object.values(SUITES), deferred: [] }
+    default:
+      throw new Error(`Unsupported test event: ${event}`)
+  }
+}
+
+/** Only an explicit, well-formed empty package list means nothing changed. */
+export function parseAffectedPackages(raw: string): AffectedPackage[] {
+  const packages = JSON.parse(raw)?.packages
+  if (
+    !Array.isArray(packages?.items) ||
+    packages.count !== packages.items.length
+  ) {
+    throw new Error('Invalid Turbo affected package list')
+  }
+  return packages.items.map((item: AffectedPackage) => {
+    if (
+      typeof item?.name !== 'string' ||
+      !item.name.trim() ||
+      typeof item.path !== 'string' ||
+      !item.path.trim()
+    ) {
+      throw new Error('Invalid Turbo affected package')
+    }
+    return { name: item.name, path: item.path }
+  })
+}
+
 function readAffectedPackages(): AffectedPackage[] {
   const raw = execFileSync(
     'bunx',
     ['turbo', 'ls', '--affected', '--output=json'],
     { encoding: 'utf8' },
   )
-  const parsed = JSON.parse(raw) as {
-    packages?: { items?: Array<{ name: string; path: string }> }
-  }
-  return (parsed.packages?.items ?? []).map((item) => ({
-    name: item.name,
-    path: item.path,
-  }))
+  return parseAffectedPackages(raw)
 }
 
 function readChangedFiles(base: string): string[] {
-  const range = base ? `${base}...HEAD` : 'HEAD'
+  const range = `${base}...HEAD`
   // Repo-root-relative paths (no --relative) so `.github/**` harness changes
   // outside agent are visible to isHarnessChange.
   const raw = execFileSync('git', ['diff', '--name-only', range], {
@@ -395,37 +448,36 @@ function readChangedFiles(base: string): string[] {
 }
 
 function main(): void {
-  const base = process.env.BROWSEROS_AFFECTED_BASE ?? ''
-
-  let suites: SuiteConfig[]
-  let summary: string
-  if (base) {
+  // biome-ignore lint/suspicious/noUndeclaredEnvVars: GitHub sets the triggering event outside Turbo tasks.
+  const event = process.env.GITHUB_EVENT_NAME
+  let affected: SuiteConfig[] = []
+  if (event === 'pull_request') {
+    const base = process.env.BROWSEROS_AFFECTED_BASE
+    if (!base?.trim()) throw new Error('Missing pull request base SHA')
     const packages = readAffectedPackages()
-    const changed = readChangedFiles(base)
-    suites = computeAffectedSuites(packages, changed)
-    summary = `packages=[${packages.map((p) => p.name).join(', ') || '-'}] suites=[${suites.map((s) => s.suite).join(', ') || '-'}]`
-  } else {
-    // No base ref (e.g. a workflow_dispatch run, which has no PR base): fail
-    // safe to the full matrix so a manual run never reports green with zero
-    // coverage.
-    suites = Object.values(SUITES)
-    summary = `no base ref, running the full matrix (${suites.length} suites)`
+    affected = computeAffectedSuites(packages, readChangedFiles(base))
+    console.error(
+      'Affected packages:',
+      packages.map((p) => p.name),
+    )
   }
 
-  const matrix = { include: suites }
-  const hasAny = suites.length > 0
-  console.error(`[affected-suites] ${summary}`)
+  const { selected, deferred } = selectSuites(event, affected)
+  const matrix = { include: selected }
+  const selection = {
+    all: Object.keys(SUITES),
+    extended: [...EXTENDED_SUITES],
+    selected: selected.map((s) => s.suite),
+    deferred,
+  }
+  console.error('Suite selection:', selection)
 
   // biome-ignore lint/suspicious/noUndeclaredEnvVars: GitHub injects this output path outside Turbo tasks.
   const githubOutput = process.env.GITHUB_OUTPUT
   if (githubOutput) {
     appendFileSync(githubOutput, `matrix=${JSON.stringify(matrix)}\n`)
-    appendFileSync(githubOutput, `has_any=${hasAny}\n`)
-    // Full suite universe so the summary comment can mark the non-affected ones.
-    appendFileSync(
-      githubOutput,
-      `all_suites=${JSON.stringify(Object.keys(SUITES))}\n`,
-    )
+    appendFileSync(githubOutput, `has_any=${selected.length > 0}\n`)
+    appendFileSync(githubOutput, `selection=${JSON.stringify(selection)}\n`)
   }
   console.log(JSON.stringify(matrix))
 }
