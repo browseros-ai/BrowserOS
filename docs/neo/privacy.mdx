@@ -76,7 +76,7 @@ What an agent does in a connected app can also be mentioned in [the task summary
 - **Your project key**, in an owner-only file, `~/.browserclaw/connectors.json`, until you replace or remove it. It's sent to the connector provider to approve each call.
 - **Each account's label, access level, and address**, in the local database in `~/.browserclaw/`, until you disconnect the account.
 - **The first result of each change an agent makes**, up to 64 KB, in the same database, for 24 hours or until you disconnect the account. It's kept so a repeat isn't sent twice.
-- **The file from an action BrowserOS neo knows returns one**, such as a Gmail attachment. It's saved to your Downloads folder and stays until you delete it.
+- **Gmail attachments your agents save**, up to 25 MB each, until you delete them. They go to your Downloads folder by default. If you've set your own list of folders in `files.readDirs`, they go to the first one.
 - **The text of each script an agent runs**, up to 64 KB, in your local history, as for every run. That includes anything written into it, such as a search or a message. It stays as long as the rest of your history.
 - **What a script returns or saves**, which can include app data, in `~/.browserclaw/` or `~/.browseros/`, for up to 24 hours, as for every run.
 
