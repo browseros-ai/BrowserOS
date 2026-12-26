@@ -7,13 +7,13 @@ name: "Neo SDK image"
 #
 #   preflight  decides whether this run publishes (below), before anything is built
 #   scripts    the image's scripts without Docker: the supervisor's and smoke_sdk's tests, ruff
-#   slimviewer-check   PRs changing the viewer or its Docker inputs: lint and test both encoders
+#   slimviewer-check   main pushes and validation dispatches lint and test both encoders
 #   image      amd64 and arm64, each on a native runner: build.sh, then accept.sh (every check
 #              boots natively); when publishing, pushes exactly the image it accepted
 #   publish    when publishing: one multi-arch tag from the two accepted images
 #
-# Build and test only, never publish, and keyless: a pull request or a push that changes the
-# image's inputs (the Rust workspace build.sh sends, this file). A push to main never publishes.
+# Matching pull requests run only preflight and scripts. Matching pushes and manual validation
+# runs build and accept keyless images. A push to main never publishes.
 # Only a manual run on a protected branch (main) can publish, and only to ghcr.io/browseros-ai/neo-sdk.
 #   gh workflow run neo-sdk-image.yml --ref main -f publish=true -f confirm=neo-sdk
 # tags :<version> (build.sh's: <browser>-<9-char commit>), plus :<version>-amd64/-arm64.
@@ -66,10 +66,12 @@ defaults:
   run:
     shell: bash
 
-# A publishing run (dispatched on main) has a group of its own: sharing main's group, the next
-# push to main would replace it while it waited for a runner.
+# Group PR updates by ref. Give each push and validation dispatch its own pending
+# slot so later runs cannot replace it. Keep publication in its own shared group.
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'neo-sdk-image-publish' || format('neo-sdk-image-{0}', github.ref) }}
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'neo-sdk-image-publish' ||
+        format('neo-sdk-image-{0}', github.event_name == 'pull_request' && github.ref || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -116,8 +118,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      viewer_changed: ${{ steps.viewer.outputs.changed }}
     defaults:
       run:
         working-directory: agent/crates/neo-sdk/neo-server/docker
@@ -125,16 +125,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 2
-      - name: Check whether the PR changes slimviewer or its build
-        id: viewer
-        if: github.event_name == 'pull_request'
-        working-directory: agent
-        # HEAD^1 is the test merge's base. The whole viewer crate includes its Dockerfile* inputs.
-        run: |
-          paths=$(git diff --name-only HEAD^1 HEAD -- crates/neo-sdk/neo-slimviewer \
-            'crates/neo-sdk/neo-server/docker/Dockerfile*' crates/neo-sdk/neo-server/docker/build.sh)
-          if [[ -n "$paths" ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
       - uses: astral-sh/setup-uv@v8.3.2
       - name: Supervisor tests
         run: python3 -m unittest discover -s supervisor -p "*_test.py" -v
@@ -146,8 +136,10 @@ jobs:
 
   slimviewer-check:
     name: Neo SDK image / slimviewer checks (${{ matrix.runner }})
-    needs: scripts
-    if: needs.scripts.outputs.viewer_changed == 'true'
+    needs: [preflight, scripts]
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && needs.preflight.outputs.publish == 'false')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -164,11 +156,11 @@ jobs:
 
   image:
     name: Neo SDK image / ${{ matrix.arch }} build + accept
-    # The scripts' tests too: an image is pushed only when every check of this run passed.
+    # Each architecture must pass the script tests and its own acceptance before pushing.
     needs: [preflight, scripts]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
-    # The CAPTCHA keys' environment, named only by a publishing run: every other run names none,
-    # since the environment admits protected branches only and would stop a pull request's job.
+    # Only a publishing run enters the protected environment with the CAPTCHA keys.
     environment: ${{ needs.preflight.outputs.publish == 'true' && 'neo-captcha' || '' }}
     timeout-minutes: 75
     permissions:

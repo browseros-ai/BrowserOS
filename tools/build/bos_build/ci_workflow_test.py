@@ -5026,8 +5026,8 @@ class NeoImagePublicationTest(unittest.TestCase):
 
 
 class NeoSdkImageWorkflowTest(unittest.TestCase):
-    """Build and test on every input change. Publish only to ghcr.io/browseros-ai/neo-sdk
-    with the CAPTCHA keys on a manual request from a protected branch."""
+    """Check scripts on PRs, run native validation on pushes and dispatches,
+    and publish only on a confirmed manual request from a protected branch."""
 
     def setUp(self):
         self.path = WORKFLOW_DIR / "neo-sdk-image.yml"
@@ -5061,37 +5061,101 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
             result.stdout = output.read_text()
         return result
 
-    def test_builds_and_tests_on_every_change_to_the_images_inputs(self):
-        expected = {
+    def test_matching_prs_including_forks_always_run_preflight_and_scripts(self):
+        # Order matters. The testbed exclusion must follow the broad crates match.
+        paths = [
             "agent/Cargo.toml",
             "agent/Cargo.lock",
             "agent/crates/**",
-            # The CAPTCHA test bed sits under crates/ but is no build input (Dockerfile.dockerignore).
             "!agent/crates/neo-sdk/neo-captcha/testbed/**",
             "agent/apps/claw-server/**",
             ".github/workflows/neo-sdk-image.yml",
-        }
-        self.assertEqual(set(self.on["pull_request"]["paths"]), expected)
-        self.assertEqual(set(self.on["push"]["paths"]), expected)
-        # The CAPTCHA keys' environment admits protected branches only, never a tag: no tag path.
-        self.assertNotIn("tags", self.on["push"])
-
-    def test_publishes_only_on_a_confirmed_manual_run_on_a_protected_branch(self):
-        main = {"REF": "refs/heads/main", "REF_TYPE": "branch", "REF_PROTECTED": "true"}
-        cases = [
-            ({"EVENT": "pull_request", "REF": "refs/pull/1/merge"}, "publish=false"),
-            ({"EVENT": "push", **main}, "publish=false"),
-            ({"EVENT": "push", "REF": "refs/heads/feat/claw-sdk"}, "publish=false"),
-            ({"EVENT": "push", "REF": "refs/tags/neo-sdk-v0.1.0", "REF_TYPE": "tag"}, "publish=false"),
-            ({"EVENT": "workflow_dispatch", **main, "PUBLISH": "false"}, "publish=false"),
-            ({"EVENT": "workflow_dispatch", **main, "PUBLISH": "true", "CONFIRM": "neo-sdk"}, "publish=true"),
         ]
-        for env, expected in cases:
+        self.assertEqual(set(self.on), {"pull_request", "push", "workflow_dispatch"})
+        self.assertEqual(self.on["pull_request"], {"paths": paths})
+        self.assertEqual(self.on["push"], {"branches": ["main", "feat/claw-sdk"], "paths": paths})
+        publish = self.on["workflow_dispatch"]["inputs"]["publish"]
+        self.assertEqual(publish["type"], "boolean")
+        self.assertIs(publish["default"], False)
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual(self.jobs["preflight"]["permissions"], {})
+        self.assertEqual(self.jobs["scripts"]["permissions"], {"contents": "read"})
+        for name in ("preflight", "scripts"):
+            job = self.jobs[name]
+            self.assertNotIn("needs", job)
+            self.assertNotIn("if", job)
+            for step in job["steps"]:
+                self.assertNotIn("if", step)
+
+    def downstream_jobs(self, env, decision, **results) -> set[str]:
+        """Exercise the three job guards with fixture results and the real preflight output."""
+        values = {
+            "github.event_name": env["EVENT"],
+            "github.ref": env["REF"],
+            "needs.preflight.outputs.publish": decision.stdout.strip().removeprefix("publish="),
+        }
+        results["preflight"] = "failure" if decision.returncode else "success"
+        results.setdefault("scripts", "success")
+
+        # Each || clause contains only string comparisons joined by &&. Reject
+        # status functions, which would override Actions' implicit success().
+        def matches(clause):
+            if clause.startswith("(") and clause.endswith(")"):
+                clause = clause[1:-1]
+            self.assertNotRegex(clause, r"[()]")
+            for term in clause.split(" && "):
+                key, literal = term.split(" == ")
+                self.assertRegex(literal, r"^'[^']*'$")
+                if values[key] != literal[1:-1]:
+                    return False
+            return True
+
+        scheduled = set()
+        for name in ("image", "slimviewer-check", "publish"):
+            job = self.jobs[name]
+            ready = all(results[need] == "success" for need in job["needs"])
+            enabled = [matches(clause) for clause in job["if"].split(" || ")]
+            if ready and any(enabled):
+                scheduled.add(name)
+                results.setdefault(name, "success")
+            else:
+                results[name] = "skipped"
+        return scheduled
+
+    def test_native_validation_and_publication_routes(self):
+        self.assertEqual(
+            self.jobs["preflight"]["outputs"]["publish"], "${{ steps.decide.outputs.publish }}"
+        )
+        main = {"REF": "refs/heads/main", "REF_TYPE": "branch", "REF_PROTECTED": "true"}
+        validate = {"image", "slimviewer-check"}
+        dispatch = {"EVENT": "workflow_dispatch", **main}
+        topic = {"EVENT": "workflow_dispatch", "REF": "refs/heads/topic", "PUBLISH": "false"}
+        cases = [
+            ({"EVENT": "pull_request", "REF": "refs/pull/1/merge"}, "publish=false", set()),
+            ({"EVENT": "push", **main}, "publish=false", validate),
+            ({"EVENT": "push", "REF": "refs/heads/feat/claw-sdk"}, "publish=false", {"image"}),
+            ({**dispatch, "PUBLISH": "false"}, "publish=false", validate),
+            (topic, "publish=false", validate),
+            ({**dispatch, "PUBLISH": "true", "CONFIRM": "neo-sdk"}, "publish=true", {"image", "publish"}),
+        ]
+        for env, expected, scheduled in cases:
             with self.subTest(env=env):
                 result = self.decide(**env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected)
+                self.assertEqual(self.downstream_jobs(env, result), scheduled)
+                for status in ("failure", "cancelled", "skipped"):
+                    self.assertEqual(self.downstream_jobs(env, result, scripts=status), set())
+                    self.assertNotIn("publish", self.downstream_jobs(env, result, image=status))
+
+    def test_publishes_only_on_a_confirmed_manual_run_on_a_protected_branch(self):
+        main = {"REF": "refs/heads/main", "REF_TYPE": "branch", "REF_PROTECTED": "true"}
+        # Tags are excluded by the push trigger. Even a simulated tag push cannot publish.
+        tag = self.decide(EVENT="push", REF="refs/tags/neo-sdk-v0.1.0", REF_TYPE="tag")
+        self.assertEqual(tag.returncode, 0, tag.stderr)
+        self.assertEqual(tag.stdout.strip(), "publish=false")
         refusals = [
+            {"EVENT": "workflow_dispatch", **main, "PUBLISH": "true"},
             {"EVENT": "workflow_dispatch", **main, "PUBLISH": "true", "CONFIRM": "yes"},
             # The keys' environment would not admit these refs: refused before anything is built.
             {"EVENT": "workflow_dispatch", "REF": "refs/heads/publish/x", "PUBLISH": "true", "CONFIRM": "neo-sdk"},
@@ -5109,6 +5173,7 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
                 refused = self.decide(**env)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertEqual(refused.stdout.strip(), "")
+                self.assertEqual(self.downstream_jobs(env, refused), set())
 
     def test_the_keys_environment_is_named_only_by_a_publishing_run(self):
         image = self.jobs["image"]
@@ -5131,17 +5196,22 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count("secrets.TWOCAPTCHA_API_KEY"), 1)
         self.assertIn("umask 077", keys["run"])
         self.assertIn('keys="$RUNNER_TEMP/neo-sdk-keys"', keys["run"])
+        upload = next(
+            step for step in image["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        self.assertEqual(upload["if"], "always()")
+        self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/neo-sdk")
         cleanup = next(step for step in image["steps"] if step.get("name") == "Remove the CAPTCHA key files")
         self.assertEqual(cleanup["if"], "always()")
         self.assertIn('rm -rf "$RUNNER_TEMP/neo-sdk-keys"', cleanup["run"])
         push = next(step for step in image["steps"] if step.get("name") == "Push the accepted image")
         self.assertIn('.captchaKeys == ["capsolver", "2captcha"]', push["run"])
 
-    def test_publishing_runs_have_their_own_concurrency_group(self):
+    def test_only_pr_updates_share_a_validation_group_and_publication_is_isolated(self):
         self.assertEqual(
-            self.workflow["concurrency"]["group"],
+            " ".join(self.workflow["concurrency"]["group"].split()),
             "${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'neo-sdk-image-publish' || "
-            "format('neo-sdk-image-{0}', github.ref) }}",
+            "format('neo-sdk-image-{0}', github.event_name == 'pull_request' && github.ref || github.run_id) }}",
         )
         self.assertEqual(
             self.workflow["concurrency"]["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}"
@@ -5149,7 +5219,18 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
 
     def test_nothing_is_pushed_before_every_check_passed(self):
         self.assertEqual(set(self.jobs["image"]["needs"]), {"preflight", "scripts"})
+        self.assertEqual(set(self.jobs["slimviewer-check"]["needs"]), {"preflight", "scripts"})
         self.assertEqual(set(self.jobs["publish"]["needs"]), {"preflight", "image"})
+        self.assertEqual(self.workflow["defaults"]["run"]["shell"], "bash")
+        steps = self.jobs["image"]["steps"]
+        accept = next(step for step in steps if step.get("name") == "Accept the image")
+        push = next(step for step in steps if step.get("name") == "Push the accepted image")
+        self.assertNotIn("if", accept)
+        self.assertLess(steps.index(accept), steps.index(push))
+        for job in self.jobs.values():
+            self.assertNotIn("continue-on-error", job)
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step)
 
     def test_every_registry_step_waits_for_the_publish_decision(self):
         for name, job in self.jobs.items():
@@ -5172,6 +5253,9 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
         self.assertNotIn("latest", re.findall(r"\$IMAGE:([A-Za-z0-9_${}.-]+)", self.text))
 
     def test_builds_and_accepts_each_architecture_natively_and_runs_the_scripts_tests(self):
+        for name in ("image", "slimviewer-check"):
+            self.assertEqual(self.jobs[name]["runs-on"], "${{ matrix.runner }}")
+            self.assertIs(self.jobs[name]["strategy"]["fail-fast"], False)
         matrix = self.jobs["image"]["strategy"]["matrix"]["include"]
         self.assertEqual(
             {(entry["arch"], entry["runner"]) for entry in matrix},
@@ -5182,7 +5266,17 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
         self.assertIn("docker/accept.sh", runs)
         scripts = "\n".join(step.get("run", "") for step in self.jobs["scripts"]["steps"])
         self.assertIn('discover -s supervisor -p "*_test.py"', scripts)
+        self.assertIn('discover -s . -p "*_test.py"', scripts)
         self.assertIn("ruff check", scripts)
+        self.assertNotIn("git diff", scripts)
+
+    def test_slimviewer_tests_the_encoders_on_both_native_runners(self):
+        viewer = self.jobs["slimviewer-check"]
+        self.assertEqual(viewer["strategy"]["matrix"]["runner"], ["ubuntu-24.04", "ubuntu-24.04-arm"])
+        check = next(step for step in viewer["steps"] if "slimviewer-check" in step.get("run", ""))
+        self.assertNotIn("if", check)
+        self.assertEqual(check["working-directory"], "agent/crates/neo-sdk/neo-slimviewer")
+        self.assertEqual(check["run"], "docker buildx build --target slimviewer-check --output type=cacheonly .")
 
 
 if __name__ == "__main__":
