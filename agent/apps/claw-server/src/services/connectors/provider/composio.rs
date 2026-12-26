@@ -1012,6 +1012,25 @@ impl Provider for Composio {
     }
 
     async fn delete(&self, account: &ProviderAccountId) -> Result<(), ProviderError> {
+        let known_ours = self
+            .account_connectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(account);
+        if !known_ours {
+            let _ = self.accounts().await?;
+            let owned = self
+                .account_connectors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(account);
+            if !owned {
+                return Err(ProviderError::RefusedBeforeRun {
+                    kind: RejectKind::NotFound,
+                    message: "account not found for this user".to_string(),
+                });
+            }
+        }
         let req = self.api_request(
             Method::DELETE,
             &["connected_accounts", account.as_str()],

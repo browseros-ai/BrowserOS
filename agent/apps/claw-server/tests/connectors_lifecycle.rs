@@ -4106,3 +4106,138 @@ async fn real_engine_tabs_with_live_embedded_engine_reserves_consent_tab_from_sc
     harness.shutdown().await;
     Ok(())
 }
+
+// =========================================================================
+// 20. `confirm(Continue)` link failure keeps the `Asked` clock alive & ticks events
+// =========================================================================
+
+#[tokio::test]
+async fn confirm_continue_link_failure_preserves_asked_timer_and_announces_fallback()
+-> anyhow::Result<()> {
+    let waits = Waits {
+        asked_timeout: Duration::from_millis(120),
+        authorizing_timeout: Duration::from_secs(10),
+        authorize_poll_interval: Duration::from_millis(15),
+        ..fast_waits()
+    };
+    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), None).await?;
+    h.save_default_key().await?;
+
+    // Case 1: link fails from `Asked` — the bumped sequence must not orphan the `Asked` timer.
+    let waiting = h
+        .connectors
+        .connect(
+            ConnectAsk::ByAgent {
+                connector: "gmail".to_string(),
+                label: "work".to_string(),
+                reason: Some("Read receipts".to_string()),
+                asked_by: Some("Claude Code".to_string()),
+                session: SessionId::new("sess-link-fail-asked"),
+            },
+            Duration::ZERO,
+        )
+        .await?;
+    let ConnectState::Waiting(req) = waiting else {
+        panic!("expected Waiting, got {waiting:?}");
+    };
+    let req_id = RequestId::new(req.id);
+
+    h.synthetic.set_unreachable(true);
+    let err = h
+        .connectors
+        .confirm(
+            &req_id,
+            Confirm::Continue {
+                access: Access::Read,
+                from: Some(FakePersonTabs::DEFAULT_COCKPIT_TAB),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            err,
+            Err(ConnectorError::Refused {
+                kind: Refusal::ProviderUnreachable,
+                ..
+            })
+        ),
+        "expected ProviderUnreachable on failed link, got {err:?}"
+    );
+    h.synthetic.set_unreachable(false);
+
+    // Without touching the request again, the re-armed `Asked` timer must expire it cleanly.
+    let mut events = h.connectors.subscribe_requests();
+    tokio::time::timeout(Duration::from_secs(2), events.changed()).await??;
+    let ov = h.connectors.overview(None).await?;
+    assert!(ov.request.is_none());
+    assert_eq!(
+        ov.ended.as_ref().map(|e| e.status),
+        Some(ConnectorEndedRequestStatus::TimedOut)
+    );
+    h.connectors.cancel(&req_id).await?;
+
+    // Case 2: "Open sign-in again" from `Authorizing` hits link failure — falls back to `Asked`,
+    // announces the phase change immediately, and re-arms a fresh `Asked` timer.
+    h.synthetic.push_link_outcome(SyntheticLinkOutcome::Abandon);
+    let _ = h
+        .connectors
+        .connect(
+            ConnectAsk::ByPerson {
+                connector: "gmail".to_string(),
+                label: "personal".to_string(),
+                access: Access::ReadAndChange,
+                from: Some(FakePersonTabs::DEFAULT_COCKPIT_TAB),
+            },
+            Duration::ZERO,
+        )
+        .await?;
+    let ov_auth = h.connectors.overview(None).await?;
+    let auth_req = ov_auth
+        .request
+        .ok_or_else(|| anyhow::anyhow!("expected authorizing request"))?;
+    assert_eq!(auth_req.status, ConnectorRequestStatus::Authorizing);
+    let auth_req_id = RequestId::new(auth_req.id);
+
+    let mut events2 = h.connectors.subscribe_requests();
+    let version_before = *events2.borrow_and_update();
+    h.synthetic.set_unreachable(true);
+    let err2 = h
+        .connectors
+        .confirm(
+            &auth_req_id,
+            Confirm::Continue {
+                access: Access::ReadAndChange,
+                from: Some(FakePersonTabs::DEFAULT_COCKPIT_TAB),
+            },
+        )
+        .await;
+    assert!(matches!(
+        err2,
+        Err(ConnectorError::Refused {
+            kind: Refusal::ProviderUnreachable,
+            ..
+        })
+    ));
+    h.synthetic.set_unreachable(false);
+
+    let version_after = *events2.borrow_and_update();
+    assert!(
+        version_after > version_before,
+        "falling back from Authorizing to Asked on link failure must tick request events"
+    );
+    let ov_asked = h.connectors.overview(None).await?;
+    assert_eq!(
+        ov_asked.request.as_ref().map(|r| r.status),
+        Some(ConnectorRequestStatus::Asked)
+    );
+
+    // And the fresh `Asked` timer expires it without any further calls.
+    tokio::time::timeout(Duration::from_secs(2), events2.changed()).await??;
+    let ov_done = h.connectors.overview(None).await?;
+    assert!(ov_done.request.is_none());
+    assert_eq!(
+        ov_done.ended.as_ref().map(|e| e.status),
+        Some(ConnectorEndedRequestStatus::TimedOut)
+    );
+    Ok(())
+}

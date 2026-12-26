@@ -1861,3 +1861,109 @@ async fn connectors_with_composio_saves_file_and_handles_redirects_and_25mb_cap(
     }
     Ok(())
 }
+
+// =========================================================================
+// 16. Cross-user isolation on `Composio::delete` and `Connectors::disconnect`
+// =========================================================================
+
+#[tokio::test]
+async fn composio_delete_and_connectors_disconnect_never_delete_another_users_account()
+-> anyhow::Result<()> {
+    let fake = FakeComposio::start().await?;
+    let other_user = "usr_second_person_in_project";
+    let other_account = ProviderAccountId::new("ca_other_users_gmail");
+    fake.add_account(active_account(
+        other_user,
+        other_account.as_str(),
+        "gmail",
+        "other@example.test",
+    ));
+
+    // Direct adapter call: Composio verifies ownership before sending DELETE /connected_accounts/{id}.
+    let adapter = Composio::new(
+        fake.config(),
+        Secret::new(DEFAULT_KEY.to_string()),
+        "usr_first_person_in_project",
+    )?;
+    let direct_err = adapter.delete(&other_account).await;
+    assert!(
+        matches!(
+            direct_err,
+            Err(ProviderError::RefusedBeforeRun {
+                kind: RejectKind::NotFound,
+                ..
+            })
+        ),
+        "expected NotFound for foreign user's account, got {direct_err:?}"
+    );
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.contains(other_account.as_str())),
+        "Composio::delete must never issue HTTP DELETE for another user's account"
+    );
+
+    // Module + Composio integration: even if User B's provider account id is planted into a
+    // local SQLite row, `Connectors::disconnect` sends zero DELETE requests to Composio and
+    // leaves User B's account intact.
+    let temp = tempfile::tempdir()?;
+    let db = Database::open(temp.path().join("connectors-isolation.sqlite")).await?;
+    let connectors = Connectors::new(Deps {
+        db,
+        data_dir: temp.path().to_path_buf(),
+        tabs: Arc::new(claw_server::services::connectors::FakePersonTabs::new()),
+        billing: Billing::default(),
+        rules: RULES,
+        waits: Waits {
+            account_list_ttl: Duration::ZERO,
+            ..Waits::default()
+        },
+        provider_factory: composio_factory(fake.config()),
+        cancel: CancellationToken::new(),
+        env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![temp.path().join("Downloads")]),
+    });
+    connectors
+        .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
+        .await?;
+
+    let planted_id = claw_server::services::connectors::AccountId::generate();
+    connectors
+        .seed_account_for_test(AccountRow {
+            id: planted_id.as_str().to_string(),
+            connector: "gmail".to_string(),
+            label: "work".to_string(),
+            address: Some("other@example.test".to_string()),
+            address_confirmed: true,
+            provider_account_id: other_account.as_str().to_string(),
+            access: AccountAccess::ReadAndChange,
+            state: AccountRowState::Active,
+            needs_sign_in: false,
+            created_ms: 1_764_772_200_000,
+        })
+        .await?;
+
+    fake.clear_requests();
+    let _ = connectors.disconnect(&planted_id).await?;
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.contains(other_account.as_str())),
+        "disconnect on a planted foreign row must never issue HTTP DELETE to Composio"
+    );
+
+    // Verify User B's account is still active and untouched at the provider.
+    let other_adapter = Composio::new(
+        fake.config(),
+        Secret::new(DEFAULT_KEY.to_string()),
+        other_user,
+    )?;
+    let other_accounts = other_adapter.accounts().await?;
+    assert!(
+        other_accounts.iter().any(|acc| acc.id == other_account),
+        "second user's account must remain intact at Composio"
+    );
+    Ok(())
+}

@@ -688,7 +688,7 @@ impl Connectors {
 
         // Atomically claim the transition (extracting any previous tab/account to clean up on
         // Continue-again / Sign-in-again so two links or two consent tabs never coexist).
-        let (connector, effective_access, transition_seq, cleanup) = {
+        let (connector, effective_access, transition_seq, cleanup, transitioned_to_asked) = {
             let mut reg = self.inner.requests.lock().await;
             let Some(ref mut open) = reg.open else {
                 return Err(ConnectorError::refused(
@@ -703,7 +703,7 @@ impl Connectors {
                 ));
             }
 
-            let (effective_access, cleanup) = match &open.phase {
+            let (effective_access, cleanup, transitioned_to_asked) = match &open.phase {
                 RequestPhase::Asked { .. } => {
                     open.access = Some(requested_access);
                     (
@@ -712,6 +712,7 @@ impl Connectors {
                             consent_tab: None,
                             pending_account: None,
                         },
+                        false,
                     )
                 }
                 RequestPhase::Authorizing {
@@ -725,8 +726,9 @@ impl Connectors {
                         pending_account: Some(pending_account_id.clone()),
                     };
                     open.phase = RequestPhase::Asked { paused_by: None };
+                    open.phase_started_at = Instant::now();
                     open.access = Some(kept_access);
-                    (kept_access, cleanup)
+                    (kept_access, cleanup, true)
                 }
                 RequestPhase::ConfirmIdentity {
                     signed_in_provider_id,
@@ -738,14 +740,21 @@ impl Connectors {
                         pending_account: Some(signed_in_provider_id.clone()),
                     };
                     open.phase = RequestPhase::Asked { paused_by: None };
+                    open.phase_started_at = Instant::now();
                     open.access = Some(kept_access);
-                    (kept_access, cleanup)
+                    (kept_access, cleanup, true)
                 }
             };
 
             open.phase_seq += 1;
             let seq = open.phase_seq;
-            (open.connector.clone(), effective_access, seq, cleanup)
+            (
+                open.connector.clone(),
+                effective_access,
+                seq,
+                cleanup,
+                transitioned_to_asked,
+            )
         };
 
         // Clean up any prior consent tab and prior pending/signed-in account before creating
@@ -757,7 +766,7 @@ impl Connectors {
             let _ = built.provider.delete(&old_pending).await;
         }
 
-        let _ = self
+        if let Err(err) = self
             .begin_authorizing(
                 built,
                 request,
@@ -767,7 +776,32 @@ impl Connectors {
                 place,
                 false,
             )
-            .await?;
+            .await
+        {
+            let remaining = {
+                let reg = self.inner.requests.lock().await;
+                reg.open
+                    .as_ref()
+                    .filter(|o| {
+                        o.id == *request
+                            && o.phase_seq == transition_seq
+                            && matches!(o.phase, RequestPhase::Asked { .. })
+                    })
+                    .map(|o| {
+                        self.inner
+                            .waits
+                            .asked_timeout
+                            .saturating_sub(o.phase_started_at.elapsed())
+                    })
+            };
+            if let Some(remaining) = remaining {
+                self.spawn_phase_timer(request.clone(), transition_seq, remaining);
+                if transitioned_to_asked {
+                    self.announce_request_change();
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 

@@ -1343,6 +1343,14 @@ impl Connectors {
         row: &AccountRow,
     ) -> bool {
         let provider_id = ProviderAccountId::new(row.provider_account_id.clone());
+        let owned = match self.fetch_provider_accounts(provider, true).await {
+            Ok(fresh) => fresh.iter().any(|acc| acc.id == provider_id),
+            Err(_) => return false,
+        };
+        if !owned {
+            let _ = self.inner.db.delete_account(&row.id).await;
+            return true;
+        }
         match provider.delete(&provider_id).await {
             Ok(())
             | Err(ProviderError::RefusedBeforeRun {

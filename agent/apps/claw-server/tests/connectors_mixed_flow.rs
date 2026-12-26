@@ -2117,6 +2117,45 @@ async fn second_synthetic_user_same_label_is_unreachable_from_scripts_and_routes
             "{method} {path} must reject foreign provider id"
         );
     }
+
+    // Route attempts targeting the planted local row id also cannot change access, read address,
+    // or send a provider DELETE for the second user's account.
+    synthetic.clear_requests();
+    let patch_access = harness
+        .http
+        .patch(api_url(
+            &harness,
+            &format!("/api/v1/connectors/accounts/{}", foreign_local_id.as_str()),
+        )?)
+        .header("origin", COCKPIT_ORIGIN)
+        .json(&json!({ "access": "read" }))
+        .send()
+        .await?;
+    assert_eq!(patch_access.status(), StatusCode::NOT_FOUND);
+
+    let check_addr = harness
+        .http
+        .post(api_url(
+            &harness,
+            &format!(
+                "/api/v1/connectors/accounts/{}/address",
+                foreign_local_id.as_str()
+            ),
+        )?)
+        .header("origin", COCKPIT_ORIGIN)
+        .send()
+        .await?;
+    assert_eq!(check_addr.status(), StatusCode::NOT_FOUND);
+
+    let (del_status, _) = route_disconnect(&harness, foreign_local_id.as_str()).await?;
+    assert_eq!(del_status, StatusCode::OK);
+    assert!(
+        !synthetic
+            .requests()
+            .iter()
+            .any(|r| matches!(r, RecordedRequest::Delete { .. })),
+        "disconnecting a planted foreign row must never issue a provider delete"
+    );
     assert!(
         synthetic.has_account(&other_prov_id),
         "second user's account must remain untouched at the provider"
