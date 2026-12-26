@@ -125,6 +125,34 @@ export const playwrightRunCases: ContractCase[] = [
     },
   },
   {
+    name: 'playwright run: timeout retryability follows form submission',
+    async run(ctx) {
+      // Keep navigation out of both measured runs. It is itself a write.
+      await runValue(
+        ctx,
+        `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))}); return page.tabId`,
+      )
+      const submit = "await page.locator('#name').press('Enter')"
+      const wait = 'await new Promise(() => {})'
+      const result = "return await page.locator('#result').innerText()"
+      for (const [code, effects, retryable, receipt] of [
+        [`${wait}; ${submit}`, 'none', true, /^no submission$/],
+        [`${submit}; ${wait}`, 'done', false, /^submitted /],
+      ] as const) {
+        const reply = await ctx.mcp.callTool('run', { code, timeout: 3000 })
+        expectError(reply)
+        const error = { code: 'run_timeout', retryable }
+        expect(reply).toMatchObject({
+          structuredContent: { error },
+          _meta: {
+            'com.browseros.neo/run': { status: 'timeout', effects, error },
+          },
+        })
+        expect(await runValue(ctx, result)).toMatch(receipt)
+      }
+    },
+  },
+  {
     name: 'playwright run: context.newPage opens distinct readable tabs',
     smoke: true,
     async run(ctx) {
