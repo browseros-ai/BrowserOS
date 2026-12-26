@@ -212,16 +212,54 @@ class TestMatrixWorkflowTest(unittest.TestCase):
             '<testsuites tests="1" failures="0"/>',
             '<testsuites tests="0" failures="0" errors="1"/>',
             '<testsuites tests="0" failures="0"><testcase><failure/></testcase></testsuites>',
+            '<testsuites><testsuite tests="1"/><testcase><failure/></testcase></testsuites>',
+            '<testsuite tests="1"><failure/></testsuite>',
             "<testsuite/>",
             '<testsuite tests="bad"/>',
             '<testsuite tests="-1"/>',
             '<testsuite tests="1" failures="2"/>',
             '<testsuites failures="1"><testsuite tests="1" failures="0"/></testsuites>',
-            '<testsuite tests="1"><testcase><error/></testcase></testsuite>',
+            '<testsuite tests="1" errors="0"><testcase><error/></testcase></testsuite>',
+            '<testsuite tests="1" skipped="0"><testcase><skipped/></testcase></testsuite>',
+            '<testsuite tests="1"><testcase><failure/><skipped/></testcase></testsuite>',
+            '<testsuite tests="1"><testsuite tests="1"/><testcase/></testsuite>',
+            '<testsuite tests="1" skipped="1"><testcase/></testsuite>',
+            '<testsuites tests="1" failures="0"><testsuite tests="1" failures="0">'
+            '<testsuite tests="1" failures="1"/></testsuite></testsuites>',
         ):
             with self.subTest(xml=xml):
                 body = self.comment(needs(), {"agent": xml}, passes=False)
                 self.assertIn("Invalid report", body)
+
+    def test_descendant_failures_and_errors_cannot_be_reported_as_passes(self):
+        for report in (
+            '<testsuite tests="1"><testsuite tests="1" failures="1"/></testsuite>',
+            '<testsuite tests="1"><testcase><error/></testcase></testsuite>',
+        ):
+            with self.subTest(report=report):
+                body = self.comment(needs(), {"agent": report}, passes=False)
+                self.assertIn("agent` | :x: Failed | 0 | 1 | 0", body)
+
+    def test_explicit_skip_without_a_suite_count(self):
+        report = '<testsuite tests="1"><testcase name="only"><skipped/></testcase></testsuite>'
+        body = self.comment(needs(), {"agent": report}, passes=True)
+        self.assertIn("agent` | Executed | 0 | 0 | 1", body)
+        self.assertNotIn("suites passed", body)
+
+    def test_mixed_direct_cases_and_nested_outcomes_are_counted_once(self):
+        report = """<testsuites tests="4" skipped="2" errors="1">
+          <testsuite tests="4" skipped="2">
+            <testcase name="ok"/>
+            <testcase name="direct"><skipped/></testcase>
+            <testsuite tests="2" errors="1">
+              <testcase name="broken"><error/></testcase>
+              <testsuite tests="1" skipped="1"><testcase><skipped/></testcase></testsuite>
+            </testsuite>
+          </testsuite>
+        </testsuites>"""
+        body = self.comment(needs(), {"agent": report}, passes=False)
+        self.assertIn("agent` | :x: Failed | 1 | 1 | 2", body)
+        self.assertEqual(body.count("`broken`"), 1)
 
     def test_failure_details_and_nested_bun_counts(self):
         report = """<testsuites tests="2" failures="1">

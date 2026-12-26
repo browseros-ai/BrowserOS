@@ -378,31 +378,48 @@ jobs:
         shell: python
         run: |
           import json, os, xml.etree.ElementTree as ET
+          from collections import Counter
           from pathlib import Path
+
+          outcomes = {"failures": "failure", "errors": "error", "skipped": "skipped"}
+
+          def suite_counts(suite):
+              # Bun's suite totals include nested describe blocks. Combine direct
+              # cases and child totals once, then check the parent's claims.
+              if any(child.tag == "testsuites" or child.tag in outcomes.values() for child in suite):
+                  raise ValueError("misplaced JUnit result")
+              observed = Counter()
+              for child in suite.findall("testsuite"):
+                  observed.update(suite_counts(child))
+              for case in suite.findall("testcase"):
+                  observed["tests"] += 1
+                  marks = [key for key, tag in outcomes.items() if case.find(tag) is not None]
+                  if len(marks) > 1:
+                      raise ValueError("conflicting testcase outcomes")
+                  observed.update(marks)
+
+              counts = {"tests": int(suite.attrib["tests"])}
+              for key in outcomes:
+                  counts[key] = int(suite.get(key, observed[key]))
+              # Aggregate-only results must fit in the tests lacking case details.
+              remaining = {key: count - observed[key] for key, count in counts.items()}
+              if min(remaining.values()) < 0 or sum(remaining[k] for k in outcomes) > remaining["tests"]:
+                  raise ValueError("inconsistent JUnit suite counts")
+              return counts
 
           def read_report(path):
               root = ET.parse(path).getroot()
-              suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+              suites = list(root) if root.tag == "testsuites" else [root]
               if any(s.tag != "testsuite" for s in suites):
                   raise ValueError("invalid JUnit root")
               # run-bun-test.ts emits only the wrapper when it finds no test files.
-              if not suites and (len(root) or root.get("tests") != "0" or root.get("failures") != "0"):
+              if not suites and (root.get("tests") != "0" or root.get("failures") != "0"):
                   raise ValueError("missing JUnit suites")
 
-              # Bun nests describe blocks. Only sum the outermost suites.
-              total = failures = errors = skipped = 0
+              totals = Counter()
               for suite in suites:
-                  counts = [int(suite.attrib["tests"])] + [
-                      int(suite.get(key, "0")) for key in ("failures", "errors", "skipped")
-                  ]
-                  if min(counts) < 0 or sum(counts[1:]) > counts[0]:
-                      raise ValueError("invalid JUnit counts")
-                  total += counts[0]
-                  failures += counts[1]
-                  errors += counts[2]
-                  skipped += counts[3]
-              totals = dict(tests=total, failures=failures, errors=errors, skipped=skipped)
-              if any(int(root.get(key, value)) != value for key, value in totals.items()):
+                  totals.update(suite_counts(suite))
+              if any(int(root.get(k, totals[k])) != totals[k] for k in ("tests", *outcomes)):
                   raise ValueError("inconsistent JUnit totals")
               cases = []
               for case in root.iter("testcase"):
@@ -411,9 +428,7 @@ jobs:
                       if case.get("classname"):
                           label = f"{case.get('classname')} > {label}"
                       cases.append(" ".join(label.split()).replace("`", "'")[:500])
-              if len(cases) > failures + errors:
-                  raise ValueError("unreported failures")
-              return total, failures + errors, skipped, cases
+              return totals["tests"], totals["failures"] + totals["errors"], totals["skipped"], cases
 
           selection = json.loads(os.environ["SELECTION"] or "null")
           selected = selection["selected"] if selection else []
@@ -421,6 +436,7 @@ jobs:
           rows = []
           failed_cases = []
           bad_reports = False
+          all_skipped = True
           for name in selection["all"] if selection else []:
               if name in deferred:
                   rows.append(f"| `{name}` | Deferred to main | — | — | — |")
@@ -436,6 +452,7 @@ jobs:
                   bad_reports = True
                   continue
               bad_reports |= failed > 0
+              all_skipped &= skipped == total and total > 0
               failed_cases.extend((name, label) for label in cases)
               outcome = "Executed" if total else "Executed (no counts)"
               if failed:
@@ -448,6 +465,8 @@ jobs:
               header = ":x: Suite discovery failed or returned invalid outputs"
           elif os.environ["STATUS"] != "success" or bad_reports:
               header = f":x: Tests failed or reports incomplete (matrix: {os.environ['MATRIX_RESULT']})"
+          elif selected and all_skipped:
+              header = "All selected tests were skipped"
           elif selected:
               header = ":white_check_mark: Selected PR suites passed"
           elif deferred:
