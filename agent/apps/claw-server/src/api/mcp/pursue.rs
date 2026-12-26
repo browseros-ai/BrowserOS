@@ -276,15 +276,9 @@ impl PageDriver {
 
     async fn travel(&self, journey: &Journey) -> Result<(), ActError> {
         match journey {
-            Journey::To(destination) => {
-                if url_scheme::refused_page_kind(&destination.url).is_some() {
-                    return Err(ActError::NotSent("the page URL is not allowed"));
-                }
-                if let Some(scheme) = url_scheme::url_scheme(&destination.url)
-                    && !matches!(scheme.as_str(), "http" | "https")
-                {
-                    return Err(ActError::NotSent("only http(s) URLs are allowed"));
-                }
+            Journey::To(_) => {
+                // `NAVIGATE` runs `guards::navigate_scheme` before dispatch, rejecting
+                // cockpit/new-tab, `file:`, `data:`, `javascript:`, and other non-http(s) URLs.
             }
             Journey::Back => {
                 #[derive(Deserialize)]
@@ -295,6 +289,7 @@ impl PageDriver {
                 }
                 #[derive(Deserialize)]
                 struct HistoryEntry {
+                    #[serde(default)]
                     url: String,
                 }
                 let raw = self

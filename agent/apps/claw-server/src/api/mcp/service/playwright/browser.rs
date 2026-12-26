@@ -157,7 +157,10 @@ impl BrowserAction {
             }
             Self::OpenWindow => {
                 decode_no_args(input)?;
-                ("Browser.createWindow", json!({}))
+                // Open the new window on `about:blank` rather than Chromium's default
+                // `chrome://newtab/` so scripts neither spawn a cockpit document nor receive an
+                // unusable initial tab.
+                ("Browser.createWindow", json!({ "url": "about:blank" }))
             }
             Self::ListProfiles => {
                 decode_no_args(input)?;
