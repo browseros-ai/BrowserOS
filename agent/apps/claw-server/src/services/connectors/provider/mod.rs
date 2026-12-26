@@ -5,6 +5,7 @@
 //! user identity at construction time, so replacing the own-key adapter with a hosted
 //! broker later changes nothing above this seam.
 
+pub mod composio;
 pub mod synthetic;
 
 use super::{
@@ -148,15 +149,18 @@ pub const SYNTHETIC_ENV: &str = "CLAW_CONNECTORS_SYNTHETIC";
 pub const SYNTHETIC_DEFAULT_KEY: &str = "synthetic";
 
 /// Builds the default provider factory: returns the in-memory `Synthetic` adapter (accepting
-/// the key `"synthetic"`) when `synthetic_enabled` is true in a debug build, and `None`
-/// otherwise until the Composio adapter is wired in ticket 07.
+/// the key `"synthetic"`) when `synthetic_enabled` is true in a debug build, and the real
+/// [`composio::Composio`] adapter targeting Composio REST v3.1 otherwise.
 #[must_use]
 pub fn default_provider_factory(synthetic_enabled: bool) -> ProviderFactory {
     if cfg!(debug_assertions) && synthetic_enabled {
         let world = synthetic::Synthetic::with_default_fixture();
         return world.factory();
     }
-    Arc::new(|_key, _user_id| None)
+    match composio::ComposioConfig::production() {
+        Some(config) => composio::composio_factory(config),
+        None => Arc::new(|_key, _user_id| None),
+    }
 }
 
 /// Builds the default provider factory by reading `CLAW_CONNECTORS_SYNTHETIC=1` in debug builds.
