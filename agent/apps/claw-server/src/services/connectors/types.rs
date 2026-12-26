@@ -9,7 +9,10 @@ use crate::{db::connectors::AccountAccess, ids::SessionId};
 use browseros_core::TabId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Arc, Mutex as StdMutex},
+};
 use ulid::Ulid;
 
 /// Canonical overview returned by `Connectors::overview` and every cockpit mutation route.
@@ -452,5 +455,76 @@ impl ConnectorError {
         Self::Unanswered {
             message: message.into(),
         }
+    }
+}
+
+/// Allow-listed metadata captured progressively during [`super::Connectors::call_with_audit`].
+///
+/// Only catalog words (`connector`, `connector_name`, `action`, `action_title`), validated local
+/// labels, the three-way [`ActionClass`], and whether `before_send` already ran are ever recorded
+/// here—never inputs, results, addresses, keys, or provider ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallAuditSnapshot {
+    pub connector: Option<String>,
+    pub connector_name: Option<String>,
+    pub action: Option<String>,
+    pub action_title: Option<String>,
+    pub label: Option<String>,
+    pub class: Option<ActionClass>,
+    pub marked_sent: bool,
+}
+
+/// Thread-safe handle shared between the `run` host and `Connectors::call_with_audit` so audit
+/// metadata remains accurate on errors and on synchronous SDK timeout drops.
+#[derive(Debug, Clone, Default)]
+pub struct CallAuditTracker {
+    inner: Arc<StdMutex<CallAuditSnapshot>>,
+}
+
+impl CallAuditTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> CallAuditSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set_action(
+        &self,
+        connector: String,
+        connector_name: String,
+        action: String,
+        action_title: Option<String>,
+        class: ActionClass,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.connector = Some(connector);
+        guard.connector_name = Some(connector_name);
+        guard.action = Some(action);
+        guard.action_title = action_title;
+        guard.class = Some(class);
+    }
+
+    pub(super) fn set_label(&self, label: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .label = Some(label);
+    }
+
+    pub(super) fn mark_sent(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .marked_sent = true;
     }
 }

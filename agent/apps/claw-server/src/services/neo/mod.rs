@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
-pub(crate) use operation::OperationName;
+pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;
 pub use session_tasks::TaskKey;
@@ -523,6 +523,17 @@ impl NeoEngine {
                 }
                 Err(error) => tracing::warn!(%error, "SDK run metadata projection skipped"),
             }
+        }
+        Vec::new()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub async fn trace_operations_for_test(&self, run_id: &str) -> Vec<neo_trace::OperationRow> {
+        if let Some(sdk) = self.inner.sdk.get()
+            && let Ok(id) = run_id.parse()
+            && let Ok(rows) = sdk.operations(id).await
+        {
+            return rows;
         }
         Vec::new()
     }

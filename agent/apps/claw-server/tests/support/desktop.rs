@@ -54,7 +54,7 @@ pub(super) struct SyntheticTab {
     target_id: String,
     pub(super) window_id: i64,
     pub(super) group_id: Option<String>,
-    url: String,
+    pub(super) url: String,
     title: String,
     is_active: bool,
     pub(super) is_hidden: bool,
@@ -1533,6 +1533,11 @@ pub(super) struct DesktopOptions<'a> {
     pub(super) version: &'a str,
     pub(super) session_complete_idle: Duration,
     pub(super) decisions_url: Option<url::Url>,
+    pub(super) connectors: Option<(
+        claw_server::services::connectors::ProviderFactory,
+        claw_server::services::connectors::Waits,
+        claw_server::services::connectors::PlanRules,
+    )>,
 }
 
 impl Default for DesktopOptions<'_> {
@@ -1541,6 +1546,7 @@ impl Default for DesktopOptions<'_> {
             version: "0.54.0.2",
             session_complete_idle: Duration::from_secs(300),
             decisions_url: None,
+            connectors: None,
         }
     }
 }
@@ -1606,7 +1612,15 @@ impl DesktopHarness {
             behavior: Behavior::default(),
             behavior_ignored: Vec::new(),
         };
-        Self::start_server(cdp, dir, Arc::new(config), ultrafast, options.decisions_url).await
+        Self::start_server(
+            cdp,
+            dir,
+            Arc::new(config),
+            ultrafast,
+            options.decisions_url,
+            options.connectors,
+        )
+        .await
     }
 
     /// Recreate both server connections without replacing the browser or its tabs.
@@ -1616,7 +1630,7 @@ impl DesktopHarness {
         let config = self.state.config.clone();
         let ultrafast = self.state.ultrafast.is_on();
         drop(self.state);
-        Self::start_server(self.cdp, self.dir, config, ultrafast, None).await
+        Self::start_server(self.cdp, self.dir, config, ultrafast, None, None).await
     }
 
     async fn start_server(
@@ -1625,9 +1639,26 @@ impl DesktopHarness {
         config: Arc<Config>,
         ultrafast: bool,
         decisions_url: Option<url::Url>,
+        connectors: Option<(
+            claw_server::services::connectors::ProviderFactory,
+            claw_server::services::connectors::Waits,
+            claw_server::services::connectors::PlanRules,
+        )>,
     ) -> anyhow::Result<Self> {
         let config_path = dir.path().join("claw-config.json");
-        let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
+        let mut state = if let Some((factory, waits, rules)) = connectors {
+            AppState::new_with_test_connectors(
+                config,
+                dir.path().join("home"),
+                None,
+                factory,
+                waits,
+                rules,
+            )
+            .await?
+        } else {
+            AppState::new_with_home(config, dir.path().join("home")).await?
+        };
         if let Some(url) = decisions_url {
             state.decisions = Arc::new(Decisions::new(Some(url)));
         }

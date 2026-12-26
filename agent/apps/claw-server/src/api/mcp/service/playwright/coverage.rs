@@ -78,6 +78,13 @@ mod tests {
     #[test]
     fn retired_host_tools_point_to_their_registered_methods() {
         for method in crate::services::neo::methods::METHODS {
+            if matches!(
+                method.handler,
+                crate::services::neo::methods::Handler::Connector(_)
+            ) {
+                // Connector methods were added directly on `run` and have no retired MCP tool.
+                continue;
+            }
             let hint = refusal(method.tool, None);
             assert!(hint.contains(&format!("{}(", method.name)), "{hint}");
         }

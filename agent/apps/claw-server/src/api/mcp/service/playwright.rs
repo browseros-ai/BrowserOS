@@ -3,6 +3,7 @@
 mod after_run;
 mod before_run;
 mod browser;
+mod connectors;
 mod coverage;
 mod dialect;
 mod events;
@@ -92,21 +93,27 @@ pub(super) fn watch_run(state: &AppState, peer: Peer<RoleServer>) {
     });
 }
 
-/// Advertise definition changes on both MCP transports. Readiness changes alone need no notice.
+/// Advertise definition changes on every MCP transport. Readiness changes alone need no notice.
 pub(super) struct RunDefinition {
     engine: NeoEngine,
     state: watch::Receiver<EngineState>,
     tool: RunTool,
     help: watch::Receiver<HumanHelp>,
+    connectors: watch::Receiver<bool>,
+    connectors_on: bool,
 }
 
 impl RunDefinition {
     pub(super) fn watch(state: &AppState) -> Self {
+        let connectors = state.connectors.watch_configured();
+        let connectors_on = *connectors.borrow();
         Self {
             engine: state.neo.clone(),
             state: state.neo.watch(),
             tool: state.neo.tool_snapshot(),
             help: state.agent_settings.watch_human_help(),
+            connectors,
+            connectors_on,
         }
     }
 
@@ -114,6 +121,15 @@ impl RunDefinition {
         loop {
             tokio::select! {
                 changed = self.help.changed() => return changed,
+                changed = self.connectors.changed() => {
+                    changed?;
+                    let current = *self.connectors.borrow();
+                    if current != self.connectors_on {
+                        self.connectors_on = current;
+                        return Ok(());
+                    }
+                    continue;
+                }
                 changed = self.state.changed() => changed?,
             }
             let current = self.engine.tool_snapshot();

@@ -15,7 +15,8 @@ use crate::{
         capture::{CaptureHub, CdpPortTransport, LiveSessionTabs},
         cockpit::{CockpitQuery, SessionVisualService, TabActivityRecord, TabActivityService},
         connectors::{
-            Connectors, Deps as ConnectorDeps, EngineTabs, RULES as CONNECTOR_RULES,
+            Connectors, Deps as ConnectorDeps, EngineTabs, PlanRules as ConnectorPlanRules,
+            ProviderFactory as ConnectorProviderFactory, RULES as CONNECTOR_RULES,
             Waits as ConnectorWaits, default_provider_factory_from_env,
         },
         harness::HarnessService,
@@ -234,6 +235,50 @@ impl AppState {
         home_dir: PathBuf,
         billing_config: Option<crate::services::billing::BillingConfig>,
     ) -> AppResult<Self> {
+        Self::new_inner(
+            config,
+            home_dir,
+            billing_config,
+            default_provider_factory_from_env(),
+            ConnectorWaits::default(),
+            CONNECTOR_RULES,
+            ConnectorDeps::env_key_from_process(),
+        )
+        .await
+    }
+
+    /// Test-only constructor injecting a custom connectors provider factory, waits, and plan rules
+    /// while preserving identical `EngineTabs`, SQLite database, and composed stop hooks.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn new_with_test_connectors(
+        config: Arc<Config>,
+        home_dir: PathBuf,
+        billing_config: Option<crate::services::billing::BillingConfig>,
+        provider_factory: ConnectorProviderFactory,
+        waits: ConnectorWaits,
+        rules: ConnectorPlanRules,
+    ) -> AppResult<Self> {
+        Self::new_inner(
+            config,
+            home_dir,
+            billing_config,
+            provider_factory,
+            waits,
+            rules,
+            None,
+        )
+        .await
+    }
+
+    async fn new_inner(
+        config: Arc<Config>,
+        home_dir: PathBuf,
+        billing_config: Option<crate::services::billing::BillingConfig>,
+        connector_factory: ConnectorProviderFactory,
+        connector_waits: ConnectorWaits,
+        connector_rules: ConnectorPlanRules,
+        connector_env_key: Option<crate::services::billing::Secret>,
+    ) -> AppResult<Self> {
         tokio::fs::create_dir_all(&config.browserclaw_dir).await?;
         let store = JsonStore::new(config.browserclaw_dir.clone());
         let targets = TargetBindings::load(store.clone()).await?;
@@ -413,11 +458,11 @@ impl AppState {
             data_dir: config.browserclaw_dir.clone(),
             tabs: connector_tabs,
             billing: (*billing).clone(),
-            rules: CONNECTOR_RULES,
-            waits: ConnectorWaits::default(),
-            provider_factory: default_provider_factory_from_env(),
+            rules: connector_rules,
+            waits: connector_waits,
+            provider_factory: connector_factory,
             cancel: shutdown.child_token(),
-            env_key: ConnectorDeps::env_key_from_process(),
+            env_key: connector_env_key,
         }));
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
         let takeovers = register_takeovers(&sessions, help.clone(), connectors.clone());

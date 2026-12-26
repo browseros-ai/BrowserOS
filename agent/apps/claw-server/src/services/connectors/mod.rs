@@ -32,9 +32,10 @@ pub use tabs::{
 };
 pub use types::{
     Access, AccountId, AccountStatus, AccountSummary, AccountView, ActionClass, ActionEffect,
-    ActionHints, ActionSummary, Call, Called, Confirm, ConnectAsk, ConnectState, ConnectorError,
-    Found, KeySource, NeedsAccountReason, Overview, ProviderAccountId, Refusal, RejectKind,
-    RequestId, RequestView, Search, SendRefused, SetupStatus,
+    ActionHints, ActionSummary, Call, CallAuditSnapshot, CallAuditTracker, Called, Confirm,
+    ConnectAsk, ConnectState, ConnectorError, Found, KeySource, NeedsAccountReason, Overview,
+    ProviderAccountId, Refusal, RejectKind, RequestId, RequestView, Search, SendRefused,
+    SetupStatus,
 };
 
 use crate::{
@@ -128,6 +129,8 @@ pub struct Waits {
     pub remove_retry_interval: Duration,
     /// Cooldown before idle `overview(None)` re-probes an unreachable provider.
     pub overview_unreachable_cooldown: Duration,
+    /// Per-call wait chunk for `neo.connectAccount` before returning `waiting` (design 4: 75 s).
+    pub connect_wait_chunk: Duration,
     /// Whether to run the automatic post-sign-in `IDENTITY_READS` read (defaults to [`AUTO_ADDRESS_READ_ON_SIGN_IN`]).
     pub auto_address_read: bool,
 }
@@ -149,6 +152,7 @@ impl Default for Waits {
             authorize_poll_interval: Duration::from_secs(1),
             remove_retry_interval: Duration::from_secs(5),
             overview_unreachable_cooldown: Duration::from_secs(60),
+            connect_wait_chunk: Duration::from_secs(75),
             auto_address_read: AUTO_ADDRESS_READ_ON_SIGN_IN,
         }
     }
@@ -362,6 +366,29 @@ impl Connectors {
     #[must_use]
     pub fn watch_configured(&self) -> watch::Receiver<bool> {
         self.inner.configured_tx.subscribe()
+    }
+
+    /// Per-call wait chunk used by `neo.connectAccount` before returning `waiting` (75 s by default).
+    #[must_use]
+    pub fn connect_wait_chunk(&self) -> Duration {
+        self.inner.waits.connect_wait_chunk
+    }
+
+    /// Resolves a connector's canonical slug and display name from local catalog metadata or
+    /// the featured connector list without issuing any provider request. Returns `None` for
+    /// unknown strings so untrusted script input is never echoed into audit rows.
+    pub async fn connector_display_name(&self, connector: &str) -> Option<(String, String)> {
+        let key = connector.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        {
+            let state = self.inner.state.lock().await;
+            if let Some(info) = state.catalog_by_id.get(&key) {
+                return Some((info.id.clone(), info.name.clone()));
+            }
+        }
+        reviewed::featured_connector_name(&key).map(|name| (key, name.to_string()))
     }
 
     /// Watch channel whose counter increments whenever a connect request opens, changes, or ends.
@@ -1404,11 +1431,37 @@ impl Connectors {
     /// Executes one connector action as the named local account label (design 5, 7.1, 7.2, 7.3, 7.8).
     ///
     /// Enforces fixed invariant order:
-    /// configured check -> plan (`UseConnectors`) -> meta/held refusal -> resolve action ->
-    /// classify -> plan (`Change`) -> resolve account & access -> shallow input check ->
-    /// `Provider::prepare` -> duplicate guard (changes only) -> `before_send` (non-reviewed) ->
-    /// single `Provider::run` -> settle.
+    /// configured check -> plan (`UseConnectors`) -> meta/held refusal -> required account check ->
+    /// resolve action -> classify -> plan (`Change`) -> resolve account & access -> shallow input
+    /// check -> `Provider::prepare` -> duplicate guard (changes only) -> `before_send`
+    /// (non-reviewed) -> single `Provider::run` -> settle.
     pub async fn call<F>(&self, call: Call, before_send: F) -> Result<Called, ConnectorError>
+    where
+        F: FnOnce() -> Result<(), SendRefused> + Send,
+    {
+        self.call_inner(call, None, before_send).await
+    }
+
+    /// Executes one connector action while updating `audit` as action metadata, class, validated
+    /// label, and send state become known (used by the `run` host for design section 11 rows).
+    pub async fn call_with_audit<F>(
+        &self,
+        call: Call,
+        audit: &CallAuditTracker,
+        before_send: F,
+    ) -> Result<Called, ConnectorError>
+    where
+        F: FnOnce() -> Result<(), SendRefused> + Send,
+    {
+        self.call_inner(call, Some(audit), before_send).await
+    }
+
+    async fn call_inner<F>(
+        &self,
+        call: Call,
+        audit: Option<&CallAuditTracker>,
+        before_send: F,
+    ) -> Result<Called, ConnectorError>
     where
         F: FnOnce() -> Result<(), SendRefused> + Send,
     {
@@ -1443,13 +1496,31 @@ impl Connectors {
             ));
         }
 
-        // 4. Validate optional explicit idempotency key early if blank.
+        // 4. Validate optional explicit idempotency key and required `account` label locally
+        //    before any provider request so a call omitting `account` records zero provider traffic.
         if let Some(ref key) = call.key
             && key.trim().is_empty()
         {
             return Err(ConnectorError::refused(
                 Refusal::InvalidInput,
                 "key must not be empty when provided",
+            ));
+        }
+
+        let label = call.account.trim();
+        if label.is_empty() {
+            let active_rows =
+                self.inner.db.list_active_accounts().await.map_err(|err| {
+                    ConnectorError::refused(Refusal::PrepareFailed, err.to_string())
+                })?;
+            let inferred_connector = self
+                .infer_connector_locally(action_name, &active_rows)
+                .await;
+            let labels = format_active_label_list(&active_rows, inferred_connector.as_deref());
+            let target = inferred_connector.as_deref().unwrap_or(action_name);
+            return Err(ConnectorError::refused(
+                Refusal::InvalidInput,
+                format!("account is required for {target}; available labels: {labels}"),
             ));
         }
 
@@ -1478,6 +1549,21 @@ impl Connectors {
 
         // 6. Classify action into ReviewedRead, UnreviewedRead, or Change.
         let class = reviewed::classify_action(&spec.action, &spec.hints);
+        if let Some(tracker) = audit {
+            let connector_name = self
+                .connector_display_name(&spec.connector)
+                .await
+                .map(|(_, name)| name)
+                .unwrap_or_else(|| spec.connector.clone());
+            let action_title = (!spec.title.trim().is_empty()).then(|| spec.title.clone());
+            tracker.set_action(
+                spec.connector.clone(),
+                connector_name,
+                spec.action.clone(),
+                action_title,
+                class,
+            );
+        }
 
         // 7. Plan check for Change effect BEFORE touching any account row.
         if class != ActionClass::ReviewedRead {
@@ -1495,21 +1581,15 @@ impl Connectors {
         let connector_summaries =
             build_account_summaries(&active_rows, &provider_accounts, Some(&spec.connector));
 
-        let label = call.account.trim();
-        if label.is_empty() {
-            let labels = format_label_list(&connector_summaries);
-            return Err(ConnectorError::refused(
-                Refusal::InvalidInput,
-                format!(
-                    "account is required for {}; available labels: {labels}",
-                    spec.connector
-                ),
-            ));
-        }
-
         let target_row = active_rows
             .iter()
             .find(|row| row.connector.eq_ignore_ascii_case(&spec.connector) && row.label == label);
+
+        if let Some(tracker) = audit
+            && (target_row.is_some() || validate::validate_label(label).is_ok())
+        {
+            tracker.set_label(label.to_string());
+        }
 
         let Some(target_row) = target_row else {
             return Ok(Called::NeedsAccount {
@@ -1597,6 +1677,9 @@ impl Connectors {
                 if let Err(refused) = before_send() {
                     return Err(ConnectorError::refused(Refusal::SendRefused, refused.0));
                 }
+                if let Some(tracker) = audit {
+                    tracker.mark_sent();
+                }
                 self.dispatch_read_or_unreviewed(
                     &provider,
                     &spec,
@@ -1614,11 +1697,50 @@ impl Connectors {
                     &target_account_id,
                     &target_provider_id,
                     &call,
+                    audit,
                     before_send,
                 )
                 .await
             }
         }
+    }
+
+    /// Infers a connector slug strictly from local state (action cache, reviewed list, featured
+    /// slug prefixes, or active local rows) without issuing any provider request.
+    async fn infer_connector_locally(
+        &self,
+        action_name: &str,
+        active_rows: &[AccountRow],
+    ) -> Option<String> {
+        let upper = action_name.to_ascii_uppercase();
+        {
+            let state = self.inner.state.lock().await;
+            if let Some((spec, _)) = state.action_cache.get(&upper) {
+                return Some(spec.connector.clone());
+            }
+        }
+        if let Some(entry) = reviewed::find_reviewed_read(action_name) {
+            return Some(entry.connector.to_string());
+        }
+        let lower = action_name.to_ascii_lowercase();
+        for &featured in reviewed::FEATURED_CONNECTORS {
+            if lower
+                .strip_prefix(featured)
+                .is_some_and(|rest| rest.starts_with('_'))
+            {
+                return Some(featured.to_string());
+            }
+        }
+        for row in active_rows {
+            let slug = row.connector.to_ascii_lowercase();
+            if lower
+                .strip_prefix(slug.as_str())
+                .is_some_and(|rest| rest.starts_with('_'))
+            {
+                return Some(row.connector.clone());
+            }
+        }
+        None
     }
 
     async fn dispatch_read_or_unreviewed(
@@ -1711,6 +1833,7 @@ impl Connectors {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_change<F>(
         &self,
         provider: &Arc<dyn Provider>,
@@ -1718,6 +1841,7 @@ impl Connectors {
         account_id: &AccountId,
         provider_account_id: &ProviderAccountId,
         call: &Call,
+        audit: Option<&CallAuditTracker>,
         before_send: F,
     ) -> Result<Called, ConnectorError>
     where
@@ -1808,6 +1932,9 @@ impl Connectors {
         // Point of no return: the send mark is set; if this future is dropped while
         // `provider.run` is awaited, `ChangeDropGuard` settles the row `unknown` at once.
         drop_guard.sent = true;
+        if let Some(tracker) = audit {
+            tracker.mark_sent();
+        }
 
         let run_result = tokio::time::timeout(
             self.inner.waits.run_timeout,
@@ -2317,7 +2444,7 @@ pub(super) fn account_view_from_row(row: &AccountRow, status: AccountStatus) -> 
     }
 }
 
-pub(super) fn format_epoch_ms_iso8601(ms: i64) -> String {
+pub fn format_epoch_ms_iso8601(ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ms)
         .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
         .to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -2386,15 +2513,19 @@ fn build_account_summaries(
         .collect()
 }
 
-fn format_label_list(accounts: &[AccountSummary]) -> String {
-    if accounts.is_empty() {
+fn format_active_label_list(active_rows: &[AccountRow], connector_filter: Option<&str>) -> String {
+    let labels: Vec<&str> = active_rows
+        .iter()
+        .filter(|row| row.state == AccountRowState::Active)
+        .filter(|row| {
+            connector_filter.is_none_or(|wanted| row.connector.eq_ignore_ascii_case(wanted))
+        })
+        .map(|row| row.label.as_str())
+        .collect();
+    if labels.is_empty() {
         return "(none)".to_string();
     }
-    accounts
-        .iter()
-        .map(|acc| acc.label.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+    labels.join(", ")
 }
 
 fn serialized_byte_len(value: &Value) -> usize {

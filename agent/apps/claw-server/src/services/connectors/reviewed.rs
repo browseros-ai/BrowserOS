@@ -415,6 +415,22 @@ pub fn featured_rank(connector: &str) -> Option<usize> {
         .position(|slug| slug.eq_ignore_ascii_case(connector))
 }
 
+/// Returns the canonical display name for a featured connector slug, used as an offline fallback
+/// when audit rows are emitted before the provider catalog has been fetched.
+#[must_use]
+pub fn featured_connector_name(connector: &str) -> Option<&'static str> {
+    match connector.trim().to_ascii_lowercase().as_str() {
+        "gmail" => Some("Gmail"),
+        "googlecalendar" => Some("Google Calendar"),
+        "slack" => Some("Slack"),
+        "googledrive" => Some("Google Drive"),
+        "github" => Some("GitHub"),
+        "linear" => Some("Linear"),
+        "notion" => Some("Notion"),
+        _ => None,
+    }
+}
+
 /// Classifies an action into one of the three classes of design 7.2:
 ///
 /// - **Reviewed read**: listed in [`READS`] AND no create/update/destructive hint.
