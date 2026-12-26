@@ -43,6 +43,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0035_open_skill_writes::Migration),
             Box::new(m0036_pursue_open_writes::Migration),
             Box::new(m0037_write_owner_deadlines::Migration),
+            Box::new(m0038_connectors::Migration),
         ]
     }
 }
@@ -3466,6 +3467,84 @@ mod m0037_write_owner_deadlines {
                         .await?;
                 }
             }
+            Ok(())
+        }
+    }
+}
+
+mod m0038_connectors {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0038_connectors"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let conn = manager.get_connection();
+            conn.execute_unprepared(
+                "CREATE TABLE IF NOT EXISTS connector_accounts (
+                    id TEXT PRIMARY KEY,
+                    connector TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    address TEXT,
+                    address_confirmed INTEGER NOT NULL DEFAULT 0,
+                    provider_account_id TEXT NOT NULL UNIQUE,
+                    access TEXT NOT NULL CHECK (access IN ('read', 'read_and_change')),
+                    state TEXT NOT NULL CHECK (state IN ('active', 'removing')),
+                    needs_sign_in INTEGER NOT NULL DEFAULT 0,
+                    created_ms INTEGER NOT NULL
+                )",
+            )
+            .await?;
+            // A label is unique per connector across active rows only, so a person can
+            // reconnect or add a fresh row under the same label while an old row is still
+            // waiting on provider deletion (`removing`).
+            conn.execute_unprepared(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_connector_accounts_active_label
+                 ON connector_accounts (connector, label)
+                 WHERE state = 'active'",
+            )
+            .await?;
+            conn.execute_unprepared(
+                "CREATE TABLE IF NOT EXISTS connector_writes (
+                    intent TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES connector_accounts(id) ON DELETE CASCADE,
+                    connector TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    input_hash TEXT NOT NULL,
+                    attempt TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('sending', 'done', 'unknown')),
+                    result TEXT,
+                    created_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                )",
+            )
+            .await?;
+            conn.execute_unprepared(
+                "CREATE INDEX IF NOT EXISTS idx_connector_writes_account_id
+                 ON connector_writes (account_id)",
+            )
+            .await?;
+            conn.execute_unprepared(
+                "CREATE INDEX IF NOT EXISTS idx_connector_writes_created_ms
+                 ON connector_writes (created_ms)",
+            )
+            .await?;
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let conn = manager.get_connection();
+            conn.execute_unprepared("DROP TABLE IF EXISTS connector_writes")
+                .await?;
+            conn.execute_unprepared("DROP TABLE IF EXISTS connector_accounts")
+                .await?;
             Ok(())
         }
     }
