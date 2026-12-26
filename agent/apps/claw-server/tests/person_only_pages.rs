@@ -15,7 +15,7 @@ use desktop::{
 };
 use neo_server::hosted::{
     HostArgs,
-    url_scheme::{COCKPIT_EXTENSION_ORIGIN, COCKPIT_PAGES, FILE_PAGES},
+    url_scheme::{COCKPIT_EXTENSION_ORIGIN, COCKPIT_PAGES, FILE_PAGES, REFUSED_INIT_SCRIPT_ERROR},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -1020,10 +1020,14 @@ async fn recording_events_for_reserved_tab_and_popups_write_zero_bytes() -> anyh
     Ok(())
 }
 
-/// Acceptance #5 (JS document-start execution check): The exact `Page.addScriptToEvaluateOnNewDocument`
-/// scripts emitted by `page.addInitScript` and `page.exposeBinding` on a website tab must skip
-/// cockpit and new-tab documents (including cross-origin iframes hosted inside the cockpit) and
-/// remove `__playwright__binding__` there, while running normally on a website.
+/// Acceptance #5 & S6 regression (JS document-start execution check): The exact
+/// `Page.addScriptToEvaluateOnNewDocument` scripts emitted by `context.addInitScript`,
+/// `page.addInitScript` (string strict-mode, string sloppy-mode, and function forms), and
+/// `page.exposeBinding` on a website tab must:
+/// - skip/abort on cockpit, new-tab, `file:`, and cockpit-ancestor iframe documents and delete
+///   `__playwright__binding__` there, and
+/// - preserve classic script `"use strict"` directives and top-level `const`/`let` bindings for
+///   subsequent scripts on an ordinary HTTPS document.
 #[tokio::test]
 async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> anyhow::Result<()> {
     let world = default_world(vec![tab(
@@ -1040,10 +1044,13 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
     let _ = run_json(
         &harness,
         &session,
-        "const p = context.pages().find(p => p.tabId === 101);
-         await p.addInitScript(() => { globalThis.__initRan = true; });
-         await p.exposeBinding('secretBridge', () => 'leak');
-         return true;",
+        r#"const p = context.pages().find(p => p.tabId === 101);
+           await context.addInitScript("'use strict';\nconst ctxShowtime = 7;\nglobalThis.__ctxStrict = (function () { return this === undefined; })();\nglobalThis.__ctxInitRan = true;");
+           await p.addInitScript("'use strict';\nconst initialShowtime = 19;\nglobalThis.__pageStrict = (function () { return this === undefined; })();\nglobalThis.__stringInitRan = true;");
+           await p.addInitScript("let sloppyBinding = 'ok';\nglobalThis.__sloppyIsGlobal = (function () { return this === globalThis; })();");
+           await p.addInitScript(() => { globalThis.__initRan = true; });
+           await p.exposeBinding('secretBridge', () => 'leak');
+           return true;"#,
     )
     .await?;
 
@@ -1054,8 +1061,8 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
         .filter_map(|call| call.params["source"].as_str().map(str::to_owned))
         .collect();
     // Run-end cleanup registers `removeBinding` with `runImmediately: true` and removes it; verify
-    // it is guarded too, and run the active-run scripts (user init script + controller + binding
-    // stub) in order to simulate a document load while the run is live.
+    // it is guarded too, and run the active-run scripts (context + page init scripts + controller +
+    // binding stub) in order to simulate a document load while the run is live.
     for script in &all_new_doc_scripts {
         assert!(
             script.contains("pjimfkbpehlcllblajnpfamdfjhhlgkc"),
@@ -1067,39 +1074,104 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
         .filter(|source| !source.contains("removeBinding(\"secretBridge\")"))
         .collect();
     assert!(
-        new_doc_scripts.len() >= 3,
-        "expected user init script + binding controller + binding stub, got {}",
+        new_doc_scripts.len() >= 6,
+        "expected 4 user init scripts + binding controller + binding stub, got {}",
         new_doc_scripts.len()
     );
 
-    let run_in_document =
-        |href: &str, ancestor_origins: &[&str]| -> anyhow::Result<(bool, bool, bool)> {
-            let runtime = rquickjs::Runtime::new()?;
-            let context = rquickjs::Context::full(&runtime)?;
-            context.with(|ctx| -> anyhow::Result<(bool, bool, bool)> {
-                let ancestors_json = serde_json::to_string(ancestor_origins)?;
-                let setup = format!(
-                    "globalThis.window = globalThis;
+    #[derive(Debug)]
+    struct DocResult {
+        init_ran: bool,
+        ctx_init_ran: bool,
+        string_init_ran: bool,
+        binding_present: bool,
+        raw_binding_present: bool,
+        ctx_strict: bool,
+        page_strict: bool,
+        sloppy_is_global: bool,
+        later_ctx_type: String,
+        later_page_type: String,
+        later_sloppy_type: String,
+        blocked_throws: usize,
+    }
+
+    let run_in_document = |href: &str,
+                           ancestor_origins: &[&str],
+                           expect_refused: bool|
+     -> anyhow::Result<DocResult> {
+        let runtime = rquickjs::Runtime::new()?;
+        let context = rquickjs::Context::full(&runtime)?;
+        context.with(|ctx| -> anyhow::Result<DocResult> {
+            let ancestors_json = serde_json::to_string(ancestor_origins)?;
+            let setup = format!(
+                "globalThis.window = globalThis;
                  globalThis.self = globalThis;
                  globalThis.top = globalThis;
                  globalThis.location = {{ href: {href_json}, ancestorOrigins: {ancestors_json} }};
                  globalThis.__playwright__binding__ = () => {{}};",
-                    href_json = serde_json::to_string(href)?,
-                );
-                ctx.eval::<(), _>(setup)
-                    .map_err(|err| anyhow::anyhow!("setup failed: {err}"))?;
-                for source in &new_doc_scripts {
-                    ctx.eval::<(), _>(source.as_str())
-                        .map_err(|err| anyhow::anyhow!("new-doc script failed on {href}: {err}"))?;
+                href_json = serde_json::to_string(href)?,
+            );
+            ctx.eval::<(), _>(setup)
+                .map_err(|err| anyhow::anyhow!("setup failed: {err}"))?;
+            let mut blocked_throws = 0usize;
+            for source in &new_doc_scripts {
+                let mut classic_opts = rquickjs::context::EvalOptions::default();
+                classic_opts.global = true;
+                classic_opts.strict = false;
+                match ctx.eval_with_options::<(), _>(source.as_str(), classic_opts) {
+                    Ok(()) => {}
+                    Err(_) if expect_refused => {
+                        let caught = ctx.catch();
+                        let msg = caught
+                            .as_exception()
+                            .and_then(|ex| ex.message())
+                            .unwrap_or_default();
+                        assert!(
+                            msg.contains(REFUSED_INIT_SCRIPT_ERROR),
+                            "unexpected error on refused document {href}: {msg}"
+                        );
+                        blocked_throws += 1;
+                    }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!("new-doc script failed on {href}: {err}"));
+                    }
                 }
-                let init_ran: bool = ctx.eval("Boolean(globalThis.__initRan)")?;
-                let binding_present: bool =
-                    ctx.eval("typeof globalThis.secretBridge === 'function'")?;
-                let raw_binding_present: bool =
-                    ctx.eval("typeof globalThis.__playwright__binding__ === 'function'")?;
-                Ok((init_ran, binding_present, raw_binding_present))
+            }
+            let init_ran: bool = ctx.eval("Boolean(globalThis.__initRan)")?;
+            let ctx_init_ran: bool = ctx.eval("Boolean(globalThis.__ctxInitRan)")?;
+            let string_init_ran: bool = ctx.eval("Boolean(globalThis.__stringInitRan)")?;
+            let binding_present: bool =
+                ctx.eval("typeof globalThis.secretBridge === 'function'")?;
+            let raw_binding_present: bool =
+                ctx.eval("typeof globalThis.__playwright__binding__ === 'function'")?;
+            let ctx_strict: bool = ctx.eval("Boolean(globalThis.__ctxStrict)")?;
+            let page_strict: bool = ctx.eval("Boolean(globalThis.__pageStrict)")?;
+            let sloppy_is_global: bool = ctx.eval("Boolean(globalThis.__sloppyIsGlobal)")?;
+            // Subsequent script in the same context checks top-level lexical declarations.
+            let later_ctx_type: String = ctx
+                .eval("(() => { try { return typeof ctxShowtime; } catch { return 'tdz'; } })()")?;
+            let later_page_type: String = ctx.eval(
+                "(() => { try { return typeof initialShowtime; } catch { return 'tdz'; } })()",
+            )?;
+            let later_sloppy_type: String = ctx.eval(
+                "(() => { try { return typeof sloppyBinding; } catch { return 'tdz'; } })()",
+            )?;
+            Ok(DocResult {
+                init_ran,
+                ctx_init_ran,
+                string_init_ran,
+                binding_present,
+                raw_binding_present,
+                ctx_strict,
+                page_strict,
+                sloppy_is_global,
+                later_ctx_type,
+                later_page_type,
+                later_sloppy_type,
+                blocked_throws,
             })
-        };
+        })
+    };
 
     for (href, ancestors) in [
         (
@@ -1114,33 +1186,51 @@ async fn guarded_init_scripts_and_bindings_do_not_run_on_cockpit_documents() -> 
             &["chrome-extension://pjimfkbpehlcllblajnpfamdfjhhlgkc"][..],
         ),
     ] {
-        let (init_ran, binding_present, raw_binding_present) = run_in_document(href, ancestors)?;
+        let res = run_in_document(href, ancestors, true)?;
         assert!(
-            !init_ran,
-            "user init script must NOT run on person-only document {href} (ancestors {ancestors:?})"
+            !res.init_ran && !res.ctx_init_ran && !res.string_init_ran,
+            "no user init script may run on person-only document {href}: {res:?}"
         );
         assert!(
-            !binding_present,
+            res.blocked_throws >= 4,
+            "every user init script must abort via the person-only guard on {href}: {res:?}"
+        );
+        assert!(
+            !res.binding_present,
             "exposed binding must NOT be installed on person-only document {href}"
         );
         assert!(
-            !raw_binding_present,
+            !res.raw_binding_present,
             "raw __playwright__binding__ must be cleared on person-only document {href}"
         );
     }
 
-    // Control: on a regular website, init script runs and binding installs normally.
-    let (init_ran, binding_present, raw_binding_present) =
-        run_in_document("https://site.synthetic.test/", &[])?;
-    assert!(init_ran, "user init script must run on a regular website");
+    // Control: on an ordinary HTTPS document, every init script runs with classic script semantics
+    // (strict mode preserved where declared, sloppy mode where omitted, top-level const/let visible
+    // to later scripts) and the binding installs normally.
+    let res = run_in_document("https://site.synthetic.test/", &[], false)?;
+    assert_eq!(res.blocked_throws, 0);
+    assert!(res.init_ran && res.ctx_init_ran && res.string_init_ran);
+    assert!(res.ctx_strict, "context strict-mode directive preserved");
+    assert!(res.page_strict, "page strict-mode directive preserved");
     assert!(
-        binding_present,
-        "exposed binding must install on a regular website"
+        res.sloppy_is_global,
+        "sloppy-mode script remains non-strict"
     );
-    assert!(
-        raw_binding_present,
-        "raw binding stays available on a regular website"
+    assert_eq!(
+        res.later_ctx_type, "number",
+        "subsequent script must see context init script's top-level const"
     );
+    assert_eq!(
+        res.later_page_type, "number",
+        "subsequent script must see page init script's top-level const"
+    );
+    assert_eq!(
+        res.later_sloppy_type, "string",
+        "subsequent script must see sloppy init script's top-level let"
+    );
+    assert!(res.binding_present);
+    assert!(res.raw_binding_present);
 
     harness.shutdown().await;
     Ok(())

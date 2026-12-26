@@ -158,10 +158,12 @@ pub enum ClaimOutcome {
     ///
     /// When `previous_unknown_input_hash` is `Some`, this claim retried an `unknown`
     /// (or stale `sending`) row via `after_check`; releasing it must restore `unknown`
-    /// with the original `first_sent_ms` rather than deleting the row.
+    /// with the original `first_sent_ms` and `previous_unknown_updated_ms` rather than
+    /// deleting the row or extending its expiry.
     Claimed {
         attempt: String,
         previous_unknown_input_hash: Option<String>,
+        previous_unknown_updated_ms: Option<i64>,
         first_sent_ms: i64,
     },
     /// Already finished with the same canonical input.
@@ -516,7 +518,7 @@ impl ConnectorsDb {
                 Sqlite,
                 "SELECT COUNT(*) AS cnt
                  FROM connector_writes
-                 WHERE account_id = ? AND created_ms >= ?",
+                 WHERE account_id = ? AND updated_ms >= ?",
                 [account_id.into(), since_ms.into()],
             ))
             .await?;
@@ -565,6 +567,7 @@ impl ConnectorsDb {
             return Ok(ClaimOutcome::Claimed {
                 attempt,
                 previous_unknown_input_hash: None,
+                previous_unknown_updated_ms: None,
                 first_sent_ms: claim.now_ms,
             });
         };
@@ -615,6 +618,7 @@ impl ConnectorsDb {
                         ClaimOutcome::Claimed {
                             attempt,
                             previous_unknown_input_hash: Some(existing.input_hash),
+                            previous_unknown_updated_ms: Some(existing.updated_ms),
                             first_sent_ms: existing.created_ms,
                         }
                     } else {
@@ -677,16 +681,15 @@ impl ConnectorsDb {
     }
 
     /// Releases a claimed attempt that did not execute: deletes the row on a first attempt, or
-    /// restores `unknown` (preserving the original `created_ms`) on a second attempt made with
-    /// `after_check`.
+    /// restores `unknown` (preserving the original `created_ms`, `input_hash`, and `updated_ms`)
+    /// on a second attempt made with `after_check`.
     pub async fn release_attempt(
         &self,
         intent: &str,
         attempt: &str,
-        restore_unknown_input_hash: Option<&str>,
-        now_ms: i64,
+        restore_unknown: Option<(&str, i64)>,
     ) -> AppResult<bool> {
-        let rows = match restore_unknown_input_hash {
+        let rows = match restore_unknown {
             None => self
                 .db
                 .connection()
@@ -698,7 +701,7 @@ impl ConnectorsDb {
                 ))
                 .await?
                 .rows_affected(),
-            Some(previous_input_hash) => self
+            Some((previous_input_hash, previous_updated_ms)) => self
                 .db
                 .connection()
                 .execute(Statement::from_sql_and_values(
@@ -708,7 +711,7 @@ impl ConnectorsDb {
                          WHERE intent = ? AND attempt = ? AND state = 'sending'",
                     [
                         previous_input_hash.into(),
-                        now_ms.into(),
+                        previous_updated_ms.into(),
                         intent.into(),
                         attempt.into(),
                     ],
@@ -719,8 +722,9 @@ impl ConnectorsDb {
         Ok(rows == 1)
     }
 
-    /// Removes ledger rows older than `cutoff_ms`, sparing any attempt that is still actively
-    /// sending (updated after `stale_sending_cutoff_ms`).
+    /// Removes ledger rows whose latest attempt or settlement (`updated_ms`) is older than
+    /// `cutoff_ms`, sparing any attempt that is still actively sending (updated after
+    /// `stale_sending_cutoff_ms`).
     pub async fn purge_expired_writes(
         &self,
         cutoff_ms: i64,
@@ -732,7 +736,7 @@ impl ConnectorsDb {
             .execute(Statement::from_sql_and_values(
                 Sqlite,
                 "DELETE FROM connector_writes
-                 WHERE created_ms <= ?
+                 WHERE updated_ms <= ?
                    AND NOT (state = 'sending' AND updated_ms > ?)",
                 [cutoff_ms.into(), stale_sending_cutoff_ms.into()],
             ))

@@ -45,6 +45,7 @@ let overview: () => Promise<ConnectorsOverview>
 let save: (body: SaveConnectorsSetupRequest) => Promise<ConnectorsOverview>
 let remove: () => Promise<ConnectorsOverview>
 let queries: (string | undefined)[]
+let refreshes: (string | undefined)[]
 let saves: SaveConnectorsSetupRequest[]
 let removals: number
 let captured: unknown[]
@@ -53,8 +54,15 @@ let toasts: unknown[]
 mock.module('@/modules/api/client', () => ({
   ...api,
   apiClient: async () => ({
-    getConnectors: async ({ query }: { query?: string } = {}) => {
+    getConnectors: async ({
+      query,
+      refresh,
+    }: {
+      query?: string
+      refresh?: string
+    } = {}) => {
       queries.push(query)
+      refreshes.push(refresh)
       const current = await overview()
       if (!query) return current
       return {
@@ -126,6 +134,7 @@ beforeEach(async () => {
   save = async () => fixture('connectors-ready-empty')
   remove = async () => fixture('connectors-not-set-up')
   queries = []
+  refreshes = []
   saves = []
   removals = 0
   captured = []
@@ -787,6 +796,36 @@ describe('searching for an app', () => {
     await settle(DEBOUNCED)
     expect(text()).toContain('Couldn’t search for “gmail”.')
     expect(clean(section('Your apps'))).toContain('work@example.test')
+  })
+
+  it('tests that an isolated unreachable search stays retryable and recovers without hiding search', async () => {
+    await mount('connectors-accounts')
+    expect(refreshes).toEqual(['foreground'])
+
+    overview = async () => fixture('connectors-unreachable')
+    await type(box(), 'gmail')
+    await settle(DEBOUNCED)
+    expect(text()).toContain('Couldn’t search for “gmail”.')
+    expect(box()).not.toBeNull()
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+
+    overview = async () => fixture('connectors-accounts')
+    await click(button('Try again'))
+    expect(text()).not.toContain('Couldn’t search for “gmail”.')
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+  })
+
+  it('tests that manual Try again on an unreachable overview sends a forced retry and recovers', async () => {
+    await mount('connectors-unreachable')
+    expect(refreshes).toEqual(['foreground'])
+    expect(box()).toBeNull()
+
+    overview = async () => fixture('connectors-accounts')
+    await click(button('Try again'))
+    expect(refreshes).toContain('retry')
+    expect(text()).not.toContain('Couldn’t check your apps')
+    expect(box()).not.toBeNull()
+    expect(section('More apps')).not.toBeNull()
   })
 })
 

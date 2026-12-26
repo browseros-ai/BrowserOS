@@ -749,6 +749,39 @@ describe('ClawApiClient', () => {
     expect(notSetUpApi.response.status).toBe(503)
     expect(notSetUpApi.code).toBe('not_set_up')
   })
+
+  it('maps getConnectors refresh options to Cache-Control headers without leaking query params', async () => {
+    const accountsFixture = loadFixture<ConnectorsOverview>(
+      'connectors-accounts.json',
+    )
+    const seen: Array<{ url: string; cacheControl: string | null }> = []
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        seen.push({
+          url: request.url,
+          cacheControl: request.headers.get('cache-control'),
+        })
+        return Response.json(accountsFixture)
+      },
+    })
+
+    await client.getConnectors()
+    await client.getConnectors({ refresh: 'foreground' })
+    await client.getConnectors({ refresh: 'retry' })
+    await client.getConnectors({ query: 'gmail', refresh: 'foreground' })
+
+    expect(seen).toEqual([
+      { url: `${baseUrl}/api/v1/connectors`, cacheControl: null },
+      { url: `${baseUrl}/api/v1/connectors`, cacheControl: 'max-age=30' },
+      { url: `${baseUrl}/api/v1/connectors`, cacheControl: 'no-cache' },
+      {
+        url: `${baseUrl}/api/v1/connectors?query=gmail`,
+        cacheControl: 'max-age=30',
+      },
+    ])
+  })
 })
 
 describe('binary URL builders', () => {

@@ -158,9 +158,21 @@ function ConnectorLists({
           : ''}
       </p>
       {search.isError ? (
-        <p role="alert" className="text-[14.5px] text-ink-2">
-          Couldn’t search for “{search.query}”. Try again in a moment.
-        </p>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[14.5px] text-ink-2"
+        >
+          <p>Couldn’t search for “{search.query}”. Try again in a moment.</p>
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-disabled={search.isRetrying || undefined}
+            onClick={search.isRetrying ? undefined : search.retry}
+            className="font-semibold text-[13.5px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Try again
+          </Button>
+        </div>
       ) : settled && found === 0 ? (
         <p className="text-[14.5px] text-ink-2">
           No apps match “{search.query}”.

@@ -171,20 +171,215 @@ if (globalThis.top && globalThis.top !== globalThis && r(globalThis.top.location
 return false;\
 })()";
 
+/// Error message thrown synchronously when a guarded user init script aborts on a refused
+/// `file:` or BrowserOS cockpit document.
+pub const REFUSED_INIT_SCRIPT_ERROR: &str =
+    "BrowserOS blocked an init script on a person-only page";
+
 /// Wraps a `Page.addScriptToEvaluateOnNewDocument` script so it never executes in a `file:` or
-/// cockpit document even if a tab navigates into one via its own `history.back()`. Preserves
-/// top-level scope semantics on allowed documents and needs no `eval`. When `clear_binding` is
-/// `true`, the refused branch also deletes `globalThis.__playwright__binding__` installed by
-/// `Runtime.addBinding`.
+/// cockpit document even if a tab navigates into one via its own `history.back()`. Needs no `eval`.
+///
+/// When `clear_binding` is `true`, wraps Neo's internal binding controller IIFE in an `if`/`else`
+/// and deletes `globalThis.__playwright__binding__` on refused documents without throwing.
+///
+/// When `clear_binding` is `false`, keeps `source` at top-level classic script scope (preserving
+/// top-level `let`/`const`/`class` declarations for subsequent page scripts and any leading
+/// `"use strict"` directive prologue) while aborting synchronously on refused documents before any
+/// statement of `source` runs.
 #[must_use]
 pub fn guard_new_document_script(source: &str, clear_binding: bool) -> String {
     if clear_binding {
-        format!(
+        return format!(
             "if (!({REFUSED_DOCUMENT_JS})) {{\n{source}\n}} else {{ try {{ delete globalThis['__playwright__binding__']; }} catch {{}} }}"
-        )
-    } else {
-        format!("if (!({REFUSED_DOCUMENT_JS})) {{\n{source}\n}}")
+        );
     }
+    let stripped = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let guard = format!(
+        "if ({REFUSED_DOCUMENT_JS}) {{ throw new Error(\"{REFUSED_INIT_SCRIPT_ERROR}\"); }}\n"
+    );
+    if has_strict_directive_prologue(stripped) {
+        format!("\"use strict\";\n{guard}{stripped}")
+    } else {
+        format!("{guard}{stripped}")
+    }
+}
+
+/// Wraps one of Neo's own self-contained internal binding scripts (stub or cleanup IIFE) so it
+/// skips refused `file:` and cockpit documents silently without throwing.
+#[must_use]
+pub(crate) fn guard_internal_document_script(source: &str) -> String {
+    format!("if (!({REFUSED_DOCUMENT_JS})) {{\n{source}\n}}")
+}
+
+/// Returns `true` when `source` contains an ECMA-262 §11.2.1 Use Strict Directive (`"use strict"`
+/// or `'use strict'` with no escape sequences) in its leading Directive Prologue.
+fn has_strict_directive_prologue(source: &str) -> bool {
+    let mut rest = source;
+    loop {
+        let Some(next) = skip_js_ws_and_comments(rest, &mut false) else {
+            return false;
+        };
+        rest = next;
+        let (is_use_strict, after_string) = if let Some(after) = rest.strip_prefix("'use strict'") {
+            (true, after)
+        } else if let Some(after) = rest.strip_prefix("\"use strict\"") {
+            (true, after)
+        } else if let Some(after) = skip_js_string_literal(rest) {
+            (false, after)
+        } else {
+            return false;
+        };
+
+        let mut saw_line_terminator = false;
+        let Some(after) = skip_js_ws_and_comments(after_string, &mut saw_line_terminator) else {
+            return false;
+        };
+        rest = after;
+        if rest.is_empty() {
+            return is_use_strict;
+        }
+        if let Some(after_semi) = rest.strip_prefix(';') {
+            if is_use_strict {
+                return true;
+            }
+            rest = after_semi;
+            continue;
+        }
+        if saw_line_terminator && !starts_expression_continuation(rest) {
+            if is_use_strict {
+                return true;
+            }
+            continue;
+        }
+        return false;
+    }
+}
+
+fn is_js_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn skip_js_ws_and_comments<'a>(
+    mut rest: &'a str,
+    saw_line_terminator: &mut bool,
+) -> Option<&'a str> {
+    loop {
+        if let Some(ch) = rest.chars().next()
+            && ch.is_whitespace()
+        {
+            if is_js_line_terminator(ch) {
+                *saw_line_terminator = true;
+            }
+            rest = rest.strip_prefix(ch)?;
+            continue;
+        }
+        if let Some(after_line_comment) = rest
+            .strip_prefix("//")
+            .or_else(|| rest.strip_prefix("<!--"))
+        {
+            let mut chars = after_line_comment.chars();
+            for ch in chars.by_ref() {
+                if is_js_line_terminator(ch) {
+                    *saw_line_terminator = true;
+                    break;
+                }
+            }
+            rest = chars.as_str();
+            continue;
+        }
+        if let Some(mut body) = rest.strip_prefix("/*") {
+            let mut closed = false;
+            while !body.is_empty() {
+                if let Some(after_block) = body.strip_prefix("*/") {
+                    rest = after_block;
+                    closed = true;
+                    break;
+                }
+                let ch = body.chars().next()?;
+                if is_js_line_terminator(ch) {
+                    *saw_line_terminator = true;
+                }
+                body = body.strip_prefix(ch)?;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        return Some(rest);
+    }
+}
+
+fn skip_js_string_literal(rest: &str) -> Option<&str> {
+    let (quote, after_open) = if let Some(after) = rest.strip_prefix('\'') {
+        ('\'', after)
+    } else {
+        let after = rest.strip_prefix('"')?;
+        ('"', after)
+    };
+    let mut chars = after_open.chars();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            return Some(chars.as_str());
+        }
+        if ch == '\\' {
+            let escaped = chars.next()?;
+            if escaped == '\r' && chars.as_str().starts_with('\n') {
+                let _ = chars.next();
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\r' {
+            return None;
+        }
+    }
+    None
+}
+
+fn starts_expression_continuation(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if matches!(
+        first,
+        b'.' | b'['
+            | b'('
+            | b'`'
+            | b'?'
+            | b'='
+            | b'!'
+            | b'<'
+            | b'>'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'&'
+            | b'|'
+            | b'^'
+            | b','
+    ) {
+        return true;
+    }
+    // `+` and `-` continue the expression unless they start a prefix `++` / `--` update expression
+    // (after a line terminator, `[no LineTerminator here]` forces ASI before `++` / `--`).
+    if first == b'+' {
+        return bytes.get(1) != Some(&b'+');
+    }
+    if first == b'-' {
+        return bytes.get(1) != Some(&b'-');
+    }
+    for kw in ["in", "instanceof"] {
+        if let Some(after) = rest.strip_prefix(kw)
+            && !after
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -259,11 +454,48 @@ mod tests {
     }
 
     #[test]
-    fn tests_that_new_document_script_guard_wraps_source_and_optionally_clears_binding() {
+    fn tests_that_new_document_script_guard_preserves_top_level_and_strict_directives() {
         let plain = guard_new_document_script("window.x = 1; // trailing comment", false);
-        assert!(plain.contains("window.x = 1; // trailing comment\n}"));
+        assert!(plain.ends_with("\nwindow.x = 1; // trailing comment"));
+        assert!(!plain.starts_with("\"use strict\";"));
         assert!(plain.contains("pjimfkbpehlcllblajnpfamdfjhhlgkc"));
         assert!(!plain.contains("delete globalThis['__playwright__binding__']"));
+
+        let strict = guard_new_document_script(
+            "// leading comment\n'use strict';\nconst initialShowtime = 19;",
+            false,
+        );
+        assert!(strict.starts_with("\"use strict\";\nif ("));
+        assert!(
+            strict.ends_with("\n// leading comment\n'use strict';\nconst initialShowtime = 19;")
+        );
+
+        // Escaped strings, non-directive expressions, and late strings are not Use Strict Directives.
+        for non_strict in [
+            "'use\\x20strict';\nconst a = 1;",
+            "'use strict' + '!';",
+            "('use strict');",
+            "const a = 1;\n'use strict';",
+        ] {
+            let wrapped = guard_new_document_script(non_strict, false);
+            assert!(
+                !wrapped.starts_with("\"use strict\";"),
+                "must not turn non-directive into strict mode: {non_strict}"
+            );
+        }
+
+        // Multiple directives in prologue and ASI without semicolon still activate strict mode.
+        for strict_case in [
+            "\"foo\"; 'use strict'; const a = 1;",
+            "'use strict'\nconst a = 1;",
+            "\u{feff}'use strict';\nconst a = 1;",
+        ] {
+            let wrapped = guard_new_document_script(strict_case, false);
+            assert!(
+                wrapped.starts_with("\"use strict\";\n"),
+                "must preserve strict mode for {strict_case:?}"
+            );
+        }
 
         let plumbing = guard_new_document_script("(() => {})()", true);
         assert!(plumbing.contains("delete globalThis['__playwright__binding__']"));

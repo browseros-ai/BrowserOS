@@ -19,7 +19,7 @@ use crate::{
     services::{
         billing::Secret,
         connectors::{
-            Access, AccountId, Confirm, ConnectAsk, ConnectorError, Refusal,
+            Access, AccountId, Confirm, ConnectAsk, ConnectorError, OverviewFreshness, Refusal,
             RequestId as ConnectorRequestId,
         },
     },
@@ -27,7 +27,7 @@ use crate::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use browseros_core::TabId;
@@ -95,17 +95,50 @@ pub(super) struct ConfirmRequestBody {
 }
 
 /// `GET /api/v1/connectors?query=` — setup state, catalog, accounts, and open/ended request.
+///
+/// Honors `Cache-Control` freshness hints so background attention polling stays local after
+/// warm-up while foreground Connectors views refresh accounts every 30 s (`max-age=30`) and
+/// manual retries (`no-cache`) force an immediate provider check.
 pub(super) async fn overview(
     Extension(request_id): Extension<RequestId>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<OverviewQuery>,
 ) -> ConnectorsResult {
+    let freshness = overview_freshness(&headers);
     let overview = state
         .connectors
-        .overview(params.query.as_deref())
+        .overview_with_freshness(params.query.as_deref(), freshness)
         .await
         .map_err(|source| fail(&request_id, source))?;
     Ok(Json(overview))
+}
+
+fn overview_freshness(headers: &HeaderMap) -> OverviewFreshness {
+    let Some(raw) = headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return OverviewFreshness::Idle;
+    };
+    let mut foreground = false;
+    for directive in raw.split(',').map(str::trim) {
+        if directive.eq_ignore_ascii_case("no-cache") || directive.eq_ignore_ascii_case("no-store")
+        {
+            return OverviewFreshness::Retry;
+        }
+        if directive
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("max-age="))
+        {
+            foreground = true;
+        }
+    }
+    if foreground {
+        OverviewFreshness::Foreground
+    } else {
+        OverviewFreshness::Idle
+    }
 }
 
 /// `PUT /api/v1/connectors/setup` — verify and save or replace the provider project key.

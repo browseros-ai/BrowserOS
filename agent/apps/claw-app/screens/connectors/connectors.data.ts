@@ -5,11 +5,13 @@
  */
 
 import type { Connector, ConnectorsOverview } from '@browseros/claw-api'
-import { skipToken } from '@tanstack/react-query'
+import { skipToken, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
+import { apiClient } from '@/modules/api/client'
 import {
+  storeConnectors,
   useConnectorSearch,
-  useConnectors,
+  useConnectorsPage,
 } from '@/modules/api/connectors.hooks'
 import { splitConnectors } from './connectors.helpers'
 
@@ -36,17 +38,21 @@ export interface ConnectorsData {
     query: string
     isPending: boolean
     isError: boolean
+    isRetrying: boolean
+    retry: () => void
   }
 }
 
 /** The Connectors page's one data hook: setup, the two lists, and the search. */
 export function useConnectorsData(): ConnectorsData {
-  // Sign-ins and expiry happen outside this page, so every focus reads again.
-  const overview = useConnectors({
+  const queryClient = useQueryClient()
+  // Sign-ins and expiry happen outside this page, so every focus reads again with 30 s freshness.
+  const overview = useConnectorsPage({
     staleTime: 0,
     refetchInterval: (query) =>
       query.state.data?.request ? OPEN_REQUEST_POLL_MS : false,
   })
+  const [isManualRetry, setIsManualRetry] = useState(false)
   const [typed, setTyped] = useState('')
   const [query, setQuery] = useState('')
   // Its own read beside the overview, so a failed search never takes the page down.
@@ -63,17 +69,41 @@ export function useConnectorsData(): ConnectorsData {
     return () => clearTimeout(timer)
   }, [typed, query])
 
+  const searchUnreachable =
+    query !== '' &&
+    !results.isPlaceholderData &&
+    results.data?.setup === 'unreachable'
+  const searchFailed = query !== '' && (results.isError || searchUnreachable)
+
   const all = overview.data?.connectors ?? []
-  // Until the first matches arrive, everything stays on screen.
-  const shown = query ? (results.data?.connectors ?? all) : all
+  // Until the first matches arrive, or when a search fails, everything stays on screen.
+  const shown = query && !searchFailed ? (results.data?.connectors ?? all) : all
+
+  const retry = () => {
+    if (isManualRetry) return
+    setIsManualRetry(true)
+    void (async () => {
+      try {
+        const fresh = await (await apiClient()).getConnectors({
+          refresh: 'retry',
+        })
+        await storeConnectors(queryClient, fresh)
+      } catch {
+        await overview.refetch()
+      } finally {
+        setIsManualRetry(false)
+      }
+      if (query) void results.refetch()
+    })()
+  }
 
   return {
     overview: overview.data,
     ...splitConnectors(shown),
     isLoading: overview.isPending,
     isError: overview.isError,
-    isRetrying: overview.isFetching,
-    retry: () => void overview.refetch(),
+    isRetrying: overview.isFetching || isManualRetry,
+    retry,
     search: {
       typed,
       setTyped: (next) => {
@@ -84,7 +114,9 @@ export function useConnectorsData(): ConnectorsData {
       query,
       isPending:
         query !== '' && (results.isPending || results.isPlaceholderData),
-      isError: query !== '' && results.isError,
+      isError: searchFailed,
+      isRetrying: query !== '' && results.isFetching,
+      retry: () => void results.refetch(),
     },
   }
 }

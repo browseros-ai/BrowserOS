@@ -123,4 +123,44 @@ export const connectorCases: ContractCase[] = [
       }
     },
   },
+  {
+    name: 'person-only guard: page and context string init scripts preserve strict mode and top-level bindings on ordinary pages',
+    smoke: true,
+    async run(ctx) {
+      const result = (await runValue(
+        ctx,
+        `
+        await context.addInitScript("'use strict';\\nconst ctxShowtime = 7;\\nglobalThis.__ctxStrict = (function () { return this === undefined; })();");
+        const p = await context.newPage();
+        await p.addInitScript("'use strict';\\nconst initialShowtime = 19;\\nglobalThis.__pageStrict = (function () { return this === undefined; })();");
+        await p.addInitScript("let sloppyValue = 'ok';\\nglobalThis.__sloppyGlobal = (function () { return this === globalThis; })();");
+        await p.goto(${JSON.stringify(ctx.fixture('/'))});
+        const observed = await p.evaluate(() => ({
+          ctxStrict: globalThis.__ctxStrict,
+          pageStrict: globalThis.__pageStrict,
+          sloppyGlobal: globalThis.__sloppyGlobal,
+          ctxType: typeof ctxShowtime,
+          ctxVal: ctxShowtime,
+          pageType: typeof initialShowtime,
+          pageVal: initialShowtime,
+          sloppyType: typeof sloppyValue,
+          sloppyVal: sloppyValue,
+        }));
+        await p.close();
+        return observed;
+        `,
+      )) as Record<string, unknown>
+      expect(result).toEqual({
+        ctxStrict: true,
+        pageStrict: true,
+        sloppyGlobal: true,
+        ctxType: 'number',
+        ctxVal: 7,
+        pageType: 'number',
+        pageVal: 19,
+        sloppyType: 'string',
+        sloppyVal: 'ok',
+      })
+    },
+  },
 ]

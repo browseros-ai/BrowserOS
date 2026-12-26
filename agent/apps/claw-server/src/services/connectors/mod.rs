@@ -211,6 +211,26 @@ impl fmt::Debug for Deps {
     }
 }
 
+/// Controls how [`Connectors::overview_with_freshness`] refreshes cached provider state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewFreshness {
+    /// Background / idle attention poll: warms cold caches once, then reuses cached
+    /// provider accounts and catalog without triggering periodic provider traffic.
+    Idle,
+    /// Foreground Connectors page view (mount / focus): honors the 30-second
+    /// `account_list_ttl` and re-probes `Unreachable` once cooldown has elapsed.
+    Foreground,
+    /// Explicit manual retry ("Try again"): forces a fresh provider check even when
+    /// caches are warm or cooldown is active.
+    Retry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverviewFetch {
+    LocalOnly,
+    Provider(OverviewFreshness),
+}
+
 struct RuntimeState {
     provider_user_id: String,
     provider: Option<BuiltProvider>,
@@ -219,6 +239,7 @@ struct RuntimeState {
     account_list_cache: Option<(Vec<ProviderAccount>, Instant)>,
     catalog_cache: Option<(Vec<ConnectorInfo>, Instant)>,
     catalog_by_id: HashMap<String, ConnectorInfo>,
+    catalog_failed: bool,
     last_unreachable_at: Option<Instant>,
     action_cache: HashMap<String, (ActionSpec, Instant)>,
 }
@@ -335,6 +356,7 @@ impl Connectors {
                 account_list_cache: None,
                 catalog_cache: None,
                 catalog_by_id: HashMap::new(),
+                catalog_failed: false,
                 last_unreachable_at: None,
                 action_cache: HashMap::new(),
             }),
@@ -535,6 +557,7 @@ impl Connectors {
             let mut state = self.inner.state.lock().await;
             state.catalog_cache = None;
             state.catalog_by_id.clear();
+            state.catalog_failed = false;
             state.last_unreachable_at = None;
             state.action_cache.clear();
             if let Some(ref env_key) = self.inner.env_key {
@@ -587,6 +610,7 @@ impl Connectors {
             state.account_list_cache = None;
             state.catalog_cache = None;
             state.catalog_by_id.clear();
+            state.catalog_failed = false;
             state.last_unreachable_at = None;
             state.action_cache.clear();
 
@@ -972,19 +996,32 @@ impl Connectors {
     /// Idle cockpit/alert polling (`query == None`) reuses cached catalog and provider accounts
     /// without re-querying the provider each time the 30 s `account_list_ttl` elapses.
     pub async fn overview(&self, query: Option<&str>) -> Result<Overview, ConnectorError> {
-        self.build_overview(query, true).await
+        self.overview_with_freshness(query, OverviewFreshness::Idle)
+            .await
+    }
+
+    /// Builds the canonical [`Overview`] with an explicit [`OverviewFreshness`] policy so
+    /// foreground views honor the 30-second account cache TTL and manual retries recheck
+    /// the provider while background attention polls stay local.
+    pub async fn overview_with_freshness(
+        &self,
+        query: Option<&str>,
+        freshness: OverviewFreshness,
+    ) -> Result<Overview, ConnectorError> {
+        self.build_overview(query, OverviewFetch::Provider(freshness))
+            .await
     }
 
     /// Builds [`Overview`] strictly from local SQLite and already-cached provider metadata,
     /// recording zero provider requests (used by local-only operations like `rename`).
     pub(super) async fn overview_cached(&self) -> Result<Overview, ConnectorError> {
-        self.build_overview(None, false).await
+        self.build_overview(None, OverviewFetch::LocalOnly).await
     }
 
     async fn build_overview(
         &self,
         query: Option<&str>,
-        allow_provider_fetch: bool,
+        fetch: OverviewFetch,
     ) -> Result<Overview, ConnectorError> {
         self.reap_expired_request_if_due().await;
 
@@ -994,6 +1031,7 @@ impl Connectors {
             key_source,
             cached_accounts,
             has_catalog_cache,
+            catalog_failed,
             mut catalog_by_id,
             in_unreachable_cooldown,
         ) = {
@@ -1005,11 +1043,9 @@ impl Connectors {
                 state.provider.clone(),
                 state.setup,
                 state.key_source,
-                state
-                    .account_list_cache
-                    .as_ref()
-                    .map(|(list, _)| list.clone()),
+                state.account_list_cache.clone(),
                 state.catalog_cache.is_some(),
+                state.catalog_failed,
                 state.catalog_by_id.clone(),
                 cooldown,
             )
@@ -1054,39 +1090,65 @@ impl Connectors {
 
         let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
         let mut effective_setup = initial_setup;
+        let allow_provider_fetch = !matches!(fetch, OverviewFetch::LocalOnly);
 
-        // 1. Account list: reuse cache during idle `overview(None)` polling so periodic 5 s / 30 s
-        //    cockpit reads never trigger provider traffic after warm-up.
-        let (provider_accounts, provider_accounts_known) = if effective_setup
-            == SetupStatus::KeyRejected
-        {
-            (Vec::new(), false)
-        } else if let Some(cached) = cached_accounts {
-            (cached, true)
-        } else if allow_provider_fetch && (!in_unreachable_cooldown || trimmed_query.is_some()) {
-            match self.fetch_provider_accounts(&built.provider, true).await {
-                Ok(list) => {
-                    effective_setup = SetupStatus::Ready;
-                    (list, true)
-                }
-                Err(ConnectorError::Refused {
-                    kind: Refusal::KeyRejected,
-                    ..
-                }) => {
-                    effective_setup = SetupStatus::KeyRejected;
-                    (Vec::new(), false)
-                }
-                Err(_) => {
-                    self.mark_overview_unreachable().await;
-                    effective_setup = SetupStatus::Unreachable;
-                    (Vec::new(), false)
+        let accounts_fresh = cached_accounts
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < self.inner.waits.account_list_ttl);
+        let cached_account_list = cached_accounts.map(|(list, _)| list);
+
+        let should_fetch_accounts = match fetch {
+            OverviewFetch::LocalOnly => false,
+            OverviewFetch::Provider(_) if effective_setup == SetupStatus::KeyRejected => false,
+            OverviewFetch::Provider(OverviewFreshness::Idle) => {
+                cached_account_list.is_none()
+                    && (!in_unreachable_cooldown || trimmed_query.is_some())
+            }
+            OverviewFetch::Provider(OverviewFreshness::Foreground) => {
+                if effective_setup == SetupStatus::Unreachable {
+                    !in_unreachable_cooldown || trimmed_query.is_some()
+                } else {
+                    !accounts_fresh
                 }
             }
-        } else {
-            (Vec::new(), false)
+            OverviewFetch::Provider(OverviewFreshness::Retry) => true,
         };
 
-        // 2. Catalog: cache full catalog once for idle `overview(None)`; search provider on query.
+        // 1. Account list: idle polls stay local after warm-up; foreground reads honor the
+        //    30-second `account_list_ttl` and re-probe after cooldown; manual retries always recheck.
+        let (provider_accounts, provider_accounts_known) =
+            if effective_setup == SetupStatus::KeyRejected {
+                (Vec::new(), false)
+            } else if should_fetch_accounts {
+                match self.fetch_provider_accounts(&built.provider, true).await {
+                    Ok(list) => {
+                        effective_setup = SetupStatus::Ready;
+                        (list, true)
+                    }
+                    Err(ConnectorError::Refused {
+                        kind: Refusal::KeyRejected,
+                        ..
+                    }) => {
+                        effective_setup = SetupStatus::KeyRejected;
+                        (Vec::new(), false)
+                    }
+                    Err(_) => {
+                        self.mark_overview_unreachable(false).await;
+                        effective_setup = SetupStatus::Unreachable;
+                        match cached_account_list {
+                            Some(cached) => (cached, true),
+                            None => (Vec::new(), false),
+                        }
+                    }
+                }
+            } else if let Some(cached) = cached_account_list {
+                (cached, true)
+            } else {
+                (Vec::new(), false)
+            };
+
+        // 2. Catalog: cache full catalog once for idle reads; search provider on query; recheck
+        //    the catalog on foreground/manual retry whenever it is cold or previously failed.
         let mut query_matches: Option<Vec<ConnectorInfo>> = None;
         if let Some(q) = trimmed_query {
             if allow_provider_fetch && effective_setup != SetupStatus::KeyRejected {
@@ -1113,13 +1175,22 @@ impl Connectors {
                         ) {
                             effective_setup = SetupStatus::KeyRejected;
                         } else {
-                            self.mark_overview_unreachable().await;
+                            self.mark_overview_unreachable(true).await;
                             effective_setup = SetupStatus::Unreachable;
                         }
                         query_matches = Some(Vec::new());
                     }
                     Err(_) => {
-                        self.mark_overview_unreachable().await;
+                        // An isolated search failure on an already-ready page must not poison the
+                        // foreground overview into a permanent `unreachable` state that hides the
+                        // search box; report `unreachable` on this search reply alone so the search
+                        // remains retryable.
+                        if !(initial_setup == SetupStatus::Ready
+                            && has_catalog_cache
+                            && provider_accounts_known)
+                        {
+                            self.mark_overview_unreachable(true).await;
+                        }
                         effective_setup = SetupStatus::Unreachable;
                         let needle = q.to_ascii_lowercase();
                         let fallback: Vec<ConnectorInfo> = catalog_by_id
@@ -1147,40 +1218,54 @@ impl Connectors {
                     .collect();
                 query_matches = Some(fallback);
             }
-        } else if allow_provider_fetch
-            && !has_catalog_cache
-            && effective_setup != SetupStatus::KeyRejected
-            && !in_unreachable_cooldown
-        {
-            match built.provider.catalog(None).await {
-                Ok(items) => {
-                    self.merge_catalog_items(&items, true).await;
-                    for item in &items {
-                        catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
-                    }
-                    if effective_setup == SetupStatus::Unreachable {
-                        self.clear_overview_unreachable().await;
-                        effective_setup = SetupStatus::Ready;
-                    }
+        } else {
+            let should_fetch_catalog = match fetch {
+                OverviewFetch::LocalOnly => false,
+                OverviewFetch::Provider(_) if effective_setup == SetupStatus::KeyRejected => false,
+                OverviewFetch::Provider(OverviewFreshness::Idle) => {
+                    !has_catalog_cache && !in_unreachable_cooldown
                 }
-                Err(ProviderError::Unauthorized) => {
-                    let decided = self.decide_non_run_401(&built.provider, "catalog").await;
-                    if matches!(
-                        decided,
-                        ConnectorError::Refused {
-                            kind: Refusal::KeyRejected,
-                            ..
+                OverviewFetch::Provider(OverviewFreshness::Foreground) => {
+                    (!has_catalog_cache || catalog_failed)
+                        && (!in_unreachable_cooldown || initial_setup != SetupStatus::Unreachable)
+                }
+                OverviewFetch::Provider(OverviewFreshness::Retry) => {
+                    !has_catalog_cache
+                        || catalog_failed
+                        || initial_setup == SetupStatus::Unreachable
+                }
+            };
+            if should_fetch_catalog {
+                match built.provider.catalog(None).await {
+                    Ok(items) => {
+                        self.merge_catalog_items(&items, true).await;
+                        for item in &items {
+                            catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
                         }
-                    ) {
-                        effective_setup = SetupStatus::KeyRejected;
-                    } else {
-                        self.mark_overview_unreachable().await;
+                        if effective_setup == SetupStatus::Unreachable {
+                            self.clear_overview_unreachable().await;
+                            effective_setup = SetupStatus::Ready;
+                        }
+                    }
+                    Err(ProviderError::Unauthorized) => {
+                        let decided = self.decide_non_run_401(&built.provider, "catalog").await;
+                        if matches!(
+                            decided,
+                            ConnectorError::Refused {
+                                kind: Refusal::KeyRejected,
+                                ..
+                            }
+                        ) {
+                            effective_setup = SetupStatus::KeyRejected;
+                        } else {
+                            self.mark_overview_unreachable(true).await;
+                            effective_setup = SetupStatus::Unreachable;
+                        }
+                    }
+                    Err(_) => {
+                        self.mark_overview_unreachable(true).await;
                         effective_setup = SetupStatus::Unreachable;
                     }
-                }
-                Err(_) => {
-                    self.mark_overview_unreachable().await;
-                    effective_setup = SetupStatus::Unreachable;
                 }
             }
         }
@@ -1437,12 +1522,16 @@ impl Connectors {
         if set_full_cache {
             state.catalog_cache = Some((items.to_vec(), Instant::now()));
         }
+        state.catalog_failed = false;
     }
 
-    async fn mark_overview_unreachable(&self) {
+    async fn mark_overview_unreachable(&self, catalog_failed: bool) {
         let mut state = self.inner.state.lock().await;
         if state.setup != SetupStatus::KeyRejected {
             state.setup = SetupStatus::Unreachable;
+        }
+        if catalog_failed {
+            state.catalog_failed = true;
         }
         state.last_unreachable_at = Some(Instant::now());
     }
@@ -1452,6 +1541,7 @@ impl Connectors {
         if state.setup == SetupStatus::Unreachable {
             state.setup = SetupStatus::Ready;
         }
+        state.catalog_failed = false;
         state.last_unreachable_at = None;
     }
 
@@ -2152,7 +2242,7 @@ impl Connectors {
             .await
             .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
 
-        let (attempt, previous_unknown_input_hash) = match claim {
+        let (attempt, previous_unknown) = match claim {
             ClaimOutcome::AlreadyDone { result, at_ms } => {
                 let data = result
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -2177,9 +2267,16 @@ impl Connectors {
             ClaimOutcome::Claimed {
                 attempt,
                 previous_unknown_input_hash,
+                previous_unknown_updated_ms,
                 ..
-            } => (attempt, previous_unknown_input_hash),
+            } => (
+                attempt,
+                previous_unknown_input_hash.zip(previous_unknown_updated_ms),
+            ),
         };
+        let restore_unknown = previous_unknown
+            .as_ref()
+            .map(|(hash, updated_ms)| (hash.as_str(), *updated_ms));
 
         // Arm the drop guard immediately after the SQLite `sending` row commits.
         let mut drop_guard = ChangeDropGuard {
@@ -2188,7 +2285,7 @@ impl Connectors {
             handle: tokio::runtime::Handle::try_current().ok(),
             intent: intent.clone(),
             attempt: attempt.clone(),
-            previous_unknown_input_hash: previous_unknown_input_hash.clone(),
+            previous_unknown: previous_unknown.clone(),
             sent: false,
             disarmed: false,
         };
@@ -2199,12 +2296,7 @@ impl Connectors {
             let _ = self
                 .inner
                 .db
-                .release_attempt(
-                    &intent,
-                    &attempt,
-                    previous_unknown_input_hash.as_deref(),
-                    now_epoch_ms(),
-                )
+                .release_attempt(&intent, &attempt, restore_unknown)
                 .await;
             return Err(ConnectorError::refused(Refusal::SendRefused, refused.0));
         }
@@ -2261,12 +2353,7 @@ impl Connectors {
                 let _ = self
                     .inner
                     .db
-                    .release_attempt(
-                        &intent,
-                        &attempt,
-                        previous_unknown_input_hash.as_deref(),
-                        settle_now,
-                    )
+                    .release_attempt(&intent, &attempt, restore_unknown)
                     .await;
                 drop_guard.disarm();
                 Err(ConnectorError::refused(
@@ -2281,12 +2368,7 @@ impl Connectors {
                 let _ = self
                     .inner
                     .db
-                    .release_attempt(
-                        &intent,
-                        &attempt,
-                        previous_unknown_input_hash.as_deref(),
-                        settle_now,
-                    )
+                    .release_attempt(&intent, &attempt, restore_unknown)
                     .await;
                 drop_guard.disarm();
                 self.mark_account_needs_sign_in(account_id, &spec.connector)
@@ -2299,12 +2381,7 @@ impl Connectors {
                 let _ = self
                     .inner
                     .db
-                    .release_attempt(
-                        &intent,
-                        &attempt,
-                        previous_unknown_input_hash.as_deref(),
-                        settle_now,
-                    )
+                    .release_attempt(&intent, &attempt, restore_unknown)
                     .await;
                 drop_guard.disarm();
                 Err(ConnectorError::refused(
@@ -2319,12 +2396,7 @@ impl Connectors {
                 let _ = self
                     .inner
                     .db
-                    .release_attempt(
-                        &intent,
-                        &attempt,
-                        previous_unknown_input_hash.as_deref(),
-                        settle_now,
-                    )
+                    .release_attempt(&intent, &attempt, restore_unknown)
                     .await;
                 drop_guard.disarm();
                 self.handle_run_401(provider, account_id, &spec.connector, true)
@@ -2651,7 +2723,7 @@ struct ChangeDropGuard {
     handle: Option<tokio::runtime::Handle>,
     intent: String,
     attempt: String,
-    previous_unknown_input_hash: Option<String>,
+    previous_unknown: Option<(String, i64)>,
     sent: bool,
     disarmed: bool,
 }
@@ -2681,16 +2753,17 @@ impl Drop for ChangeDropGuard {
         let db = self.db.clone();
         let intent = self.intent.clone();
         let attempt = self.attempt.clone();
-        let previous = self.previous_unknown_input_hash.clone();
+        let previous = self.previous_unknown.clone();
         let sent = self.sent;
         handle.spawn(async move {
             let now = now_epoch_ms();
             if sent {
                 let _ = db.settle_unknown(&intent, &attempt, now).await;
             } else {
-                let _ = db
-                    .release_attempt(&intent, &attempt, previous.as_deref(), now)
-                    .await;
+                let restore = previous
+                    .as_ref()
+                    .map(|(hash, updated_ms)| (hash.as_str(), *updated_ms));
+                let _ = db.release_attempt(&intent, &attempt, restore).await;
             }
             let _ = tx.send(true);
         });

@@ -119,6 +119,17 @@ export type GetConnectorsRequest = NonNullable<
   operations['getConnectors']['parameters']['query']
 >
 
+export type ConnectorsRefresh = 'foreground' | 'retry'
+
+export interface GetConnectorsOptions extends GetConnectorsRequest {
+  /**
+   * Controls cache revalidation via `Cache-Control`: omit for idle background
+   * attention polls, pass `'foreground'` for the Connectors page's 30 s cache,
+   * or `'retry'` for an explicit manual retry.
+   */
+  refresh?: ConnectorsRefresh
+}
+
 export type ConnectorRequestPath =
   operations['confirmConnectorRequest']['parameters']['path']
 
@@ -611,11 +622,19 @@ export class ClawApiClient {
   }
 
   async getConnectors(
-    request: GetConnectorsRequest = {},
+    request: GetConnectorsOptions = {},
   ): Promise<ConnectorsOverview> {
+    const { refresh, ...query } = request
+    const headers =
+      refresh === 'retry'
+        ? { 'Cache-Control': 'no-cache' }
+        : refresh === 'foreground'
+          ? { 'Cache-Control': 'max-age=30' }
+          : undefined
     return this.unwrap(
       await this.client.GET('/api/v1/connectors', {
-        params: { query: request },
+        params: { query },
+        headers,
       }),
     )
   }

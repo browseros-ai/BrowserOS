@@ -2297,3 +2297,147 @@ fn count_links(synthetic: &Synthetic) -> usize {
         .filter(|req| matches!(req, RecordedRequest::Link { .. }))
         .count()
 }
+
+// =========================================================================
+// 10. S4 regression: foreground 30 s freshness, manual retry recovery with
+//     warm caches, and retryable isolated search while idle polls stay local
+// =========================================================================
+
+#[tokio::test]
+async fn foreground_refresh_honors_30s_ttl_and_recovers_from_unreachable_while_idle_stays_local()
+-> anyhow::Result<()> {
+    let s = SyntheticServer::new().await?;
+    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
+    let (_acc_id, prov_id) = s
+        .seed_account(
+            "gmail",
+            "work",
+            Some("work@example.test"),
+            true,
+            ProviderAccountStatus::Active,
+            Access::ReadAndChange,
+            false,
+        )
+        .await?;
+
+    let get_with_cc = |uri: &str, cc: Option<&str>| {
+        let router = s.router.clone();
+        let uri = uri.to_string();
+        let cc = cc.map(str::to_string);
+        async move {
+            let mut headers = vec![("sec-fetch-site", "none")];
+            if let Some(ref val) = cc {
+                headers.push(("cache-control", val.as_str()));
+            }
+            let reply = send(&router, "GET", &uri, &headers, None).await?;
+            assert_eq!(reply.status, StatusCode::OK, "GET {uri}: {}", reply.text());
+            Ok::<ConnectorsOverview, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+        }
+    };
+
+    // 1. Warm up caches via foreground read (`Cache-Control: max-age=30`).
+    let warm = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(warm.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        warm.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+
+    // 2. Within 30 s, another foreground read reuses the warm cache (zero provider traffic).
+    s.synthetic.clear_requests();
+    advance_clock(Duration::from_secs(10)).await;
+    let still_warm = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(still_warm.setup, ConnectorsSetupState::Ready);
+    assert!(
+        s.synthetic.requests().is_empty(),
+        "foreground read within 30 s TTL must reuse cache: {:?}",
+        s.synthetic.requests()
+    );
+
+    // 3. Deactivate the account on the provider and advance past 30 s.
+    //    - Idle poll (no Cache-Control) makes ZERO provider calls.
+    //    - Foreground focus read (`max-age=30`) refreshes once and shows Expired.
+    s.synthetic
+        .set_account_status(&prov_id, ProviderAccountStatus::Inactive);
+    advance_clock(Duration::from_secs(35)).await;
+    s.synthetic.clear_requests();
+
+    let idle_after_ttl = s.get_overview(None).await?;
+    assert_eq!(idle_after_ttl.setup, ConnectorsSetupState::Ready);
+    assert!(
+        s.synthetic.requests().is_empty(),
+        "idle poll after 30 s must still make zero provider calls: {:?}",
+        s.synthetic.requests()
+    );
+
+    let focused = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(focused.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        focused.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Expired,
+        "foreground read past 30 s TTL must surface provider expiry"
+    );
+    assert_eq!(
+        s.synthetic
+            .requests()
+            .iter()
+            .filter(|r| matches!(r, RecordedRequest::Accounts { .. }))
+            .count(),
+        1
+    );
+
+    // 4. Isolated catalog search failure on an already-ready page returns `unreachable` on the
+    //    search reply without poisoning the foreground page, and remains retryable once back.
+    s.synthetic.set_unreachable(true);
+    let failed_search = get_with_cc("/api/v1/connectors?query=gmail", None).await?;
+    assert_eq!(failed_search.setup, ConnectorsSetupState::Unreachable);
+    let page_after_search_fail = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(
+        page_after_search_fail.setup,
+        ConnectorsSetupState::Ready,
+        "isolated failed search must not lock the foreground page in unreachable"
+    );
+    s.synthetic.set_unreachable(false);
+    let retried_search = get_with_cc("/api/v1/connectors?query=gmail", None).await?;
+    assert_eq!(retried_search.setup, ConnectorsSetupState::Ready);
+    assert!(retried_search.connectors.iter().any(|c| c.id == "gmail"));
+
+    // 5. Provider goes offline when foreground refresh runs past TTL (both caches warm) ->
+    //    `setup` becomes `Unreachable`; manual retry (`Cache-Control: no-cache`) immediately
+    //    recovers to `Ready` even before cooldown elapses, and post-cooldown foreground recovers too.
+    s.synthetic.set_unreachable(true);
+    advance_clock(Duration::from_secs(35)).await;
+    let became_unreachable = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(became_unreachable.setup, ConnectorsSetupState::Unreachable);
+
+    s.synthetic.set_unreachable(false);
+    s.synthetic
+        .set_account_status(&prov_id, ProviderAccountStatus::Active);
+    let manual_retry = get_with_cc("/api/v1/connectors", Some("no-cache")).await?;
+    assert_eq!(
+        manual_retry.setup,
+        ConnectorsSetupState::Ready,
+        "manual retry must recheck provider even with warm caches and active cooldown"
+    );
+    assert_eq!(
+        manual_retry.connectors[0].accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+
+    // Post-cooldown foreground recovery when `setup` is `Unreachable` with warm caches.
+    s.synthetic.set_unreachable(true);
+    advance_clock(Duration::from_secs(35)).await;
+    let unreachable_again = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(unreachable_again.setup, ConnectorsSetupState::Unreachable);
+
+    s.synthetic.set_unreachable(false);
+    advance_clock(Duration::from_secs(120)).await;
+    let recovered_after_cooldown = get_with_cc("/api/v1/connectors", Some("max-age=30")).await?;
+    assert_eq!(
+        recovered_after_cooldown.setup,
+        ConnectorsSetupState::Ready,
+        "foreground read after cooldown must re-probe and recover from unreachable"
+    );
+
+    Ok(())
+}

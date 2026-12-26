@@ -165,6 +165,15 @@ pub(super) struct RememberedEnded {
     pub(super) ended_at: Instant,
 }
 
+/// Ten-minute quiet-period answer remembered per `(connector, label)` independently of the
+/// single visible ended card so dismissing the card or handling another connector never
+/// re-raises a recently ended ask.
+#[derive(Debug, Clone)]
+pub(super) struct RememberedOutcome {
+    pub(super) status: ConnectorEndedRequestStatus,
+    pub(super) ended_at: Instant,
+}
+
 impl RememberedEnded {
     pub(super) fn to_wire(&self) -> ConnectorEndedRequest {
         let mut wire = ConnectorEndedRequest::new(
@@ -176,7 +185,9 @@ impl RememberedEnded {
         wire.asked_by = self.asked_by.clone();
         wire
     }
+}
 
+impl RememberedOutcome {
     pub(super) fn to_connect_state(&self) -> ConnectState {
         match self.status {
             ConnectorEndedRequestStatus::Cancelled => ConnectState::Cancelled,
@@ -190,10 +201,37 @@ impl RememberedEnded {
 pub(super) struct RequestRegistry {
     pub(super) open: Option<OpenRequest>,
     pub(super) ended: Option<RememberedEnded>,
+    pub(super) recent_outcomes: std::collections::HashMap<(String, String), RememberedOutcome>,
 }
 
 impl RequestRegistry {
+    pub(super) fn record_ended(&mut self, ended: RememberedEnded) {
+        let key = (ended.connector.to_ascii_lowercase(), ended.label.clone());
+        self.recent_outcomes.insert(
+            key,
+            RememberedOutcome {
+                status: ended.status,
+                ended_at: ended.ended_at,
+            },
+        );
+        self.ended = Some(ended);
+    }
+
+    pub(super) fn recent_outcome(&self, connector: &str, label: &str) -> Option<ConnectState> {
+        let key = (connector.to_ascii_lowercase(), label.to_string());
+        self.recent_outcomes
+            .get(&key)
+            .map(RememberedOutcome::to_connect_state)
+    }
+
+    pub(super) fn clear_outcome(&mut self, connector: &str, label: &str) {
+        let key = (connector.to_ascii_lowercase(), label.to_string());
+        self.recent_outcomes.remove(&key);
+    }
+
     pub(super) fn prune_ended(&mut self, retention: Duration) -> bool {
+        self.recent_outcomes
+            .retain(|_, outcome| outcome.ended_at.elapsed() < retention);
         if let Some(ref ended) = self.ended
             && ended.ended_at.elapsed() >= retention
         {
@@ -342,18 +380,15 @@ impl Connectors {
             None
         };
 
-        // 3. Check 10-minute ended-request memory before raising anything new.
+        // 3. Check 10-minute ended-request memory per (connector, label) before raising anything new.
         {
             let mut reg = self.inner.requests.lock().await;
             let pruned = reg.prune_ended(self.inner.waits.ended_retention);
             if pruned {
                 self.announce_request_change();
             }
-            if let Some(ref ended) = reg.ended
-                && ended.connector.eq_ignore_ascii_case(&connector)
-                && ended.label == label
-            {
-                return Ok(ended.to_connect_state());
+            if let Some(state) = reg.recent_outcome(&connector, &label) {
+                return Ok(state);
             }
         }
 
@@ -491,7 +526,7 @@ impl Connectors {
             let open = OpenRequest {
                 id: req_id.clone(),
                 connector: connector.clone(),
-                label,
+                label: label.clone(),
                 reconnect_account_id: None,
                 access: Some(access),
                 asked_by: None,
@@ -505,6 +540,7 @@ impl Connectors {
             };
             reg.open = Some(open);
             reg.ended = None;
+            reg.clear_outcome(&connector, &label);
             self.inner.request_open.store(true, Ordering::Release);
             (req_id, 1, rx)
         };
@@ -594,6 +630,7 @@ impl Connectors {
             };
             reg.open = Some(open);
             reg.ended = None;
+            reg.clear_outcome(&row.connector, &row.label);
             self.inner.request_open.store(true, Ordering::Release);
             (req_id, 1, rx)
         };
@@ -1042,6 +1079,7 @@ impl Connectors {
             {
                 let open = reg.open.take();
                 reg.ended = None;
+                reg.clear_outcome(&old_row.connector, &old_row.label);
                 self.inner.request_open.store(false, Ordering::Release);
                 open
             } else {
@@ -1175,7 +1213,7 @@ impl Connectors {
                             pending_account: Some(signed_in_provider_id.clone()),
                         },
                     };
-                    reg.ended = Some(RememberedEnded {
+                    reg.record_ended(RememberedEnded {
                         id: open.id.clone(),
                         connector: open.connector.clone(),
                         label: open.label.clone(),
@@ -1748,6 +1786,7 @@ impl Connectors {
                     {
                         let open = reg.open.take();
                         reg.ended = None;
+                        reg.clear_outcome(connector, label);
                         self.inner.request_open.store(false, Ordering::Release);
                         open
                     } else {
@@ -1919,7 +1958,7 @@ impl Connectors {
                 self.remove_from_cached_provider_accounts(&pending_id).await;
                 {
                     let mut reg = self.inner.requests.lock().await;
-                    reg.ended = Some(RememberedEnded {
+                    reg.record_ended(RememberedEnded {
                         id: taken_open.id.clone(),
                         connector: taken_open.connector.clone(),
                         label: taken_open.label.clone(),
@@ -2000,7 +2039,7 @@ impl Connectors {
             } else if let Some(open) = reg.open.take() {
                 self.inner.request_open.store(false, Ordering::Release);
                 if remember_ended {
-                    reg.ended = Some(RememberedEnded {
+                    reg.record_ended(RememberedEnded {
                         id: open.id.clone(),
                         connector: open.connector.clone(),
                         label: open.label.clone(),

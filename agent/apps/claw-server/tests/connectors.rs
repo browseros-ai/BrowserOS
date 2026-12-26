@@ -3870,3 +3870,315 @@ async fn non_file_read_action_untouched_held_refused_and_file_read_with_change_h
     ));
     Ok(())
 }
+
+// =========================================================================
+// 17. S1 regression: 24-hour duplicate guard survives late retries without
+//     letting refused retries extend prior `unknown` expiry
+// =========================================================================
+
+#[tokio::test]
+async fn late_after_check_retry_preserves_24h_duplicate_guard_and_refused_retry_does_not_extend()
+-> anyhow::Result<()> {
+    let day_ms: i64 = 24 * 60 * 60 * 1000;
+    let hour_ms: i64 = 60 * 60 * 1000;
+    let minute_ms: i64 = 60 * 1000;
+
+    // 1. Uncertain send -> 23 h later `afterCheck: true` retry succeeds (`done`) -> 65 m later
+    //    (24 h 05 m after first attempt), purge must keep the row and repeat returns `AlreadyDone`.
+    {
+        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
+        h.save_default_key().await?;
+        h.seed_connected_account(
+            "googlecalendar",
+            "work",
+            "work@example.test",
+            Access::ReadAndChange,
+        )
+        .await?;
+
+        h.synthetic
+            .push_run_outcome(SyntheticOutcome::DropReplyAfterSending);
+        h.synthetic.push_run_outcome(SyntheticOutcome::Succeed(
+            json!({ "eventId": "ev_retry_done" }),
+        ));
+
+        let input = json!({ "summary": "Showtime", "start_datetime": "2026-12-29T19:00:00" });
+        let first = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-done:1".to_string()),
+                    after_check: false,
+                },
+                || Ok(()),
+            )
+            .await;
+        assert!(matches!(first, Err(ConnectorError::Unanswered { .. })));
+        assert_eq!(h.synthetic.run_count(), 1);
+
+        // Simulate 23 hours elapsing before the user verifies the calendar and retries.
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(23 * hour_ms)
+            .await?;
+
+        let retry = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-done:1".to_string()),
+                    after_check: true,
+                },
+                || Ok(()),
+            )
+            .await?;
+        assert!(matches!(retry, Called::Done { .. }));
+        assert_eq!(h.synthetic.run_count(), 2);
+
+        // Simulate 65 more minutes (24 h 05 m after first attempt, 65 m after retry settlement).
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(65 * minute_ms)
+            .await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let removed = h
+            .connectors
+            .db_for_test()
+            .purge_expired_writes(now - day_ms, now - 90_000)
+            .await?;
+        assert_eq!(
+            removed, 0,
+            "65-minute-old retry success must survive 24h purge"
+        );
+
+        let repeat = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-done:1".to_string()),
+                    after_check: false,
+                },
+                || Ok(()),
+            )
+            .await?;
+        match repeat {
+            Called::AlreadyDone {
+                data: Some(inert), ..
+            } => assert_eq!(inert.into_value()["eventId"], json!("ev_retry_done")),
+            other => panic!("expected AlreadyDone after purge, got {other:?}"),
+        }
+        assert_eq!(
+            h.synthetic.run_count(),
+            2,
+            "provider send count must stay fixed after cleanup"
+        );
+
+        // Once 24 hours pass after the retry settlement itself, purge removes the row.
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(23 * hour_ms)
+            .await?;
+        let removed_later = h
+            .connectors
+            .db_for_test()
+            .purge_expired_writes(now - day_ms, now - 90_000)
+            .await?;
+        assert_eq!(removed_later, 1);
+    }
+
+    // 2. Uncertain send -> 23 h later `afterCheck: true` retry also loses reply (`unknown`) ->
+    //    65 m later, purge keeps the row, repeat returns `WriteUnresolved` with the original
+    //    `created_ms`, and send count stays fixed.
+    {
+        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
+        h.save_default_key().await?;
+        h.seed_connected_account(
+            "googlecalendar",
+            "work",
+            "work@example.test",
+            Access::ReadAndChange,
+        )
+        .await?;
+
+        h.synthetic
+            .push_run_outcome(SyntheticOutcome::DropReplyAfterSending);
+        h.synthetic
+            .push_run_outcome(SyntheticOutcome::DropReplyAfterSending);
+
+        let input = json!({ "summary": "Showtime 2", "start_datetime": "2026-12-29T20:00:00" });
+        let first = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-unknown:1".to_string()),
+                    after_check: false,
+                },
+                || Ok(()),
+            )
+            .await;
+        assert!(matches!(first, Err(ConnectorError::Unanswered { .. })));
+        let rows_initial = h.connectors.list_writes_for_test().await?;
+        assert_eq!(rows_initial.len(), 1);
+        let original_created_ms = rows_initial[0].created_ms;
+
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(23 * hour_ms)
+            .await?;
+
+        let retry = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-unknown:1".to_string()),
+                    after_check: true,
+                },
+                || Ok(()),
+            )
+            .await;
+        assert!(matches!(retry, Err(ConnectorError::Unanswered { .. })));
+        assert_eq!(h.synthetic.run_count(), 2);
+
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(65 * minute_ms)
+            .await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let removed = h
+            .connectors
+            .db_for_test()
+            .purge_expired_writes(now - day_ms, now - 90_000)
+            .await?;
+        assert_eq!(
+            removed, 0,
+            "65-minute-old uncertain retry must survive 24h purge"
+        );
+
+        let repeat = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-unknown:1".to_string()),
+                    after_check: false,
+                },
+                || Ok(()),
+            )
+            .await?;
+        match repeat {
+            Called::WriteUnresolved { sent_at_ms } => {
+                assert_eq!(
+                    sent_at_ms,
+                    original_created_ms - 23 * hour_ms - 65 * minute_ms,
+                    "reconciliation timestamp must preserve the original first send time"
+                );
+            }
+            other => panic!("expected WriteUnresolved after purge, got {other:?}"),
+        }
+        assert_eq!(
+            h.synthetic.run_count(),
+            2,
+            "provider send count must stay fixed after cleanup"
+        );
+    }
+
+    // 3. A refused retry (`before_send` or `RefusedBeforeRun`) restores the prior `unknown`
+    //    record without extending its expiry timestamp.
+    {
+        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
+        h.save_default_key().await?;
+        h.seed_connected_account(
+            "googlecalendar",
+            "work",
+            "work@example.test",
+            Access::ReadAndChange,
+        )
+        .await?;
+
+        h.synthetic
+            .push_run_outcome(SyntheticOutcome::DropReplyAfterSending);
+        let input = json!({ "summary": "Showtime 3", "start_datetime": "2026-12-29T21:00:00" });
+        let first = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-refused:1".to_string()),
+                    after_check: false,
+                },
+                || Ok(()),
+            )
+            .await;
+        assert!(matches!(first, Err(ConnectorError::Unanswered { .. })));
+
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(23 * hour_ms)
+            .await?;
+        let before_refused = h.connectors.list_writes_for_test().await?;
+        assert_eq!(before_refused.len(), 1);
+
+        let refused = h
+            .connectors
+            .call(
+                Call {
+                    action: "GOOGLECALENDAR_CREATE_EVENT".to_string(),
+                    account: "work".to_string(),
+                    input: input.clone(),
+                    key: Some("s1-refused:1".to_string()),
+                    after_check: true,
+                },
+                || Err(SendRefused("run cancelled".to_string())),
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(ConnectorError::Refused {
+                kind: Refusal::SendRefused,
+                ..
+            })
+        ));
+
+        let after_refused = h.connectors.list_writes_for_test().await?;
+        assert_eq!(after_refused.len(), 1);
+        assert_eq!(after_refused[0].created_ms, before_refused[0].created_ms);
+        assert_eq!(
+            after_refused[0].updated_ms, before_refused[0].updated_ms,
+            "refused retry must restore prior updated_ms instead of extending expiry"
+        );
+
+        // 65 minutes later (24 h 05 m after the original send), the unretried unknown row expires.
+        h.connectors
+            .db_for_test()
+            .age_writes_by_ms(65 * minute_ms)
+            .await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let removed = h
+            .connectors
+            .db_for_test()
+            .purge_expired_writes(now - day_ms, now - 90_000)
+            .await?;
+        assert_eq!(removed, 1);
+    }
+
+    Ok(())
+}

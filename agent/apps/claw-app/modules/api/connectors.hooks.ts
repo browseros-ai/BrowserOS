@@ -20,10 +20,20 @@ import type { QueryClient } from '@tanstack/react-query'
 import { createMutation, createQuery } from 'react-query-kit'
 import { apiClient } from './client'
 
-/** Setup, every connector with accounts, then the featured ones. */
+/** Setup, every connector with accounts, then the featured ones (idle background reads). */
 export const useConnectors = createQuery<ConnectorsOverview>({
   queryKey: ['api', 'connectors'],
   fetcher: async () => (await apiClient()).getConnectors(),
+})
+
+/**
+ * Foreground Connectors page read: honors the server's 30-second account cache
+ * on mount and window focus without causing idle attention polls to hit the provider.
+ */
+export const useConnectorsPage = createQuery<ConnectorsOverview>({
+  queryKey: ['api', 'connectors', 'page'],
+  fetcher: async () =>
+    (await apiClient()).getConnectors({ refresh: 'foreground' }),
 })
 
 /** The connectors matching a search. Pass `skipToken` as the variables when there is none. */
@@ -162,6 +172,7 @@ export async function storeConnectors(
 ): Promise<void> {
   await queryClient.cancelQueries({ queryKey: useConnectors.getKey() })
   queryClient.setQueryData(useConnectors.getKey(), overview)
+  queryClient.setQueryData(useConnectorsPage.getKey(), overview)
   void queryClient.invalidateQueries({ queryKey: useConnectorSearch.getKey() })
 }
 

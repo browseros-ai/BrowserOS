@@ -567,8 +567,9 @@ async fn clocks_continue_at_minute_19_leaves_full_10_minutes_and_each_clock_expi
             .any(|op| matches!(op, FakeTabOp::Close { consent } if *consent == consent_tab))
     );
 
-    // Dismiss ended card so we can start fresh.
+    // Dismiss ended card and let the 10-minute quiet period elapse before starting a fresh ask.
     h.connectors.cancel(&req_id).await?;
+    advance_clock(Duration::from_secs(10 * 60 + 1)).await;
 
     // B) `asked` clock running out at 20m ends `timed_out`.
     let res_b = h
@@ -1443,14 +1444,14 @@ async fn ended_request_remembered_ten_minutes_joined_on_person_start_and_cleared
         other => panic!("expected Waiting joining person's request, got {other:?}"),
     }
 
-    // Cancel opens `ended`; `cancel` on the ended id dismisses `ended`.
+    // Cancel opens `ended`; `cancel` on the ended id dismisses the visible card only.
+    // The 10-minute agent quiet period for `(googlecalendar, work)` stays active across dismissal!
     let ov_ended = h.connectors.cancel(&person_req_id).await?;
     assert!(ov_ended.ended.is_some());
     let ov_dismissed = h.connectors.cancel(&person_req_id).await?;
     assert!(ov_dismissed.ended.is_none());
 
-    // After another cancel + 10 minutes elapsing, the agent's ask starts a fresh request!
-    let fresh1 = h
+    let repeat_after_dismiss = h
         .connectors
         .connect(
             ConnectAsk::ByAgent {
@@ -1458,16 +1459,83 @@ async fn ended_request_remembered_ten_minutes_joined_on_person_start_and_cleared
                 label: "work".to_string(),
                 reason: None,
                 asked_by: None,
-                session: SessionId::new("s-end2"),
+                session: SessionId::new("s-end-dismissed"),
             },
             Duration::ZERO,
         )
         .await?;
-    let fresh1_id = match fresh1 {
+    assert_eq!(
+        repeat_after_dismiss,
+        ConnectState::Cancelled,
+        "dismissing the quiet card must keep the 10-minute agent answer for (googlecalendar, work)"
+    );
+    assert!(
+        h.connectors.overview(None).await?.request.is_none(),
+        "dismissed ask must not reopen a new request inside 10 minutes"
+    );
+
+    // Declining an unrelated connector (`gmail`) must NOT erase the 10-minute quiet period
+    // for `(googlecalendar, work)` — nor vice versa.
+    let gmail_ask = h
+        .connectors
+        .connect(
+            ConnectAsk::ByAgent {
+                connector: "gmail".to_string(),
+                label: "work".to_string(),
+                reason: None,
+                asked_by: Some("Claude Code".to_string()),
+                session: SessionId::new("s-end-gmail"),
+            },
+            Duration::ZERO,
+        )
+        .await?;
+    let gmail_id = match gmail_ask {
         ConnectState::Waiting(r) => RequestId::new(r.id),
-        other => panic!("expected Waiting, got {other:?}"),
+        other => panic!("expected Waiting for unrelated gmail, got {other:?}"),
     };
-    h.connectors.cancel(&fresh1_id).await?;
+    h.connectors.cancel(&gmail_id).await?;
+
+    let repeat_cal_after_gmail = h
+        .connectors
+        .connect(
+            ConnectAsk::ByAgent {
+                connector: "googlecalendar".to_string(),
+                label: "work".to_string(),
+                reason: None,
+                asked_by: None,
+                session: SessionId::new("s-end-cal-again"),
+            },
+            Duration::ZERO,
+        )
+        .await?;
+    assert_eq!(
+        repeat_cal_after_gmail,
+        ConnectState::Cancelled,
+        "declining an unrelated connector must not clear googlecalendar's 10-minute quiet period"
+    );
+    assert!(h.connectors.overview(None).await?.request.is_none());
+
+    // A person can still resume `(googlecalendar, work)` explicitly during the quiet period.
+    h.synthetic.push_link_outcome(SyntheticLinkOutcome::Abandon);
+    let person_resume = h
+        .connectors
+        .connect(
+            ConnectAsk::ByPerson {
+                connector: "googlecalendar".to_string(),
+                label: "work".to_string(),
+                access: Access::ReadAndChange,
+                from: Some(COCKPIT_TAB),
+            },
+            Duration::ZERO,
+        )
+        .await?;
+    let resume_id = match person_resume {
+        ConnectState::Waiting(r) => RequestId::new(r.id),
+        other => panic!("expected Waiting when person resumes explicitly, got {other:?}"),
+    };
+    h.connectors.cancel(&resume_id).await?;
+
+    // Wait out the full 10-minute retention; afterward the agent's ask starts a fresh request!
     advance_clock(Duration::from_secs(10 * 60 + 1)).await;
     let fresh2 = h
         .connectors
@@ -1483,6 +1551,24 @@ async fn ended_request_remembered_ten_minutes_joined_on_person_start_and_cleared
         )
         .await?;
     assert!(matches!(fresh2, ConnectState::Waiting(_)));
+    let fresh_gmail = {
+        if let ConnectState::Waiting(r) = fresh2 {
+            h.connectors.cancel(&RequestId::new(r.id)).await?;
+        }
+        h.connectors
+            .connect(
+                ConnectAsk::ByAgent {
+                    connector: "gmail".to_string(),
+                    label: "work".to_string(),
+                    reason: None,
+                    asked_by: None,
+                    session: SessionId::new("s-end4"),
+                },
+                Duration::ZERO,
+            )
+            .await?
+    };
+    assert!(matches!(fresh_gmail, ConnectState::Waiting(_)));
     Ok(())
 }
 

@@ -274,7 +274,7 @@ async fn run_in_loaded_documents(session: &ProtocolSession, source: &str) {
     struct AddedScript {
         identifier: String,
     }
-    let guarded = url_scheme::guard_new_document_script(source, false);
+    let guarded = url_scheme::guard_internal_document_script(source);
     let added: Result<AddedScript, CoreError> = session
         .send(
             "Page.addScriptToEvaluateOnNewDocument",
@@ -611,7 +611,7 @@ impl InitScripts {
                         session,
                         BINDINGS_CONTROLLER_JS,
                         RunNow::Yes,
-                        ClearBinding::Yes,
+                        ScriptGuard::InternalBindingClearTransport,
                         None,
                         scope.removal_fence(admitted),
                     ),
@@ -692,9 +692,16 @@ impl InitScripts {
                         scope.sending_main_world();
                         let crash = scope.begin_protocol(&session);
                         let fence = scope.removal_fence(admitted);
-                        add_script(&session, source, RunNow::No, ClearBinding::No, None, fence)
-                            .await
-                            .map_err(|error| scope.protocol_error(&crash, &error))?
+                        add_script(
+                            &session,
+                            source,
+                            RunNow::No,
+                            ScriptGuard::UserInitScript,
+                            None,
+                            fence,
+                        )
+                        .await
+                        .map_err(|error| scope.protocol_error(&crash, &error))?
                     }
                     Reach::Binding(binding) => {
                         let hub = self.lock().hub.clone().ok_or_else(|| {
@@ -803,7 +810,15 @@ async fn add(
     fence: Option<TabFence>,
     _sent: &Sent<'_>,
 ) -> Result<Registration, CoreError> {
-    add_script(session, source, RunNow::No, ClearBinding::No, None, fence).await
+    add_script(
+        session,
+        source,
+        RunNow::No,
+        ScriptGuard::UserInitScript,
+        None,
+        fence,
+    )
+    .await
 }
 
 /// A binding's stub on a tab session whose plumbing it brings in first. Takes `&Sent`. A name
@@ -895,7 +910,7 @@ async fn add_binding(
         session,
         &binding.stub(),
         RunNow::Yes,
-        ClearBinding::No,
+        ScriptGuard::InternalBinding,
         Some(binding.cleanup()),
         scope.removal_fence(admitted),
     )
@@ -913,21 +928,27 @@ enum RunNow {
     Yes,
 }
 
-/// Whether the refused-document guard should also delete the raw CDP binding transport
-/// (`globalThis.__playwright__binding__`) on cockpit/`file:` documents.
+/// How [`add_script`] guards a `Page.addScriptToEvaluateOnNewDocument` script against refused
+/// `file:` and BrowserOS cockpit documents.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ClearBinding {
-    No,
-    Yes,
+enum ScriptGuard {
+    /// User init script: preserves top-level classic script scope and `"use strict"` directives
+    /// on ordinary web pages while aborting before running on refused documents.
+    UserInitScript,
+    /// Neo's own binding stub IIFE: skips refused documents silently without throwing.
+    InternalBinding,
+    /// Neo's own binding controller IIFE: skips refused documents silently and deletes the raw
+    /// `globalThis.__playwright__binding__` transport there.
+    InternalBindingClearTransport,
 }
 
 /// Registers `source` for new documents, in a task of its own, and returns the registration
 /// that removes it (and runs `cleanup`, when given, in the documents loaded then), holding
 /// `fence` while a dropped registration's removal is in flight.
 ///
-/// Every script is wrapped with [`url_scheme::guard_new_document_script`] so neither user init
-/// scripts nor binding stubs execute if the tab navigates into a `file:` or BrowserOS cockpit
-/// document (for example via the page's own `history.back()`).
+/// Every script is guarded so neither user init scripts nor binding stubs execute if the tab
+/// navigates into a `file:` or BrowserOS cockpit document (for example via the page's own
+/// `history.back()`).
 ///
 /// The command goes out from a task of its own, which the op awaits. The host drops an op's
 /// future at the run's stop or deadline, and that can land after the command was sent and before
@@ -938,7 +959,7 @@ async fn add_script(
     session: &ProtocolSession,
     source: &str,
     run_now: RunNow,
-    clear_binding: ClearBinding,
+    guard: ScriptGuard,
     cleanup: Option<String>,
     fence: Option<TabFence>,
 ) -> Result<Registration, CoreError> {
@@ -946,7 +967,13 @@ async fn add_script(
     struct AddedScript {
         identifier: String,
     }
-    let guarded = url_scheme::guard_new_document_script(source, clear_binding == ClearBinding::Yes);
+    let guarded = match guard {
+        ScriptGuard::UserInitScript => url_scheme::guard_new_document_script(source, false),
+        ScriptGuard::InternalBinding => url_scheme::guard_internal_document_script(source),
+        ScriptGuard::InternalBindingClearTransport => {
+            url_scheme::guard_new_document_script(source, true)
+        }
+    };
     let session = session.cancellation_endpoint();
     let params = if run_now == RunNow::Yes {
         json!({ "source": guarded, "runImmediately": true })
