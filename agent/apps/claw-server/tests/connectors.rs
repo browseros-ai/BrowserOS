@@ -18,11 +18,11 @@ use claw_server::{
         billing::{Billing, Secret},
         connectors::{
             Access, AccountId, AccountStatus, ActionClass, ActionEffect, ActionHints, ActionSpec,
-            Call, Called, ConnectorError, Connectors, Deps, KeySource, MAX_STORED_RESULT_BYTES,
-            NeedsAccountReason, PlanAsk, PlanRefusal, PlanRules, ProviderAccount,
-            ProviderAccountId, ProviderAccountStatus, ProviderError, RULES, Refusal, RejectKind,
-            SYNTHETIC_DEFAULT_KEY, Search, SendRefused, SetupStatus, Tier, Waits,
-            default_provider_factory,
+            Call, Called, ConnectorError, Connectors, Deps, FakePersonTabs, KeySource,
+            MAX_STORED_RESULT_BYTES, NeedsAccountReason, PlanAsk, PlanRefusal, PlanRules,
+            ProviderAccount, ProviderAccountId, ProviderAccountStatus, ProviderError, RULES,
+            Refusal, RejectKind, SYNTHETIC_DEFAULT_KEY, Search, SendRefused, SetupStatus, Tier,
+            Waits, default_provider_factory,
             provider::synthetic::{
                 DEFAULT_FILE_HOST, DEFAULT_PROJECT, RecordedRequest, Synthetic,
                 SyntheticLinkOutcome, SyntheticOutcome,
@@ -75,6 +75,7 @@ impl Harness {
         let connectors = Connectors::new(Deps {
             db: db.clone(),
             data_dir: data_dir.clone(),
+            tabs: Arc::new(FakePersonTabs::new()),
             billing,
             rules,
             waits,
@@ -247,6 +248,7 @@ async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes
         let connectors = Connectors::new(Deps {
             db: db.clone(),
             data_dir: dir.path().to_path_buf(),
+            tabs: Arc::new(FakePersonTabs::new()),
             billing: Billing::default(),
             rules: RULES,
             waits: Waits::default(),
@@ -313,6 +315,7 @@ async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes
     let connectors = Connectors::new(Deps {
         db,
         data_dir: dir.path().to_path_buf(),
+        tabs: Arc::new(FakePersonTabs::new()),
         billing: Billing::default(),
         rules: RULES,
         waits: Waits::default(),
@@ -2456,11 +2459,15 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
 
     // Accepted key succeeds, flips watch_configured to true, writes 0600 file.
     h.synthetic.set_unreachable(false);
-    let status = h
+    let saved_overview = h
         .connectors
         .set_key(Secret::new(CANARY.to_string()), false)
         .await?;
-    assert_eq!(status, SetupStatus::Ready);
+    assert_eq!(
+        saved_overview.setup,
+        claw_api::models::ConnectorsSetupState::Ready
+    );
+    assert!(!serde_json::to_string(&saved_overview)?.contains(CANARY));
     assert!(h.connectors.configured());
     watch_rx.changed().await?;
     assert!(*watch_rx.borrow());
@@ -2490,6 +2497,7 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
     let rebuilt = Connectors::new(Deps {
         db: h.db.clone(),
         data_dir: h.data_dir.clone(),
+        tabs: Arc::new(FakePersonTabs::new()),
         billing: Billing::default(),
         rules: RULES,
         waits: Waits::default(),
@@ -2504,7 +2512,10 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
     let mut rebuilt_watch = rebuilt.watch_configured();
     assert!(*rebuilt_watch.borrow());
     let after_forget = rebuilt.forget_key().await?;
-    assert_eq!(after_forget, SetupStatus::NotSetUp);
+    assert_eq!(
+        after_forget.setup,
+        claw_api::models::ConnectorsSetupState::NotSetUp
+    );
     assert!(!rebuilt.configured());
     rebuilt_watch.changed().await?;
     assert!(!*rebuilt_watch.borrow());
@@ -2515,6 +2526,7 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
     let with_env = Connectors::new(Deps {
         db: h.db.clone(),
         data_dir: h.data_dir.clone(),
+        tabs: Arc::new(FakePersonTabs::new()),
         billing: Billing::default(),
         rules: RULES,
         waits: Waits::default(),
@@ -2589,7 +2601,10 @@ async fn key_from_another_project_reports_count_and_marks_accounts_expired_when_
         .connectors
         .set_key(Secret::new("other-project-key".to_string()), true)
         .await?;
-    assert_eq!(replaced, SetupStatus::Ready);
+    assert_eq!(
+        replaced.setup,
+        claw_api::models::ConnectorsSetupState::Ready
+    );
 
     let after = h.connectors.search(Search::default()).await?;
     assert_eq!(after.accounts.len(), 2);

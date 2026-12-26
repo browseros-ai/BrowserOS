@@ -150,9 +150,34 @@ impl EmbeddedEngine {
         window_id: Option<i64>,
         activate: bool,
     ) -> Result<(TabId, TargetId), HostedError> {
+        self.open_reserved_tab_scoped(url, window_id, None, activate)
+            .await
+    }
+
+    /// Opens a host-reserved tab in an explicit window (and optional live `browserContextId` so
+    /// the browser enforces profile agreement and never picks a window in another profile).
+    pub async fn open_reserved_tab_in(
+        &self,
+        url: &str,
+        window_id: i64,
+        browser_context_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(TabId, TargetId), HostedError> {
+        self.open_reserved_tab_scoped(url, Some(window_id), browser_context_id, activate)
+            .await
+    }
+
+    async fn open_reserved_tab_scoped(
+        &self,
+        url: &str,
+        window_id: Option<i64>,
+        browser_context_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(TabId, TargetId), HostedError> {
         self.ensure_running()?;
         let stack = Arc::clone(&self.runtime.stack);
         let url = url.to_owned();
+        let browser_context_id = browser_context_id.map(str::to_owned);
         let waiter = self.runtime.handle().spawn(async move {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -166,8 +191,13 @@ impl EmbeddedEngine {
                 "url": "about:blank",
                 "background": !activate,
             });
-            if let (Some(window_id), Some(map)) = (window_id, create_params.as_object_mut()) {
-                map.insert("windowId".to_owned(), json!(window_id));
+            if let Some(map) = create_params.as_object_mut() {
+                if let Some(window_id) = window_id {
+                    map.insert("windowId".to_owned(), json!(window_id));
+                }
+                if let Some(context_id) = browser_context_id {
+                    map.insert("browserContextId".to_owned(), json!(context_id));
+                }
             }
             let (tab, target) = {
                 let _guard = tabs.begin_host_reserve();
@@ -242,6 +272,16 @@ impl EmbeddedEngine {
     #[must_use]
     pub fn host_reserved_tabs(&self) -> HashSet<TabId> {
         self.runtime.stack.dispatcher.tabs().host_reserved_tabs()
+    }
+
+    /// All currently tracked popups opened (directly or transitively) from `root`.
+    #[must_use]
+    pub fn host_reserved_descendants(&self, root: TabId) -> Vec<TabId> {
+        self.runtime
+            .stack
+            .dispatcher
+            .tabs()
+            .host_reserved_descendants(root)
     }
 
     /// All non-blank URLs observed on currently open host-reserved tabs and their popups.

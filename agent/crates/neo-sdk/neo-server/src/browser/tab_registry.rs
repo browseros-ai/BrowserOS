@@ -439,6 +439,28 @@ impl TabRegistry {
         self.lock().host_reserved.clone()
     }
 
+    /// All currently tracked tabs opened (directly or transitively) from `root`.
+    #[cfg(feature = "hosted-run")]
+    #[must_use]
+    pub(crate) fn host_reserved_descendants(&self, root: TabId) -> Vec<TabId> {
+        let state = self.lock();
+        let mut visited = HashSet::from([root]);
+        let mut descendants = Vec::new();
+        loop {
+            let mut added = false;
+            for (&popup, &opener) in state.popups.iter().chain(state.announced.openers.iter()) {
+                if visited.contains(&opener) && visited.insert(popup) {
+                    descendants.push(popup);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        descendants
+    }
+
     /// Every URL observed on any currently open host-reserved tab or its popups.
     #[cfg(feature = "hosted-run")]
     #[must_use]

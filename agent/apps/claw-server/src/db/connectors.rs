@@ -251,6 +251,24 @@ impl ConnectorsDb {
             .collect()
     }
 
+    pub async fn list_removing_accounts(&self) -> AppResult<Vec<AccountRow>> {
+        let rows = self
+            .db
+            .connection()
+            .query_all(Statement::from_string(
+                Sqlite,
+                "SELECT id, connector, label, address, address_confirmed,
+                        provider_account_id, access, state, needs_sign_in, created_ms
+                 FROM connector_accounts
+                 WHERE state = 'removing'
+                 ORDER BY created_ms ASC, id ASC",
+            ))
+            .await?;
+        rows.into_iter()
+            .map(|row| parse_account_row(&row).map_err(AppError::from))
+            .collect()
+    }
+
     pub async fn find_account_by_id(&self, id: &str) -> AppResult<Option<AccountRow>> {
         let row = self
             .db
@@ -419,6 +437,94 @@ impl ConnectorsDb {
             .await?;
         txn.commit().await?;
         Ok(deleted.rows_affected() == 1)
+    }
+
+    /// Atomically replaces `old_id` (and deletes its change ledger rows) with `new_row` under the
+    /// same `(connector, label)` when the person answers "a different account" during reconnect.
+    pub async fn replace_account_with_new(
+        &self,
+        old_id: &str,
+        new_row: &AccountRow,
+    ) -> Result<bool, AccountDbError> {
+        let txn = self
+            .db
+            .connection()
+            .begin()
+            .await
+            .map_err(|err| AccountDbError::Db(AppError::from(err)))?;
+        txn.execute(Statement::from_sql_and_values(
+            Sqlite,
+            "DELETE FROM connector_writes WHERE account_id = ?",
+            [old_id.into()],
+        ))
+        .await
+        .map_err(|err| AccountDbError::Db(AppError::from(err)))?;
+        let deleted = txn
+            .execute(Statement::from_sql_and_values(
+                Sqlite,
+                "DELETE FROM connector_accounts WHERE id = ? AND state = 'active'",
+                [old_id.into()],
+            ))
+            .await
+            .map_err(|err| AccountDbError::Db(AppError::from(err)))?;
+        if deleted.rows_affected() != 1 {
+            return Ok(false);
+        }
+        let inserted = txn
+            .execute(Statement::from_sql_and_values(
+                Sqlite,
+                "INSERT INTO connector_accounts (
+                    id, connector, label, address, address_confirmed,
+                    provider_account_id, access, state, needs_sign_in, created_ms
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    new_row.id.clone().into(),
+                    new_row.connector.clone().into(),
+                    new_row.label.clone().into(),
+                    new_row.address.clone().into(),
+                    i64::from(new_row.address_confirmed).into(),
+                    new_row.provider_account_id.clone().into(),
+                    new_row.access.as_str().into(),
+                    new_row.state.as_str().into(),
+                    i64::from(new_row.needs_sign_in).into(),
+                    new_row.created_ms.into(),
+                ],
+            ))
+            .await;
+        match inserted {
+            Ok(_) => {
+                txn.commit()
+                    .await
+                    .map_err(|err| AccountDbError::Db(AppError::from(err)))?;
+                Ok(true)
+            }
+            Err(err) => Err(classify_account_write_error(err)),
+        }
+    }
+
+    /// Counts change ledger rows recorded for `account_id` at or after `since_ms` (used for
+    /// `recentChanges` wording in `confirm_identity`; never skips the prompt).
+    pub async fn count_recent_writes_for_account(
+        &self,
+        account_id: &str,
+        since_ms: i64,
+    ) -> AppResult<i32> {
+        let row = self
+            .db
+            .connection()
+            .query_one(Statement::from_sql_and_values(
+                Sqlite,
+                "SELECT COUNT(*) AS cnt
+                 FROM connector_writes
+                 WHERE account_id = ? AND created_ms >= ?",
+                [account_id.into(), since_ms.into()],
+            ))
+            .await?;
+        let count: i64 = match row {
+            Some(r) => r.try_get("", "cnt").map_err(AppError::from)?,
+            None => 0,
+        };
+        Ok(i32::try_from(count).unwrap_or(i32::MAX))
     }
 
     /// Claims a change intent in one SQLite transaction before `before_send` and `Provider::run`.

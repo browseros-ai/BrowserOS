@@ -495,6 +495,7 @@ async fn prepare_failure_and_401_stop_before_run() -> anyhow::Result<()> {
     let connectors = Connectors::new(Deps {
         db,
         data_dir: dir.path().to_path_buf(),
+        tabs: Arc::new(claw_server::services::connectors::FakePersonTabs::new()),
         billing: Billing::default(),
         rules: RULES,
         waits: Waits {
@@ -1221,6 +1222,7 @@ async fn oversize_reply_handled_per_design_7_8_through_connectors_module() -> an
     let connectors = Connectors::new(Deps {
         db,
         data_dir: dir.path().to_path_buf(),
+        tabs: Arc::new(claw_server::services::connectors::FakePersonTabs::new()),
         billing: Billing::default(),
         rules: RULES,
         waits: Waits {

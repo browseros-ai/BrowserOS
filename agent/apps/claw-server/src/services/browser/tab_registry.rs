@@ -138,6 +138,26 @@ impl TabRegistry {
         propagate_host_reserved(&mut maps);
     }
 
+    /// Returns all live tab ids opened (directly or transitively) from `root_tab_id`.
+    pub async fn descendants_of(&self, root_tab_id: i64) -> Vec<i64> {
+        let maps = self.maps.read().await;
+        let mut visited = HashSet::from([root_tab_id]);
+        let mut descendants = Vec::new();
+        loop {
+            let mut added = false;
+            for (&tab, &opener) in &maps.opener_by_tab {
+                if visited.contains(&opener) && visited.insert(tab) {
+                    descendants.push(tab);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        descendants
+    }
+
     /// Whether `tab_id` (or any opener in its chain, or a recently closed reserved tab) is
     /// host-reserved and must never be recorded.
     pub async fn is_host_reserved(&self, tab_id: i64) -> bool {

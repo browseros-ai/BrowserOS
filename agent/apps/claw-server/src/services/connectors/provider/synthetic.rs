@@ -184,8 +184,12 @@ struct World {
     link_urls: VecDeque<Url>,
     /// Queued errors for `delete()`.
     delete_outcomes: VecDeque<Result<(), ProviderError>>,
+    /// Optional one-shot gate pausing the next `delete()` call (`started`, `release`).
+    delete_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// Scripted file downloads keyed by URL string.
     files: HashMap<String, Vec<u8>>,
+    /// Most recently created pending account id from `link()`.
+    latest_linked_id: Option<ProviderAccountId>,
     requests: Vec<RecordedRequest>,
 }
 
@@ -235,7 +239,9 @@ impl Synthetic {
                 link_outcomes: VecDeque::new(),
                 link_urls: VecDeque::new(),
                 delete_outcomes: VecDeque::new(),
+                delete_gate: None,
                 files: HashMap::new(),
+                latest_linked_id: None,
                 requests: Vec::new(),
             })),
         }
@@ -319,6 +325,32 @@ impl Synthetic {
 
     pub fn set_unreachable(&self, unreachable: bool) {
         self.lock_world().unreachable = unreachable;
+    }
+
+    pub fn set_provider_name(&self, name: impl Into<String>) {
+        self.lock_world().provider_name = name.into();
+    }
+
+    pub fn set_account_identity(
+        &self,
+        id: &ProviderAccountId,
+        display: Option<String>,
+        confirmed_address: Option<String>,
+    ) {
+        let mut world = self.lock_world();
+        if let Some(entry) = world.accounts.iter_mut().find(|a| a.account.id == *id) {
+            entry.account.display = display;
+            entry.confirmed_address = confirmed_address;
+        }
+    }
+
+    #[must_use]
+    pub fn latest_linked_account_id(&self) -> Option<ProviderAccountId> {
+        self.lock_world().latest_linked_id.clone()
+    }
+
+    pub fn gate_next_delete(&self, started: Arc<Notify>, release: Arc<Notify>) {
+        self.lock_world().delete_gate = Some((started, release));
     }
 
     pub fn register_connector(&self, info: ConnectorInfo) {
@@ -684,6 +716,7 @@ impl Provider for SyntheticProvider {
             confirmed_address: None,
             pending_transition: transition,
         });
+        world.latest_linked_id = Some(pending_id.clone());
         Ok(Link {
             pending_account_id: pending_id,
             redirect_url,
@@ -691,6 +724,11 @@ impl Provider for SyntheticProvider {
     }
 
     async fn delete(&self, account: &ProviderAccountId) -> Result<(), ProviderError> {
+        let gate = self.lock_world().delete_gate.take();
+        if let Some((started, release)) = gate {
+            started.notify_waiters();
+            release.notified().await;
+        }
         let mut world = self.lock_world();
         let project_id = self.auth_project(&world)?;
         world.requests.push(RecordedRequest::Delete {

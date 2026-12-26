@@ -5,11 +5,18 @@
 //! never appear in script-facing types (`Search`, `Found`, `Call`, `Called`).
 
 use super::{inert::Inert, plan::PlanRefusal};
-use crate::db::connectors::AccountAccess;
+use crate::{db::connectors::AccountAccess, ids::SessionId};
+use browseros_core::TabId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use ulid::Ulid;
+
+/// Canonical overview returned by `Connectors::overview` and every cockpit mutation route.
+pub type Overview = claw_api::models::ConnectorsOverview;
+
+/// Wire view of an open connect or reconnect request (never carries consent URLs or provider ids).
+pub type RequestView = claw_api::models::ConnectorConnectRequest;
 
 macro_rules! opaque_id {
     ($name:ident, $prefix:literal) => {
@@ -213,6 +220,69 @@ pub struct AccountSummary {
     pub access: Access,
 }
 
+/// Snapshot of a connected local account returned on `ConnectState::Connected`.
+/// Carries only the local `AccountId`, never a provider account id or consent URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    pub id: AccountId,
+    pub connector: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    pub address_confirmed: bool,
+    pub status: AccountStatus,
+    pub access: Access,
+    pub connected_at: String,
+}
+
+/// How a connect or reconnect request is initiated (design sections 5 and 7.4).
+#[derive(Debug, Clone)]
+pub enum ConnectAsk {
+    /// Raised by an agent (`neo.connectAccount`). Opens nothing; waits in `asked` for Continue.
+    ByAgent {
+        connector: String,
+        label: String,
+        reason: Option<String>,
+        asked_by: Option<String>,
+        session: SessionId,
+    },
+    /// Started directly by the person from the Connectors page.
+    ByPerson {
+        connector: String,
+        label: String,
+        access: Access,
+        from: Option<TabId>,
+    },
+    /// Started directly by the person pressing Reconnect on an existing local account.
+    Reconnect {
+        account: AccountId,
+        access: Access,
+        from: Option<TabId>,
+    },
+}
+
+/// Person's confirmation sent to `Connectors::confirm` (design sections 5, 7.4, 7.5, and 9).
+#[derive(Debug, Clone)]
+pub enum Confirm {
+    /// Continue: answers an agent ask, reopens a paused sign-in, or restarts sign-in from
+    /// `authorizing` or `confirm_identity` ("Sign in again").
+    Continue { access: Access, from: Option<TabId> },
+    /// Answers `confirm_identity` after a reconnect. Both `same` and `access` are required;
+    /// omitting `access` is refused with [`Refusal::InvalidInput`].
+    Account { same: bool, access: Option<Access> },
+}
+
+/// Outcome returned by `Connectors::connect` (design sections 4 and 5).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectState {
+    Connected(AccountView),
+    Waiting(RequestView),
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
 /// Request for `Connectors::call` (`neo.callConnector`).
 #[derive(Debug, Clone)]
 pub struct Call {
@@ -342,10 +412,14 @@ pub enum Refusal {
     DifferentProject { account_count: usize },
     /// Provider could not be reached when verifying a key (HTTP 503).
     ProviderUnreachable,
-    /// A connect request is currently open, blocking key changes or label conflicts (HTTP 409).
+    /// A connect request is currently open, blocking key changes, other connects, or label conflicts (HTTP 409).
     RequestOpen,
     /// Local account id does not exist or is not owned by this user (HTTP 404).
     AccountNotFound,
+    /// Connect request id does not match any open or remembered ended request (HTTP 404).
+    RequestNotFound,
+    /// Connector already holds the maximum number of active accounts (HTTP 422 `limit_reached`).
+    LimitReached,
     /// Active label already exists for this connector (HTTP 409).
     LabelTaken,
     /// Label violates `[a-z][a-z0-9-]{0,23}` (HTTP 422).

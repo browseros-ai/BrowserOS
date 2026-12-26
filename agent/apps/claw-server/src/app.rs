@@ -14,6 +14,10 @@ use crate::{
         browser::{BrowserService, TabRegistry},
         capture::{CaptureHub, CdpPortTransport, LiveSessionTabs},
         cockpit::{CockpitQuery, SessionVisualService, TabActivityRecord, TabActivityService},
+        connectors::{
+            Connectors, Deps as ConnectorDeps, EngineTabs, RULES as CONNECTOR_RULES,
+            Waits as ConnectorWaits, default_provider_factory_from_env,
+        },
         harness::HarnessService,
         harness_skills::{ManagedSkills, managed_skills},
         neo::{EngineLaunch, NeoEngine},
@@ -23,7 +27,7 @@ use crate::{
         replay::ReplayService,
         screenshots::ScreenshotService,
         session_efficiency::SessionEfficiencyService,
-        sessions::{Sessions, TargetBindings},
+        sessions::{SessionStopReason, Sessions, TargetBindings},
         skill_runs::SkillRunService,
         skills::SkillService,
     },
@@ -83,6 +87,8 @@ pub struct AppState {
     pub extension_updates: Arc<crate::services::extension_updates::ExtensionUpdates>,
     /// ultrafast. Without a billing gateway in this build it reads as no plan and refuses the rest.
     pub billing: Arc<crate::services::billing::Billing>,
+    /// Connectors service (accounts, actions, connect requests, private key custody).
+    pub connectors: Arc<Connectors>,
     /// The decisions worker pursue reaches the decision model and the writer through.
     pub decisions: Arc<crate::services::decisions::Decisions>,
     /// Where a release build reads whether ultrafast is on sale; `None` sells without asking.
@@ -139,12 +145,26 @@ const HELP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 6
 fn register_takeovers(
     sessions: &Sessions,
     help: Arc<crate::services::help::HelpRegistry>,
+    connectors: Arc<Connectors>,
 ) -> TakeoverHook {
+    // Compose both stop listeners on the single session stop hook: human help ends on every
+    // teardown as before, while connector `asked` requests survive quiet completion and end
+    // early only on an explicit stop by the person or a server shutdown (design 7.4).
     sessions.set_stop_hook(Arc::new({
         let help = help.clone();
-        move |session| {
+        let connectors = connectors.clone();
+        move |session, reason| {
             let help = help.clone();
-            Box::pin(async move { help.finish_session(&session).await })
+            let connectors = connectors.clone();
+            Box::pin(async move {
+                help.finish_session(&session).await;
+                if matches!(
+                    reason,
+                    SessionStopReason::OperatorStop | SessionStopReason::Shutdown
+                ) {
+                    connectors.task_stopped(&session).await;
+                }
+            })
         }
     }));
     Arc::new(move |owner, info| {
@@ -304,7 +324,7 @@ impl AppState {
         ));
         let profiles = Arc::new(ProfileService::new(store.clone()));
         let session_efficiency = Arc::new(SessionEfficiencyService::new_with_analytics(
-            database,
+            database.clone(),
             analytics_sink.clone(),
         ));
         let sessions = Sessions::new_with_analytics(
@@ -374,8 +394,33 @@ impl AppState {
             browser.clone(),
             tab_activity.clone(),
         ));
+        let neo = NeoEngine::disabled("the Playwright engine has not been started");
+        let billing = Arc::new(
+            crate::services::billing::Billing::open(
+                billing_config,
+                config.browserclaw_dir.clone(),
+                shutdown.child_token(),
+            )
+            .await,
+        );
+        let connector_tabs = Arc::new(EngineTabs::new(
+            browser.clone(),
+            tab_registry.clone(),
+            neo.clone(),
+        ));
+        let connectors = Arc::new(Connectors::new(ConnectorDeps {
+            db: database,
+            data_dir: config.browserclaw_dir.clone(),
+            tabs: connector_tabs,
+            billing: (*billing).clone(),
+            rules: CONNECTOR_RULES,
+            waits: ConnectorWaits::default(),
+            provider_factory: default_provider_factory_from_env(),
+            cancel: shutdown.child_token(),
+            env_key: ConnectorDeps::env_key_from_process(),
+        }));
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
-        let takeovers = register_takeovers(&sessions, help.clone());
+        let takeovers = register_takeovers(&sessions, help.clone(), connectors.clone());
         let page_hold = PageHoldService::new(
             config.behavior.working_overlay,
             takeovers,
@@ -397,14 +442,6 @@ impl AppState {
                 let _ = session_efficiency.queue_finalize(session_id);
             }
         }));
-        let billing = Arc::new(
-            crate::services::billing::Billing::open(
-                billing_config,
-                config.browserclaw_dir.clone(),
-                shutdown.child_token(),
-            )
-            .await,
-        );
         let decisions = Arc::new(crate::services::decisions::Decisions::for_build());
         Ok(Self {
             config,
@@ -439,7 +476,7 @@ impl AppState {
             targets,
             session_efficiency,
             browser,
-            neo: NeoEngine::disabled("the Playwright engine has not been started"),
+            neo,
             visuals,
             capture,
             cockpit,
@@ -448,6 +485,7 @@ impl AppState {
             claude_desktop,
             extension_updates: Arc::default(),
             billing,
+            connectors,
             decisions,
             plan_offer: None,
             shutdown,
@@ -703,5 +741,251 @@ mod tests {
                 "Cannot resolve the user home directory because neither HOME nor USERPROFILE is set"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn stop_hook_composes_human_help_and_connectors_by_reason() -> anyhow::Result<()> {
+        use super::{
+            AuditLog, Connectors, Database, SessionTabLedger, Sessions, register_takeovers,
+        };
+        use crate::identity::{ClientIdentity, ClientInfo};
+        use crate::services::billing::{Billing, Secret};
+        use crate::services::connectors::provider::synthetic::Synthetic;
+        use crate::services::connectors::{
+            Access, Confirm, ConnectAsk, ConnectState, Deps, FakePersonTabs, RULES, RequestId,
+            SYNTHETIC_DEFAULT_KEY, Waits,
+        };
+        use crate::services::help::HelpOpenParams;
+        use browseros_core::TabId;
+        use claw_api::models::ConnectorRequestStatus;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempdir()?;
+        let browserclaw_dir = dir.path().join("browserclaw");
+        tokio::fs::create_dir_all(&browserclaw_dir).await?;
+        let db = Database::open(browserclaw_dir.join(DATABASE_FILENAME)).await?;
+        let audit_log = Arc::new(AuditLog::new(db.clone()));
+        let session_tabs = Arc::new(SessionTabLedger::new(db.clone()));
+        let sessions = Sessions::new(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(300),
+            Duration::from_secs(300),
+            Duration::from_secs(300),
+            Duration::from_secs(60),
+        );
+        let help = Arc::new(crate::services::help::HelpRegistry::new(
+            Duration::from_secs(60),
+        ));
+
+        let synth = Synthetic::with_default_fixture();
+        let tabs = Arc::new(FakePersonTabs::empty());
+        let cockpit_tab = TabId(900);
+        tabs.add_window(1, "live-profile-1", true);
+        tabs.add_cockpit_tab(cockpit_tab, 1, Some("live-profile-1".to_string()));
+        let connectors = Arc::new(Connectors::new(Deps {
+            db,
+            data_dir: browserclaw_dir,
+            tabs,
+            billing: Billing::default(),
+            rules: RULES,
+            waits: Waits::default(),
+            provider_factory: synth.factory(),
+            cancel: CancellationToken::new(),
+            env_key: None,
+        }));
+        connectors
+            .set_key(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string()), false)
+            .await?;
+
+        // Install the exact production stop-hook composition from `app.rs`.
+        let _ = register_takeovers(&sessions, help.clone(), connectors.clone());
+
+        let client_info = ClientInfo {
+            name: "claude-code".to_string(),
+            version: "1.0.0".to_string(),
+            title: None,
+        };
+        let agent = ClientIdentity::resolve(&client_info, &[]);
+
+        // 1. Quiet completion: human help ends, connector `asked` request survives.
+        let quiet_sess = sessions.mint(agent.clone(), client_info.clone()).await?;
+        help.open(
+            quiet_sess.id(),
+            HelpOpenParams {
+                request_id: "hq1".to_string(),
+                reason: "Need login".to_string(),
+                details: None,
+                resume_hint: None,
+                kind: None,
+                browser_tab_id: Some(1),
+                url: None,
+                title: None,
+            },
+        )
+        .await;
+        let quiet_ask = connectors
+            .connect(
+                ConnectAsk::ByAgent {
+                    connector: "gmail".to_string(),
+                    label: "quiet".to_string(),
+                    reason: None,
+                    asked_by: Some("Claude Code".to_string()),
+                    session: quiet_sess.id().clone(),
+                },
+                Duration::ZERO,
+            )
+            .await?;
+        let quiet_req_id = match quiet_ask {
+            ConnectState::Waiting(r) => RequestId::new(r.id),
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        sessions
+            .remove(quiet_sess.id(), "closed", Some("completed"))
+            .await?;
+        assert!(
+            help.get(quiet_sess.id()).await.is_none(),
+            "human help must still end on quiet completion"
+        );
+        assert_eq!(
+            connectors
+                .overview(None)
+                .await?
+                .request
+                .as_ref()
+                .map(|r| r.id.as_str()),
+            Some(quiet_req_id.as_str()),
+            "asked connect request must survive quiet completion"
+        );
+        connectors.cancel(&quiet_req_id).await?;
+
+        // 2. Operator stop while `asked`: both human help and `asked` request end.
+        let stop_sess = sessions.mint(agent.clone(), client_info.clone()).await?;
+        help.open(
+            stop_sess.id(),
+            HelpOpenParams {
+                request_id: "hs1".to_string(),
+                reason: "Need login".to_string(),
+                details: None,
+                resume_hint: None,
+                kind: None,
+                browser_tab_id: Some(1),
+                url: None,
+                title: None,
+            },
+        )
+        .await;
+        let stop_ask = connectors
+            .connect(
+                ConnectAsk::ByAgent {
+                    connector: "gmail".to_string(),
+                    label: "stopped".to_string(),
+                    reason: None,
+                    asked_by: Some("Claude Code".to_string()),
+                    session: stop_sess.id().clone(),
+                },
+                Duration::ZERO,
+            )
+            .await?;
+        assert!(matches!(stop_ask, ConnectState::Waiting(_)));
+        sessions.cancel_by_session(stop_sess.id()).await?;
+        assert!(help.get(stop_sess.id()).await.is_none());
+        assert!(
+            connectors.overview(None).await?.request.is_none(),
+            "operator stop must drop the session's asked request"
+        );
+
+        // 3. Operator stop while `authorizing`: human help ends, `authorizing` request stays open.
+        let auth_sess = sessions.mint(agent.clone(), client_info.clone()).await?;
+        help.open(
+            auth_sess.id(),
+            HelpOpenParams {
+                request_id: "ha1".to_string(),
+                reason: "Need login".to_string(),
+                details: None,
+                resume_hint: None,
+                kind: None,
+                browser_tab_id: Some(1),
+                url: None,
+                title: None,
+            },
+        )
+        .await;
+        let auth_ask = connectors
+            .connect(
+                ConnectAsk::ByAgent {
+                    connector: "gmail".to_string(),
+                    label: "authorizing-label".to_string(),
+                    reason: None,
+                    asked_by: Some("Claude Code".to_string()),
+                    session: auth_sess.id().clone(),
+                },
+                Duration::ZERO,
+            )
+            .await?;
+        let auth_req_id = match auth_ask {
+            ConnectState::Waiting(r) => RequestId::new(r.id),
+            other => panic!("expected Waiting, got {other:?}"),
+        };
+        connectors
+            .confirm(
+                &auth_req_id,
+                Confirm::Continue {
+                    access: Access::Read,
+                    from: Some(cockpit_tab),
+                },
+            )
+            .await?;
+        sessions.cancel_by_session(auth_sess.id()).await?;
+        assert!(help.get(auth_sess.id()).await.is_none());
+        assert_eq!(
+            connectors
+                .overview(None)
+                .await?
+                .request
+                .as_ref()
+                .map(|r| r.status),
+            Some(ConnectorRequestStatus::Authorizing),
+            "operator stop must leave an authorizing request alone"
+        );
+        connectors.cancel(&auth_req_id).await?;
+
+        // 4. Shutdown while `asked`: both human help and `asked` request end.
+        let shut_sess = sessions.mint(agent, client_info).await?;
+        help.open(
+            shut_sess.id(),
+            HelpOpenParams {
+                request_id: "hsh1".to_string(),
+                reason: "Need login".to_string(),
+                details: None,
+                resume_hint: None,
+                kind: None,
+                browser_tab_id: Some(1),
+                url: None,
+                title: None,
+            },
+        )
+        .await;
+        let shut_ask = connectors
+            .connect(
+                ConnectAsk::ByAgent {
+                    connector: "gmail".to_string(),
+                    label: "shutdown-label".to_string(),
+                    reason: None,
+                    asked_by: Some("Claude Code".to_string()),
+                    session: shut_sess.id().clone(),
+                },
+                Duration::ZERO,
+            )
+            .await?;
+        assert!(matches!(shut_ask, ConnectState::Waiting(_)));
+        sessions.shutdown().await?;
+        assert!(help.get(shut_sess.id()).await.is_none());
+        assert!(
+            connectors.overview(None).await?.request.is_none(),
+            "shutdown must drop open asked requests"
+        );
+
+        Ok(())
     }
 }

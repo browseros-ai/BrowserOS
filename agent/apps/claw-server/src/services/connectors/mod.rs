@@ -9,7 +9,9 @@ pub mod inert;
 mod key_store;
 pub mod plan;
 pub mod provider;
+mod requests;
 pub mod reviewed;
+pub mod tabs;
 pub mod types;
 pub mod validate;
 
@@ -25,10 +27,14 @@ pub use provider::{
     },
     default_provider_factory, default_provider_factory_from_env,
 };
+pub use tabs::{
+    CONNECTORS_PAGE_URL, EngineTabs, FakePersonTabs, FakeTabOp, PersonTabs, Place, TabError,
+};
 pub use types::{
-    Access, AccountId, AccountStatus, AccountSummary, ActionClass, ActionEffect, ActionHints,
-    ActionSummary, Call, Called, ConnectorError, Found, KeySource, NeedsAccountReason,
-    ProviderAccountId, Refusal, RejectKind, RequestId, Search, SendRefused, SetupStatus,
+    Access, AccountId, AccountStatus, AccountSummary, AccountView, ActionClass, ActionEffect,
+    ActionHints, ActionSummary, Call, Called, Confirm, ConnectAsk, ConnectState, ConnectorError,
+    Found, KeySource, NeedsAccountReason, Overview, ProviderAccountId, Refusal, RejectKind,
+    RequestId, RequestView, Search, SendRefused, SetupStatus,
 };
 
 use crate::{
@@ -42,24 +48,44 @@ use crate::{
     },
     services::billing::{Billing, Secret, ULTRAFAST_FEATURE},
 };
+use chrono::{DateTime, SecondsFormat, Utc};
+use claw_api::models::{
+    Connector as WireConnector, ConnectorAccount as WireConnectorAccount,
+    ConnectorAccountStatus as WireConnectorAccountStatus,
+    ConnectorAddAccountPolicy as WireAddAccountPolicy, ConnectorsKeySource as WireKeySource,
+    ConnectorsOverview, ConnectorsSetupState as WireSetupState,
+};
 use key_store::KeyStore;
+use requests::{OpenRequest, RequestRegistry};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::{
+    sync::{Mutex, RwLock, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Environment variable that overrides the saved key in `connectors.json`.
 pub const KEY_ENV: &str = "CLAW_CONNECTORS_KEY";
+
+/// Maximum active accounts allowed per connector on this computer (design 8 & 9).
+pub const ACCOUNT_LIMIT: usize = 5;
+
+/// One-word switch for the automatic post-sign-in address read (design 7.5).
+/// Setting this to `false` skips the automatic `IDENTITY_READS` call after sign-in; explicit
+/// `check_address` still performs one read when the person asks, and reconnects then always
+/// ask `confirm_identity`.
+pub const AUTO_ADDRESS_READ_ON_SIGN_IN: bool = true;
 
 /// Maximum reply size accepted from `Provider::run` (design 7.8: 1 MB).
 pub const MAX_REPLY_BYTES: usize = 1024 * 1024;
@@ -74,7 +100,7 @@ const MAX_SEARCH_LIMIT: u8 = 10;
 /// Timing knobs for `Connectors` (passed as plain data, no clock trait needed).
 #[derive(Debug, Clone)]
 pub struct Waits {
-    /// How long the provider's `accounts()` list is cached (design 7.5: 30 s).
+    /// How long the provider's `accounts()` list is cached for `search` and `call` (design 7.5: 30 s).
     pub account_list_ttl: Duration,
     /// How long hydrated `ActionSpec` entries stay cached.
     pub action_cache_ttl: Duration,
@@ -86,6 +112,24 @@ pub struct Waits {
     pub ledger_retention: Duration,
     /// How often the background purge timer sweeps expired ledger rows.
     pub ledger_purge_interval: Duration,
+    /// Clock for `asked` state, started on entering `asked` (design 7.4: 20 minutes).
+    pub asked_timeout: Duration,
+    /// Clock for `authorizing` state, started on entering `authorizing` (design 7.4: 10 minutes).
+    pub authorizing_timeout: Duration,
+    /// Clock for `confirm_identity` state, started on entering `confirm_identity` (design 7.4: 10 minutes).
+    pub confirm_identity_timeout: Duration,
+    /// How long an ended-without-connecting request is remembered (design 7.4: 10 minutes).
+    pub ended_retention: Duration,
+    /// Deadline for one post-sign-in / `check_address` identity read (design 7.5: 15 seconds).
+    pub address_read_timeout: Duration,
+    /// Poll interval while a connect request is `authorizing`.
+    pub authorize_poll_interval: Duration,
+    /// Retry interval while any account row is in `removing`.
+    pub remove_retry_interval: Duration,
+    /// Cooldown before idle `overview(None)` re-probes an unreachable provider.
+    pub overview_unreachable_cooldown: Duration,
+    /// Whether to run the automatic post-sign-in `IDENTITY_READS` read (defaults to [`AUTO_ADDRESS_READ_ON_SIGN_IN`]).
+    pub auto_address_read: bool,
 }
 
 impl Default for Waits {
@@ -97,6 +141,15 @@ impl Default for Waits {
             sending_stale: Duration::from_secs(90),
             ledger_retention: Duration::from_secs(24 * 60 * 60),
             ledger_purge_interval: Duration::from_secs(5 * 60),
+            asked_timeout: Duration::from_secs(20 * 60),
+            authorizing_timeout: Duration::from_secs(10 * 60),
+            confirm_identity_timeout: Duration::from_secs(10 * 60),
+            ended_retention: Duration::from_secs(10 * 60),
+            address_read_timeout: Duration::from_secs(15),
+            authorize_poll_interval: Duration::from_secs(1),
+            remove_retry_interval: Duration::from_secs(5),
+            overview_unreachable_cooldown: Duration::from_secs(60),
+            auto_address_read: AUTO_ADDRESS_READ_ON_SIGN_IN,
         }
     }
 }
@@ -105,6 +158,7 @@ impl Default for Waits {
 pub struct Deps {
     pub db: Database,
     pub data_dir: PathBuf,
+    pub tabs: Arc<dyn PersonTabs>,
     pub billing: Billing,
     pub rules: PlanRules,
     pub waits: Waits,
@@ -142,6 +196,9 @@ struct RuntimeState {
     setup: SetupStatus,
     key_source: KeySource,
     account_list_cache: Option<(Vec<ProviderAccount>, Instant)>,
+    catalog_cache: Option<(Vec<ConnectorInfo>, Instant)>,
+    catalog_by_id: HashMap<String, ConnectorInfo>,
+    last_unreachable_at: Option<Instant>,
     action_cache: HashMap<String, (ActionSpec, Instant)>,
 }
 
@@ -150,19 +207,28 @@ type PendingDropSettles = Arc<StdMutex<HashMap<String, Vec<watch::Receiver<bool>
 struct Inner {
     db: ConnectorsDb,
     key_store: KeyStore,
+    tabs: Arc<dyn PersonTabs>,
     billing: Billing,
     rules: PlanRules,
     waits: Waits,
     provider_factory: ProviderFactory,
     env_key: Option<Secret>,
     state: Mutex<RuntimeState>,
+    requests: Mutex<RequestRegistry>,
+    /// Serializes authorizing poll / timeout-rescue passes without blocking `cancel()`.
+    authorize_poll_lock: Mutex<()>,
     /// Shared lock around provider pin preparation: normal calls take a read lock, while
-    /// ticket 04's post-sign-in address read holds the write lock across `prepare` and `run`
-    /// so no concurrent call can drop the freshly signed-in account from pins mid-read.
+    /// post-sign-in / `check_address` reads hold the write lock across `prepare` and `run`
+    /// so no concurrent call can drop an unrecorded account from pins mid-read.
     pub(crate) prepare_lock: RwLock<()>,
     configured_tx: watch::Sender<bool>,
-    /// Set by ticket 04 while a connect request is open so key mutations refuse cleanly.
+    /// Monotonically bumped whenever a connect request opens, changes, or ends, ticking
+    /// `/api/v1/help/events` without requiring polling.
+    request_changes_tx: watch::Sender<u64>,
+    /// True while a connect request is open so key mutations refuse cleanly.
     request_open: AtomicBool,
+    /// True while the background `removing`-row retry task is running.
+    remove_retry_running: AtomicBool,
     /// Tracks synchronous drop-guard settles so a subsequent `call` awaits settlement of a
     /// just-dropped future before reading SQLite, avoiding any race against `InFlight`.
     pending_drop_settles: PendingDropSettles,
@@ -226,11 +292,13 @@ impl Connectors {
         };
 
         let (configured_tx, _) = watch::channel(configured);
+        let (request_changes_tx, _) = watch::channel(0u64);
         let purge_cancel = deps.cancel.child_token();
 
         let inner = Arc::new(Inner {
             db: db.clone(),
             key_store,
+            tabs: deps.tabs,
             billing: deps.billing,
             rules: deps.rules,
             waits: deps.waits.clone(),
@@ -242,11 +310,18 @@ impl Connectors {
                 setup,
                 key_source,
                 account_list_cache: None,
+                catalog_cache: None,
+                catalog_by_id: HashMap::new(),
+                last_unreachable_at: None,
                 action_cache: HashMap::new(),
             }),
+            requests: Mutex::new(RequestRegistry::default()),
+            authorize_poll_lock: Mutex::new(()),
             prepare_lock: RwLock::new(()),
             configured_tx,
+            request_changes_tx,
             request_open: AtomicBool::new(false),
+            remove_retry_running: AtomicBool::new(false),
             pending_drop_settles: Arc::new(StdMutex::new(HashMap::new())),
             purge_cancel: purge_cancel.clone(),
         });
@@ -289,6 +364,20 @@ impl Connectors {
         self.inner.configured_tx.subscribe()
     }
 
+    /// Watch channel whose counter increments whenever a connect request opens, changes, or ends.
+    /// Consumed by `/api/v1/help/events` so cockpit alerts wake up immediately without waiting
+    /// for periodic polling.
+    #[must_use]
+    pub fn subscribe_requests(&self) -> watch::Receiver<u64> {
+        self.inner.request_changes_tx.subscribe()
+    }
+
+    pub(super) fn announce_request_change(&self) {
+        self.inner
+            .request_changes_tx
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
     /// Current setup status (`Ready`, `NotSetUp`, `KeyRejected`, or `Unreachable`).
     pub async fn setup_status(&self) -> SetupStatus {
         self.inner.state.lock().await.setup
@@ -324,7 +413,8 @@ impl Connectors {
         &self,
         key: Secret,
         replace_project: bool,
-    ) -> Result<SetupStatus, ConnectorError> {
+    ) -> Result<Overview, ConnectorError> {
+        self.reap_expired_request_if_due().await;
         if self.inner.request_open.load(Ordering::Acquire) {
             return Err(ConnectorError::refused(
                 Refusal::RequestOpen,
@@ -395,36 +485,41 @@ impl Connectors {
             .await
             .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
 
-        let mut state = self.inner.state.lock().await;
-        if let Some(ref env_key) = self.inner.env_key {
-            // `CLAW_CONNECTORS_KEY` overrides the saved file while still persisting the file key.
-            let rebuilt = (self.inner.provider_factory)(env_key, &state.provider_user_id);
-            let is_configured = rebuilt.is_some();
-            state.provider = rebuilt;
-            state.key_source = KeySource::Environment;
-            state.setup = if is_configured {
-                SetupStatus::Ready
-            } else {
-                SetupStatus::NotSetUp
-            };
-            state.account_list_cache = None;
+        {
+            let mut state = self.inner.state.lock().await;
+            state.catalog_cache = None;
+            state.catalog_by_id.clear();
+            state.last_unreachable_at = None;
             state.action_cache.clear();
-            let _ = self.inner.configured_tx.send_replace(is_configured);
-            return Ok(state.setup);
+            if let Some(ref env_key) = self.inner.env_key {
+                // `CLAW_CONNECTORS_KEY` overrides the saved file while still persisting the file key.
+                let rebuilt = (self.inner.provider_factory)(env_key, &state.provider_user_id);
+                let is_configured = rebuilt.is_some();
+                state.provider = rebuilt;
+                state.key_source = KeySource::Environment;
+                state.setup = if is_configured {
+                    SetupStatus::Ready
+                } else {
+                    SetupStatus::NotSetUp
+                };
+                state.account_list_cache = None;
+                let _ = self.inner.configured_tx.send_replace(is_configured);
+            } else {
+                state.provider = Some(candidate);
+                state.setup = SetupStatus::Ready;
+                state.key_source = KeySource::Page;
+                state.account_list_cache = Some((fresh_accounts, Instant::now()));
+                let _ = self.inner.configured_tx.send_replace(true);
+            }
         }
 
-        state.provider = Some(candidate);
-        state.setup = SetupStatus::Ready;
-        state.key_source = KeySource::Page;
-        state.account_list_cache = Some((fresh_accounts, Instant::now()));
-        state.action_cache.clear();
-        let _ = self.inner.configured_tx.send_replace(true);
-        Ok(SetupStatus::Ready)
+        self.overview(None).await
     }
 
     /// Removes the saved key from `connectors.json` while keeping the random provider user id.
     /// Reverts `configured()` to false unless `CLAW_CONNECTORS_KEY` overrides the file.
-    pub async fn forget_key(&self) -> Result<SetupStatus, ConnectorError> {
+    pub async fn forget_key(&self) -> Result<Overview, ConnectorError> {
+        self.reap_expired_request_if_due().await;
         if self.inner.request_open.load(Ordering::Acquire) {
             return Err(ConnectorError::refused(
                 Refusal::RequestOpen,
@@ -441,29 +536,34 @@ impl Connectors {
                 .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
         }
 
-        let mut state = self.inner.state.lock().await;
-        state.account_list_cache = None;
-        state.action_cache.clear();
+        {
+            let mut state = self.inner.state.lock().await;
+            state.account_list_cache = None;
+            state.catalog_cache = None;
+            state.catalog_by_id.clear();
+            state.last_unreachable_at = None;
+            state.action_cache.clear();
 
-        if let Some(ref env_key) = self.inner.env_key {
-            let rebuilt = (self.inner.provider_factory)(env_key, &state.provider_user_id);
-            let is_configured = rebuilt.is_some();
-            state.provider = rebuilt;
-            state.key_source = KeySource::Environment;
-            state.setup = if is_configured {
-                SetupStatus::Ready
+            if let Some(ref env_key) = self.inner.env_key {
+                let rebuilt = (self.inner.provider_factory)(env_key, &state.provider_user_id);
+                let is_configured = rebuilt.is_some();
+                state.provider = rebuilt;
+                state.key_source = KeySource::Environment;
+                state.setup = if is_configured {
+                    SetupStatus::Ready
+                } else {
+                    SetupStatus::NotSetUp
+                };
+                let _ = self.inner.configured_tx.send_replace(is_configured);
             } else {
-                SetupStatus::NotSetUp
-            };
-            let _ = self.inner.configured_tx.send_replace(is_configured);
-            return Ok(state.setup);
+                state.provider = None;
+                state.key_source = KeySource::None;
+                state.setup = SetupStatus::NotSetUp;
+                let _ = self.inner.configured_tx.send_replace(false);
+            }
         }
 
-        state.provider = None;
-        state.key_source = KeySource::None;
-        state.setup = SetupStatus::NotSetUp;
-        let _ = self.inner.configured_tx.send_replace(false);
-        Ok(SetupStatus::NotSetUp)
+        self.overview(None).await
     }
 
     /// Searches actions (when `ask.query` is non-empty) and always returns this person's full
@@ -556,7 +656,7 @@ impl Connectors {
         &self,
         account: &AccountId,
         access: Access,
-    ) -> Result<(), ConnectorError> {
+    ) -> Result<Overview, ConnectorError> {
         let provider = self.active_provider().await?;
         let Some(row) = self
             .inner
@@ -602,7 +702,703 @@ impl Connectors {
                 "Account not found.",
             ));
         }
-        Ok(())
+        self.overview_cached().await
+    }
+
+    /// Renames a local account row without making any provider request (design 6 & 7.5).
+    ///
+    /// Enforces the label rule, uniqueness among active rows of the same connector, and
+    /// refuses any label currently reserved by an open connect request.
+    pub async fn rename(
+        &self,
+        account: &AccountId,
+        label: &str,
+    ) -> Result<Overview, ConnectorError> {
+        let _built = self.active_built_provider().await?;
+        self.reap_expired_request_if_due().await;
+
+        let new_label = label.trim();
+        if let Err(msg) = validate::validate_label(new_label) {
+            return Err(ConnectorError::refused(Refusal::InvalidLabel, msg));
+        }
+
+        let Some(row) = self
+            .inner
+            .db
+            .find_account_by_id(account.as_str())
+            .await
+            .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?
+        else {
+            return Err(ConnectorError::refused(
+                Refusal::AccountNotFound,
+                "Account not found.",
+            ));
+        };
+        if row.state != AccountRowState::Active {
+            return Err(ConnectorError::refused(
+                Refusal::AccountNotFound,
+                "Account is being removed.",
+            ));
+        }
+
+        // Nothing shifts under an open request: its connector and label count as taken.
+        {
+            let reg = self.inner.requests.lock().await;
+            if let Some(ref open) = reg.open {
+                if open.connector.eq_ignore_ascii_case(&row.connector)
+                    && open.label == new_label
+                    && open.reconnect_account_id.as_ref() != Some(account)
+                {
+                    return Err(ConnectorError::refused(
+                        Refusal::LabelTaken,
+                        format!(
+                            "A connect request is already opening '{new_label}' for {}.",
+                            row.connector
+                        ),
+                    ));
+                }
+                if open.reconnect_account_id.as_ref() == Some(account) && row.label != new_label {
+                    return Err(ConnectorError::refused(
+                        Refusal::RequestOpen,
+                        "Finish or cancel the open reconnect before renaming this account.",
+                    ));
+                }
+            }
+        }
+
+        if row.label != new_label {
+            match self
+                .inner
+                .db
+                .rename_account(account.as_str(), new_label)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(ConnectorError::refused(
+                        Refusal::AccountNotFound,
+                        "Account not found.",
+                    ));
+                }
+                Err(AccountDbError::DuplicateLabel) => {
+                    return Err(ConnectorError::refused(
+                        Refusal::LabelTaken,
+                        format!(
+                            "An account labelled '{new_label}' already exists for {}.",
+                            row.connector
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    return Err(ConnectorError::refused(
+                        Refusal::PrepareFailed,
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+
+        self.overview_cached().await
+    }
+
+    /// Performs one explicit identity read (`IDENTITY_READS`) to confirm an account's real
+    /// address from the app itself (design 7.5).
+    pub async fn check_address(&self, account: &AccountId) -> Result<Overview, ConnectorError> {
+        let provider = self.active_provider().await?;
+        self.reap_expired_request_if_due().await;
+
+        let Some(row) = self
+            .inner
+            .db
+            .find_account_by_id(account.as_str())
+            .await
+            .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?
+        else {
+            return Err(ConnectorError::refused(
+                Refusal::AccountNotFound,
+                "Account not found.",
+            ));
+        };
+        if row.state != AccountRowState::Active {
+            return Err(ConnectorError::refused(
+                Refusal::AccountNotFound,
+                "Account is being removed.",
+            ));
+        }
+
+        let provider_accounts = self.fetch_provider_accounts(&provider, true).await?;
+        let Some(provider_account) = provider_accounts
+            .iter()
+            .find(|acc| acc.id.as_str() == row.provider_account_id)
+        else {
+            return Err(ConnectorError::refused(
+                Refusal::AccountNotFound,
+                "Account does not belong to this user.",
+            ));
+        };
+
+        if effective_row_status(&row, &provider_accounts) == AccountStatus::Connected {
+            let target_provider_id = ProviderAccountId::new(row.provider_account_id.clone());
+            if let Some(confirmed) = self
+                .read_confirmed_address(
+                    &provider,
+                    &row.connector,
+                    &target_provider_id,
+                    &provider_accounts,
+                )
+                .await
+            {
+                let _ = self
+                    .inner
+                    .db
+                    .update_account_address(account.as_str(), Some(&confirmed), true)
+                    .await;
+            } else if !row.address_confirmed
+                && let Some(display_addr) = provider_account
+                    .display
+                    .as_deref()
+                    .and_then(requests::parse_address_shaped)
+            {
+                let _ = self
+                    .inner
+                    .db
+                    .update_account_address(account.as_str(), Some(&display_addr), false)
+                    .await;
+            }
+        }
+
+        self.overview_cached().await
+    }
+
+    /// Disconnects a local account through the `removing` state (design 7.5).
+    ///
+    /// Never plan-gated. Marks the row `removing` (and therefore unusable, freeing its label)
+    /// BEFORE asking the provider to delete it. The row and its change-ledger rows are dropped
+    /// only once the provider's list no longer contains it; failed deletes keep the row in
+    /// `removing` and retry in the background without ever restoring it as active.
+    pub async fn disconnect(&self, account: &AccountId) -> Result<Overview, ConnectorError> {
+        let provider = self.active_provider().await?;
+        self.reap_expired_request_if_due().await;
+
+        let Some(row) = self
+            .inner
+            .db
+            .find_account_by_id(account.as_str())
+            .await
+            .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?
+        else {
+            return Err(ConnectorError::refused(
+                Refusal::AccountNotFound,
+                "Account not found.",
+            ));
+        };
+
+        // Mark `removing` first so calls refuse it and its label is free BEFORE any provider I/O.
+        if row.state != AccountRowState::Removing {
+            self.inner
+                .db
+                .set_account_state(&row.id, AccountRowState::Removing)
+                .await
+                .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
+        }
+
+        // If an open reconnect request targeted this account, cancel it cleanly.
+        let matching_req_id = {
+            let reg = self.inner.requests.lock().await;
+            reg.open
+                .as_ref()
+                .filter(|open| open.reconnect_account_id.as_ref() == Some(account))
+                .map(|open| open.id.clone())
+        };
+        if let Some(req_id) = matching_req_id {
+            let _ = self.cancel(&req_id).await;
+        }
+
+        if !self.try_finish_removing_row(&provider, &row).await {
+            self.ensure_remove_retry_running();
+        }
+
+        self.overview_cached().await
+    }
+
+    /// Builds the canonical [`Overview`] rendered by the Connectors page (design section 9).
+    ///
+    /// Idle cockpit/alert polling (`query == None`) reuses cached catalog and provider accounts
+    /// without re-querying the provider each time the 30 s `account_list_ttl` elapses.
+    pub async fn overview(&self, query: Option<&str>) -> Result<Overview, ConnectorError> {
+        self.build_overview(query, true).await
+    }
+
+    /// Builds [`Overview`] strictly from local SQLite and already-cached provider metadata,
+    /// recording zero provider requests (used by local-only operations like `rename`).
+    pub(super) async fn overview_cached(&self) -> Result<Overview, ConnectorError> {
+        self.build_overview(None, false).await
+    }
+
+    async fn build_overview(
+        &self,
+        query: Option<&str>,
+        allow_provider_fetch: bool,
+    ) -> Result<Overview, ConnectorError> {
+        self.reap_expired_request_if_due().await;
+
+        let (
+            built_opt,
+            initial_setup,
+            key_source,
+            cached_accounts,
+            has_catalog_cache,
+            mut catalog_by_id,
+            in_unreachable_cooldown,
+        ) = {
+            let state = self.inner.state.lock().await;
+            let cooldown = state
+                .last_unreachable_at
+                .is_some_and(|at| at.elapsed() < self.inner.waits.overview_unreachable_cooldown);
+            (
+                state.provider.clone(),
+                state.setup,
+                state.key_source,
+                state
+                    .account_list_cache
+                    .as_ref()
+                    .map(|(list, _)| list.clone()),
+                state.catalog_cache.is_some(),
+                state.catalog_by_id.clone(),
+                cooldown,
+            )
+        };
+
+        let Some(built) = built_opt else {
+            return Ok(ConnectorsOverview::new(
+                WireSetupState::NotSetUp,
+                to_wire_key_source(key_source),
+                COMPOSIO_PROVIDER_NAME.to_string(),
+                i32::try_from(ACCOUNT_LIMIT).unwrap_or(5),
+                Vec::new(),
+                None,
+                None,
+            ));
+        };
+
+        let all_rows = self
+            .inner
+            .db
+            .list_accounts()
+            .await
+            .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
+
+        if all_rows
+            .iter()
+            .any(|r| r.state == AccountRowState::Removing)
+        {
+            self.ensure_remove_retry_running();
+        }
+
+        let (request_view, ended_view) = {
+            let mut reg = self.inner.requests.lock().await;
+            if reg.prune_ended(self.inner.waits.ended_retention) {
+                self.announce_request_change();
+            }
+            (
+                reg.open.as_ref().map(OpenRequest::to_view),
+                reg.ended.as_ref().map(requests::RememberedEnded::to_wire),
+            )
+        };
+
+        let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+        let mut effective_setup = initial_setup;
+
+        // 1. Account list: reuse cache during idle `overview(None)` polling so periodic 5 s / 30 s
+        //    cockpit reads never trigger provider traffic after warm-up.
+        let (provider_accounts, provider_accounts_known) = if effective_setup
+            == SetupStatus::KeyRejected
+        {
+            (Vec::new(), false)
+        } else if let Some(cached) = cached_accounts {
+            (cached, true)
+        } else if allow_provider_fetch && (!in_unreachable_cooldown || trimmed_query.is_some()) {
+            match self.fetch_provider_accounts(&built.provider, true).await {
+                Ok(list) => {
+                    effective_setup = SetupStatus::Ready;
+                    (list, true)
+                }
+                Err(ConnectorError::Refused {
+                    kind: Refusal::KeyRejected,
+                    ..
+                }) => {
+                    effective_setup = SetupStatus::KeyRejected;
+                    (Vec::new(), false)
+                }
+                Err(_) => {
+                    self.mark_overview_unreachable().await;
+                    effective_setup = SetupStatus::Unreachable;
+                    (Vec::new(), false)
+                }
+            }
+        } else {
+            (Vec::new(), false)
+        };
+
+        // 2. Catalog: cache full catalog once for idle `overview(None)`; search provider on query.
+        let mut query_matches: Option<Vec<ConnectorInfo>> = None;
+        if let Some(q) = trimmed_query {
+            if allow_provider_fetch && effective_setup != SetupStatus::KeyRejected {
+                match built.provider.catalog(Some(q)).await {
+                    Ok(items) => {
+                        self.merge_catalog_items(&items, false).await;
+                        for item in &items {
+                            catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
+                        }
+                        if effective_setup == SetupStatus::Unreachable {
+                            self.clear_overview_unreachable().await;
+                            effective_setup = SetupStatus::Ready;
+                        }
+                        query_matches = Some(items);
+                    }
+                    Err(ProviderError::Unauthorized) => {
+                        let decided = self.decide_non_run_401(&built.provider, "catalog").await;
+                        if matches!(
+                            decided,
+                            ConnectorError::Refused {
+                                kind: Refusal::KeyRejected,
+                                ..
+                            }
+                        ) {
+                            effective_setup = SetupStatus::KeyRejected;
+                        } else {
+                            self.mark_overview_unreachable().await;
+                            effective_setup = SetupStatus::Unreachable;
+                        }
+                        query_matches = Some(Vec::new());
+                    }
+                    Err(_) => {
+                        self.mark_overview_unreachable().await;
+                        effective_setup = SetupStatus::Unreachable;
+                        let needle = q.to_ascii_lowercase();
+                        let fallback: Vec<ConnectorInfo> = catalog_by_id
+                            .values()
+                            .filter(|item| {
+                                item.id.to_ascii_lowercase().contains(&needle)
+                                    || item.name.to_ascii_lowercase().contains(&needle)
+                                    || item.summary.to_ascii_lowercase().contains(&needle)
+                            })
+                            .cloned()
+                            .collect();
+                        query_matches = Some(fallback);
+                    }
+                }
+            } else {
+                let needle = q.to_ascii_lowercase();
+                let fallback: Vec<ConnectorInfo> = catalog_by_id
+                    .values()
+                    .filter(|item| {
+                        item.id.to_ascii_lowercase().contains(&needle)
+                            || item.name.to_ascii_lowercase().contains(&needle)
+                            || item.summary.to_ascii_lowercase().contains(&needle)
+                    })
+                    .cloned()
+                    .collect();
+                query_matches = Some(fallback);
+            }
+        } else if allow_provider_fetch
+            && !has_catalog_cache
+            && effective_setup != SetupStatus::KeyRejected
+            && !in_unreachable_cooldown
+        {
+            match built.provider.catalog(None).await {
+                Ok(items) => {
+                    self.merge_catalog_items(&items, true).await;
+                    for item in &items {
+                        catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
+                    }
+                    if effective_setup == SetupStatus::Unreachable {
+                        self.clear_overview_unreachable().await;
+                        effective_setup = SetupStatus::Ready;
+                    }
+                }
+                Err(ProviderError::Unauthorized) => {
+                    let decided = self.decide_non_run_401(&built.provider, "catalog").await;
+                    if matches!(
+                        decided,
+                        ConnectorError::Refused {
+                            kind: Refusal::KeyRejected,
+                            ..
+                        }
+                    ) {
+                        effective_setup = SetupStatus::KeyRejected;
+                    } else {
+                        self.mark_overview_unreachable().await;
+                        effective_setup = SetupStatus::Unreachable;
+                    }
+                }
+                Err(_) => {
+                    self.mark_overview_unreachable().await;
+                    effective_setup = SetupStatus::Unreachable;
+                }
+            }
+        }
+
+        // If an open or ended request targets a non-featured connector not yet in `catalog_by_id`,
+        // fetch its catalog metadata once so alerts and dialogs display its proper name.
+        if trimmed_query.is_none() && allow_provider_fetch && effective_setup == SetupStatus::Ready
+        {
+            let referenced: Vec<String> = request_view
+                .iter()
+                .map(|r| r.connector.to_ascii_lowercase())
+                .chain(ended_view.iter().map(|e| e.connector.to_ascii_lowercase()))
+                .filter(|slug| !catalog_by_id.contains_key(slug))
+                .collect();
+            for slug in referenced {
+                if let Ok(items) = built.provider.catalog(Some(&slug)).await {
+                    self.merge_catalog_items(&items, false).await;
+                    for item in items {
+                        catalog_by_id.insert(item.id.to_ascii_lowercase(), item);
+                    }
+                }
+            }
+        }
+
+        // Group local rows (active + removing) by lowercase connector id.
+        let mut rows_by_connector: HashMap<String, Vec<&AccountRow>> = HashMap::new();
+        for row in &all_rows {
+            rows_by_connector
+                .entry(row.connector.to_ascii_lowercase())
+                .or_default()
+                .push(row);
+        }
+
+        let has_ultrafast = self.inner.billing.has_feature(ULTRAFAST_FEATURE).await;
+
+        let build_wire_connector = |slug: &str, info_override: Option<&ConnectorInfo>| {
+            let key = slug.to_ascii_lowercase();
+            let info = info_override.or_else(|| catalog_by_id.get(&key));
+            let rows = rows_by_connector
+                .get(&key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let active_count = rows
+                .iter()
+                .filter(|r| r.state == AccountRowState::Active)
+                .count();
+            let add_account =
+                compute_add_account_policy(&self.inner.rules, has_ultrafast, active_count);
+
+            let accounts: Vec<WireConnectorAccount> = rows
+                .iter()
+                .map(|row| {
+                    let status = if row.state == AccountRowState::Removing {
+                        WireConnectorAccountStatus::Removing
+                    } else if effective_setup == SetupStatus::KeyRejected {
+                        WireConnectorAccountStatus::Expired
+                    } else if provider_accounts_known {
+                        to_wire_account_status(effective_row_status(row, &provider_accounts))
+                    } else if row.needs_sign_in {
+                        WireConnectorAccountStatus::Expired
+                    } else {
+                        WireConnectorAccountStatus::Connected
+                    };
+                    let mut acc = WireConnectorAccount::new(
+                        row.id.clone(),
+                        row.label.clone(),
+                        row.address_confirmed,
+                        status,
+                        requests::to_wire_access(Access::from(row.access)),
+                        format_epoch_ms_iso8601(row.created_ms),
+                    );
+                    acc.address = row.address.clone();
+                    acc
+                })
+                .collect();
+
+            let (id, name, summary, logo_url, category) = match info {
+                Some(meta) => (
+                    meta.id.clone(),
+                    meta.name.clone(),
+                    meta.summary.clone(),
+                    meta.logo_url.clone(),
+                    meta.category.clone(),
+                ),
+                None => (key.clone(), key, String::new(), None, None),
+            };
+            let mut connector = WireConnector::new(id, name, summary, add_account, accounts);
+            connector.logo_url = logo_url;
+            connector.category = category;
+            connector
+        };
+
+        let connectors: Vec<WireConnector> = if let Some(matches) = query_matches {
+            matches
+                .iter()
+                .map(|info| build_wire_connector(&info.id, Some(info)))
+                .collect()
+        } else {
+            let mut ordered: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+
+            // 1. Connectors with local accounts first (featured rank first, then slug order).
+            let mut with_accounts: Vec<String> = rows_by_connector.keys().cloned().collect();
+            with_accounts.sort_by(|a, b| {
+                let ra = reviewed::featured_rank(a).unwrap_or(usize::MAX);
+                let rb = reviewed::featured_rank(b).unwrap_or(usize::MAX);
+                ra.cmp(&rb).then_with(|| a.cmp(b))
+            });
+            for slug in with_accounts {
+                if seen.insert(slug.clone()) {
+                    ordered.push(slug);
+                }
+            }
+
+            // 2. Featured connectors from the catalog next (in FEATURED_CONNECTORS order).
+            if effective_setup == SetupStatus::Ready {
+                for &featured in reviewed::FEATURED_CONNECTORS {
+                    let key = featured.to_ascii_lowercase();
+                    if catalog_by_id.contains_key(&key) && seen.insert(key.clone()) {
+                        ordered.push(key);
+                    }
+                }
+            }
+
+            // 3. Any connector referenced by the open or ended request (even when neither
+            //    connected nor featured, so cockpit alerts always show its display name).
+            if let Some(ref req) = request_view {
+                let key = req.connector.to_ascii_lowercase();
+                if seen.insert(key.clone()) {
+                    ordered.push(key);
+                }
+            }
+            if let Some(ref ended) = ended_view {
+                let key = ended.connector.to_ascii_lowercase();
+                if seen.insert(key.clone()) {
+                    ordered.push(key);
+                }
+            }
+
+            ordered
+                .iter()
+                .map(|slug| build_wire_connector(slug, None))
+                .collect()
+        };
+
+        Ok(ConnectorsOverview::new(
+            to_wire_setup(effective_setup),
+            to_wire_key_source(key_source),
+            built.name,
+            i32::try_from(ACCOUNT_LIMIT).unwrap_or(5),
+            connectors,
+            request_view,
+            ended_view,
+        ))
+    }
+
+    async fn try_finish_removing_row(
+        &self,
+        provider: &Arc<dyn Provider>,
+        row: &AccountRow,
+    ) -> bool {
+        let provider_id = ProviderAccountId::new(row.provider_account_id.clone());
+        match provider.delete(&provider_id).await {
+            Ok(())
+            | Err(ProviderError::RefusedBeforeRun {
+                kind: RejectKind::NotFound,
+                ..
+            }) => {
+                // Drop the local row (and its change ledger rows) ONLY once the provider's list
+                // confirms the account is gone (design 7.5).
+                if let Ok(fresh) = self.fetch_provider_accounts(provider, true).await
+                    && !fresh.iter().any(|acc| acc.id == provider_id)
+                {
+                    let _ = self.inner.db.delete_account(&row.id).await;
+                    return true;
+                }
+                false
+            }
+            Err(ProviderError::Unauthorized) => {
+                let _ = self.fetch_provider_accounts(provider, true).await;
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn ensure_remove_retry_running(&self) {
+        if self
+            .inner
+            .remove_retry_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.inner
+                .remove_retry_running
+                .store(false, Ordering::Release);
+            return;
+        };
+        let this = self.clone();
+        let cancel = self.inner.purge_cancel.child_token();
+        let interval = self.inner.waits.remove_retry_interval;
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(interval) => {}
+                }
+                let Ok(removing_rows) = this.inner.db.list_removing_accounts().await else {
+                    continue;
+                };
+                if removing_rows.is_empty() {
+                    break;
+                }
+                let Ok(provider) = this.active_provider().await else {
+                    break;
+                };
+                for row in &removing_rows {
+                    let _ = this.try_finish_removing_row(&provider, row).await;
+                }
+                if this
+                    .inner
+                    .db
+                    .list_removing_accounts()
+                    .await
+                    .is_ok_and(|rows| rows.is_empty())
+                {
+                    break;
+                }
+            }
+            this.inner
+                .remove_retry_running
+                .store(false, Ordering::Release);
+        });
+    }
+
+    async fn merge_catalog_items(&self, items: &[ConnectorInfo], set_full_cache: bool) {
+        let mut state = self.inner.state.lock().await;
+        for item in items {
+            state
+                .catalog_by_id
+                .insert(item.id.to_ascii_lowercase(), item.clone());
+        }
+        if set_full_cache {
+            state.catalog_cache = Some((items.to_vec(), Instant::now()));
+        }
+    }
+
+    async fn mark_overview_unreachable(&self) {
+        let mut state = self.inner.state.lock().await;
+        if state.setup != SetupStatus::KeyRejected {
+            state.setup = SetupStatus::Unreachable;
+        }
+        state.last_unreachable_at = Some(Instant::now());
+    }
+
+    async fn clear_overview_unreachable(&self) {
+        let mut state = self.inner.state.lock().await;
+        if state.setup == SetupStatus::Unreachable {
+            state.setup = SetupStatus::Ready;
+        }
+        state.last_unreachable_at = None;
     }
 
     /// Executes one connector action as the named local account label (design 5, 7.1, 7.2, 7.3, 7.8).
@@ -1147,18 +1943,20 @@ impl Connectors {
     }
 
     async fn active_provider(&self) -> Result<Arc<dyn Provider>, ConnectorError> {
-        let (provider, persist_user_id) = {
+        self.active_built_provider()
+            .await
+            .map(|built| built.provider)
+    }
+
+    pub(super) async fn active_built_provider(&self) -> Result<BuiltProvider, ConnectorError> {
+        let (built, persist_user_id) = {
             let state = self.inner.state.lock().await;
-            let provider = state
-                .provider
-                .as_ref()
-                .map(|built| built.provider.clone())
-                .ok_or_else(|| {
-                    ConnectorError::refused(
-                        Refusal::NotConfigured,
-                        "Connectors are not set up yet; save a provider key first.",
-                    )
-                })?;
+            let built = state.provider.clone().ok_or_else(|| {
+                ConnectorError::refused(
+                    Refusal::NotConfigured,
+                    "Connectors are not set up yet; save a provider key first.",
+                )
+            })?;
             let persist = if state.key_source == KeySource::Environment
                 && !self.inner.key_store.file_path().exists()
             {
@@ -1166,15 +1964,15 @@ impl Connectors {
             } else {
                 None
             };
-            (provider, persist)
+            (built, persist)
         };
         if let Some(user_id) = persist_user_id {
             let _ = self.inner.key_store.save(&user_id, None).await;
         }
-        Ok(provider)
+        Ok(built)
     }
 
-    async fn fetch_provider_accounts(
+    pub(super) async fn fetch_provider_accounts(
         &self,
         provider: &Arc<dyn Provider>,
         force_refresh: bool,
@@ -1193,6 +1991,7 @@ impl Connectors {
             Ok(list) => {
                 let mut state = self.inner.state.lock().await;
                 state.account_list_cache = Some((list.clone(), Instant::now()));
+                state.last_unreachable_at = None;
                 if state.setup == SetupStatus::KeyRejected
                     || state.setup == SetupStatus::Unreachable
                 {
@@ -1216,7 +2015,7 @@ impl Connectors {
         }
     }
 
-    async fn decide_non_run_401(
+    pub(super) async fn decide_non_run_401(
         &self,
         provider: &Arc<dyn Provider>,
         stage: &str,
@@ -1313,7 +2112,7 @@ impl Connectors {
         })
     }
 
-    async fn resolve_action(
+    pub(super) async fn resolve_action(
         &self,
         provider: &Arc<dyn Provider>,
         action_name: &str,
@@ -1399,7 +2198,9 @@ impl Connectors {
     /// ticket 04 adds the live connect-request flow.
     #[cfg(any(test, debug_assertions))]
     pub async fn seed_account_for_test(&self, row: AccountRow) -> Result<(), AccountDbError> {
-        self.inner.db.insert_account(&row).await
+        self.inner.db.insert_account(&row).await?;
+        self.inner.state.lock().await.account_list_cache = None;
+        Ok(())
     }
 
     /// Test-only helper exposing `ConnectorsDb` for inspecting ledger rows and simulating
@@ -1482,7 +2283,10 @@ impl Drop for ChangeDropGuard {
     }
 }
 
-fn effective_row_status(row: &AccountRow, provider_accounts: &[ProviderAccount]) -> AccountStatus {
+pub(super) fn effective_row_status(
+    row: &AccountRow,
+    provider_accounts: &[ProviderAccount],
+) -> AccountStatus {
     if row.state == AccountRowState::Removing {
         return AccountStatus::Removing;
     }
@@ -1497,6 +2301,67 @@ fn effective_row_status(row: &AccountRow, provider_accounts: &[ProviderAccount])
         AccountStatus::Connected
     } else {
         AccountStatus::Expired
+    }
+}
+
+pub(super) fn account_view_from_row(row: &AccountRow, status: AccountStatus) -> AccountView {
+    AccountView {
+        id: AccountId::new(row.id.clone()),
+        connector: row.connector.clone(),
+        label: row.label.clone(),
+        address: row.address.clone(),
+        address_confirmed: row.address_confirmed,
+        status,
+        access: Access::from(row.access),
+        connected_at: format_epoch_ms_iso8601(row.created_ms),
+    }
+}
+
+pub(super) fn format_epoch_ms_iso8601(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn compute_add_account_policy(
+    rules: &PlanRules,
+    has_ultrafast: bool,
+    active_count: usize,
+) -> WireAddAccountPolicy {
+    if active_count >= ACCOUNT_LIMIT {
+        return WireAddAccountPolicy::LimitReached;
+    }
+    if plan::allows(rules, has_ultrafast, PlanAsk::UseConnectors).is_err() {
+        return WireAddAccountPolicy::PlanRequired;
+    }
+    if active_count >= 1 && plan::allows(rules, has_ultrafast, PlanAsk::ExtraAccount).is_err() {
+        return WireAddAccountPolicy::PlanRequired;
+    }
+    WireAddAccountPolicy::Allowed
+}
+
+fn to_wire_setup(setup: SetupStatus) -> WireSetupState {
+    match setup {
+        SetupStatus::Ready => WireSetupState::Ready,
+        SetupStatus::NotSetUp => WireSetupState::NotSetUp,
+        SetupStatus::KeyRejected => WireSetupState::KeyRejected,
+        SetupStatus::Unreachable => WireSetupState::Unreachable,
+    }
+}
+
+fn to_wire_key_source(source: KeySource) -> WireKeySource {
+    match source {
+        KeySource::Page => WireKeySource::Page,
+        KeySource::Environment => WireKeySource::Environment,
+        KeySource::None => WireKeySource::None,
+    }
+}
+
+fn to_wire_account_status(status: AccountStatus) -> WireConnectorAccountStatus {
+    match status {
+        AccountStatus::Connected => WireConnectorAccountStatus::Connected,
+        AccountStatus::Expired => WireConnectorAccountStatus::Expired,
+        AccountStatus::Removing => WireConnectorAccountStatus::Removing,
     }
 }
 
@@ -1536,7 +2401,7 @@ fn serialized_byte_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
 }
 
-fn duration_to_ms(duration: Duration) -> i64 {
+pub(super) fn duration_to_ms(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 

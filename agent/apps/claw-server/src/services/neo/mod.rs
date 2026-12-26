@@ -350,18 +350,36 @@ impl NeoEngine {
         window_id: Option<i64>,
         activate: bool,
     ) -> Result<(browseros_core::TabId, browseros_core::TargetId), EngineUnavailable> {
-        let Some(sdk) = self.inner.sdk.get() else {
-            return Err(EngineUnavailable::new(match self.state() {
+        let sdk = self.require_sdk()?;
+        sdk.open_reserved_tab(url, window_id, activate)
+            .await
+            .map_err(|error| EngineUnavailable::new(error.to_string()))
+    }
+
+    /// Opens a host-reserved tab in an explicit window and optional live `browserContextId`.
+    pub async fn open_reserved_tab_in(
+        &self,
+        url: &str,
+        window_id: i64,
+        browser_context_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(browseros_core::TabId, browseros_core::TargetId), EngineUnavailable> {
+        let sdk = self.require_sdk()?;
+        sdk.open_reserved_tab_in(url, window_id, browser_context_id, activate)
+            .await
+            .map_err(|error| EngineUnavailable::new(error.to_string()))
+    }
+
+    fn require_sdk(&self) -> Result<&Arc<EmbeddedEngine>, EngineUnavailable> {
+        self.inner.sdk.get().ok_or_else(|| {
+            EngineUnavailable::new(match self.state() {
                 EngineState::Disabled(why) => why.to_owned(),
                 EngineState::Unavailable { reason } => reason,
                 EngineState::Starting | EngineState::Ready => {
                     "the Playwright engine is starting".to_owned()
                 }
-            }));
-        };
-        sdk.open_reserved_tab(url, window_id, activate)
-            .await
-            .map_err(|error| EngineUnavailable::new(error.to_string()))
+            })
+        })
     }
 
     /// Closes a host-reserved tab.
@@ -397,6 +415,18 @@ impl NeoEngine {
             .map_or_else(std::collections::HashSet::new, |sdk| {
                 sdk.host_reserved_tabs()
             })
+    }
+
+    /// All currently tracked popups opened (directly or transitively) from `root`.
+    #[must_use]
+    pub fn host_reserved_descendants(
+        &self,
+        root: browseros_core::TabId,
+    ) -> Vec<browseros_core::TabId> {
+        self.inner
+            .sdk
+            .get()
+            .map_or_else(Vec::new, |sdk| sdk.host_reserved_descendants(root))
     }
 
     /// All non-blank URLs observed on currently open host-reserved tabs and their popups.
