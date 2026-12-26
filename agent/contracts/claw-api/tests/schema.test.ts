@@ -482,3 +482,270 @@ describe('plan API schema', () => {
     expect(schemas.PlanCheckoutStatus?.properties).not.toHaveProperty('key')
   })
 })
+
+describe('connectors API schema', () => {
+  const operations = [
+    ['/api/v1/connectors', 'overview', 'get', 'getConnectors'],
+    ['/api/v1/connectors/setup', 'setup', 'put', 'saveConnectorsSetup'],
+    ['/api/v1/connectors/setup', 'setup', 'delete', 'removeConnectorsSetup'],
+    [
+      '/api/v1/connectors/requests',
+      'requests',
+      'post',
+      'createConnectorRequest',
+    ],
+    [
+      '/api/v1/connectors/requests/{id}/confirm',
+      'confirmRequest',
+      'post',
+      'confirmConnectorRequest',
+    ],
+    [
+      '/api/v1/connectors/requests/{id}/cancel',
+      'cancelRequest',
+      'post',
+      'cancelConnectorRequest',
+    ],
+    [
+      '/api/v1/connectors/accounts/{id}',
+      'account',
+      'patch',
+      'updateConnectorAccount',
+    ],
+    [
+      '/api/v1/connectors/accounts/{id}/address',
+      'accountAddress',
+      'post',
+      'checkConnectorAccountAddress',
+    ],
+    [
+      '/api/v1/connectors/accounts/{id}',
+      'account',
+      'delete',
+      'disconnectConnectorAccount',
+    ],
+  ] as const
+
+  test('registers all nine connector routes with their operations and setup conflicts', () => {
+    const openapi = yaml('openapi.yaml') as {
+      paths: Record<string, unknown>
+      components: {
+        parameters: Record<string, unknown>
+        responses: Record<string, unknown>
+        schemas: Record<string, unknown>
+      }
+    }
+    const paths = yaml('paths/connectors.yaml') as Record<
+      string,
+      Record<
+        string,
+        {
+          operationId?: string
+          responses?: Record<string, { description?: string }>
+        }
+      >
+    >
+
+    expect(operations).toHaveLength(9)
+    for (const [route, pathKey, method, operationId] of operations) {
+      expect(openapi.paths[route]).toEqual({
+        $ref: `./paths/connectors.yaml#/${pathKey}`,
+      })
+      expect(paths[pathKey]?.[method]?.operationId).toBe(operationId)
+    }
+
+    expect(openapi.components.parameters).toMatchObject({
+      ConnectorRequestId: { $ref: './parameters.yaml#/ConnectorRequestId' },
+      ConnectorAccountId: { $ref: './parameters.yaml#/ConnectorAccountId' },
+    })
+    expect(openapi.components.responses).toMatchObject({
+      ConnectorsForbidden: { $ref: './responses.yaml#/ConnectorsForbidden' },
+      ConnectorsNotSetUp: { $ref: './responses.yaml#/ConnectorsNotSetUp' },
+    })
+
+    // Both setup routes can answer 409 request_open while a connect request is open.
+    expect(paths.setup?.put?.responses?.['409']?.description).toContain(
+      'request_open',
+    )
+    expect(paths.setup?.put?.responses?.['409']?.description).toContain(
+      'different_project',
+    )
+    expect(paths.setup?.delete?.responses?.['409']?.description).toContain(
+      'request_open',
+    )
+  })
+
+  test('defines exact overview, account, request, ended, confirm and error schemas', () => {
+    const schemas = yaml('schemas/connectors.yaml') as Record<
+      string,
+      {
+        enum?: string[]
+        required?: string[]
+        additionalProperties?: boolean
+        oneOf?: Array<{ $ref?: string }>
+        properties?: Record<string, unknown>
+      }
+    >
+
+    expect(schemas.ConnectorsSetupState?.enum).toEqual([
+      'ready',
+      'not_set_up',
+      'key_rejected',
+      'unreachable',
+    ])
+    expect(schemas.ConnectorsKeySource?.enum).toEqual([
+      'page',
+      'environment',
+      'none',
+    ])
+    expect(schemas.ConnectorAccess?.enum).toEqual(['read', 'read_and_change'])
+    expect(schemas.ConnectorAccountStatus?.enum).toEqual([
+      'connected',
+      'expired',
+      'removing',
+    ])
+    expect(schemas.ConnectorAddAccountPolicy?.enum).toEqual([
+      'allowed',
+      'limit_reached',
+      'plan_required',
+    ])
+    expect(schemas.ConnectorRequestStatus?.enum).toEqual([
+      'asked',
+      'authorizing',
+      'confirm_identity',
+    ])
+    expect(schemas.ConnectorRequestPauseReason?.enum).toEqual([
+      'sign_in_closed',
+      'no_window',
+    ])
+    expect(schemas.ConnectorIdentityQuestion?.enum).toEqual([
+      'different_account',
+      'same_account',
+    ])
+    expect(schemas.ConnectorEndedRequestStatus?.enum).toEqual([
+      'cancelled',
+      'timed_out',
+      'failed',
+    ])
+    expect(schemas.ConnectorErrorCode?.enum).toEqual([
+      'label_taken',
+      'request_open',
+      'limit_reached',
+      'invalid_label',
+      'not_entitled',
+      'not_set_up',
+      'key_rejected',
+      'different_project',
+      'provider_unreachable',
+    ])
+
+    expect(schemas.ConnectorsOverview?.required).toEqual([
+      'setup',
+      'keySource',
+      'providerName',
+      'accountLimit',
+      'connectors',
+      'request',
+      'ended',
+    ])
+    expect(schemas.ConnectorAccount?.required).toEqual([
+      'id',
+      'label',
+      'addressConfirmed',
+      'status',
+      'access',
+      'connectedAt',
+    ])
+    expect(Object.keys(schemas.ConnectorAccount?.properties ?? {})).toEqual([
+      'id',
+      'label',
+      'address',
+      'addressConfirmed',
+      'status',
+      'access',
+      'connectedAt',
+    ])
+    expect(schemas.ConnectorConnectRequest?.required).toEqual([
+      'id',
+      'connector',
+      'label',
+      'askedAt',
+      'status',
+    ])
+    expect(
+      Object.keys(schemas.ConnectorConnectRequest?.properties ?? {}),
+    ).toEqual([
+      'id',
+      'connector',
+      'label',
+      'accountId',
+      'access',
+      'askedBy',
+      'reason',
+      'askedAt',
+      'status',
+      'pausedBy',
+      'question',
+      'previous',
+      'signedIn',
+      'firstConnectedAt',
+      'recentChanges',
+    ])
+    expect(schemas.ConnectorEndedRequest?.required).toEqual([
+      'id',
+      'connector',
+      'label',
+      'status',
+    ])
+    expect(schemas.ConnectorEndedRequest?.additionalProperties).toBe(false)
+    expect(
+      Object.keys(schemas.ConnectorEndedRequest?.properties ?? {}),
+    ).toEqual(['id', 'connector', 'label', 'askedBy', 'status'])
+    expect(schemas.ConnectorEndedRequest?.properties).not.toHaveProperty(
+      'cause',
+    )
+
+    expect(schemas.ConfirmConnectorRequest?.oneOf).toEqual([
+      { $ref: '#/ContinueConnectorRequest' },
+      { $ref: '#/ConfirmConnectorIdentityRequest' },
+    ])
+    expect(schemas.ContinueConnectorRequest?.required).toEqual([
+      'access',
+      'tabId',
+    ])
+    expect(schemas.ConfirmConnectorIdentityRequest?.required).toEqual([
+      'sameAccount',
+      'access',
+    ])
+  })
+
+  test('never carries a key, consent link, or provider account id out of the server', () => {
+    const schemas = yaml('schemas/connectors.yaml') as Record<
+      string,
+      { properties?: Record<string, unknown> }
+    >
+    const withKey = Object.entries(schemas)
+      .filter(([, schema]) => schema.properties && 'key' in schema.properties)
+      .map(([name]) => name)
+
+    expect(withKey).toEqual(['SaveConnectorsSetupRequest'])
+
+    const forbiddenFields = [
+      'redirect',
+      'redirectUrl',
+      'linkToken',
+      'link_token',
+      'consentUrl',
+      'providerAccountId',
+      'cause',
+    ]
+    for (const [name, schema] of Object.entries(schemas)) {
+      for (const field of forbiddenFields) {
+        expect(
+          schema.properties && field in schema.properties,
+          `${name} must not expose ${field}`,
+        ).toBeFalsy()
+      }
+    }
+  })
+})

@@ -1009,6 +1009,154 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/connectors': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    /**
+     * Connectors setup state, catalog, accounts, and open or ended connect request.
+     * @description Joins the trusted-origin group beside the plan paths. Returns setup: not_set_up when no provider key is configured.
+     */
+    get: operations['getConnectors']
+    put?: never
+    post?: never
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/connectors/setup': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    /**
+     * Verify and save or replace the provider project key.
+     * @description Requires the exact cockpit extension Origin. The key is verified with one provider request, kept in an owner-only file, and never returned. Works without an existing key once the connectors service is wired.
+     */
+    put: operations['saveConnectorsSetup']
+    post?: never
+    /**
+     * Forget the saved provider project key.
+     * @description Requires the exact cockpit extension Origin. Refused while a connect request is open.
+     */
+    delete: operations['removeConnectorsSetup']
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/connectors/requests': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /**
+     * Start connecting a new account or reconnecting an existing account.
+     * @description Requires the exact cockpit extension Origin. Opens the sign-in page in the window of tabId and returns the fresh overview.
+     */
+    post: operations['createConnectorRequest']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/connectors/requests/{id}/confirm': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /**
+     * Continue an open connect request or confirm account identity after reconnect.
+     * @description Requires the exact cockpit extension Origin. Accepts either { access, tabId } to continue or restart sign-in, or { sameAccount, access } to answer confirm_identity (both fields required).
+     */
+    post: operations['confirmConnectorRequest']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/connectors/requests/{id}/cancel': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /**
+     * Decline or cancel an open connect request, or dismiss an ended request card.
+     * @description Requires the exact cockpit extension Origin.
+     */
+    post: operations['cancelConnectorRequest']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/connectors/accounts/{id}': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    post?: never
+    /**
+     * Disconnect a local account and remove it from the provider.
+     * @description Requires the exact cockpit extension Origin. Marks the account removing immediately and never refuses on plan.
+     */
+    delete: operations['disconnectConnectorAccount']
+    options?: never
+    head?: never
+    /**
+     * Rename a connected account or change its access level.
+     * @description Requires the exact cockpit extension Origin. Rename is local only.
+     */
+    patch: operations['updateConnectorAccount']
+    trace?: never
+  }
+  '/api/v1/connectors/accounts/{id}/address': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /**
+     * Perform one identity read against the app to confirm an account's address.
+     * @description Requires the exact cockpit extension Origin.
+     */
+    post: operations['checkConnectorAccountAddress']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
 }
 export type webhooks = Record<string, never>
 export interface components {
@@ -2172,6 +2320,240 @@ export interface components {
        */
       runs: number
     }
+    /**
+     * @description Whether connectors are ready on this computer. not_set_up: no provider key is saved. key_rejected: the saved key was rejected by the provider. unreachable: the provider could not be reached when building the overview.
+     * @enum {string}
+     */
+    ConnectorsSetupState:
+      | 'ready'
+      | 'not_set_up'
+      | 'key_rejected'
+      | 'unreachable'
+    /**
+     * @description Where the active provider project key comes from. page: saved from the Connectors page. environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
+     * @enum {string}
+     */
+    ConnectorsKeySource: 'page' | 'environment' | 'none'
+    /**
+     * @description What agents may do with an account. read: reviewed read actions only. read_and_change: reads and changes.
+     * @enum {string}
+     */
+    ConnectorAccess: 'read' | 'read_and_change'
+    /**
+     * @description Current sign-in state of a local account. connected: usable by agents. expired: needs reconnecting. removing: disconnect is in progress and agents cannot use it.
+     * @enum {string}
+     */
+    ConnectorAccountStatus: 'connected' | 'expired' | 'removing'
+    /**
+     * @description Whether another account can be added for this connector. limit_reached: at accountLimit. plan_required: extra accounts need the Ultrafast plan.
+     * @enum {string}
+     */
+    ConnectorAddAccountPolicy: 'allowed' | 'limit_reached' | 'plan_required'
+    /**
+     * @description Phase of an open connect request. asked: waiting for the person to press Continue. authorizing: sign-in page is open in a reserved tab. confirm_identity: a reconnect finished and awaits the person confirming which account it is and its access.
+     * @enum {string}
+     */
+    ConnectorRequestStatus: 'asked' | 'authorizing' | 'confirm_identity'
+    /**
+     * @description Why an authorizing request returned to asked. sign_in_closed: the sign-in tab was closed before finishing. no_window: no normal browser window remained in the starting profile.
+     * @enum {string}
+     */
+    ConnectorRequestPauseReason: 'sign_in_closed' | 'no_window'
+    /**
+     * @description Question shown in confirm_identity after a reconnect. different_account: the app confirmed a different address than before. same_account: either the old or new address could not be confirmed.
+     * @enum {string}
+     */
+    ConnectorIdentityQuestion: 'different_account' | 'same_account'
+    /**
+     * @description How the last connect request ended without connecting. cancelled: Not now or Cancel in Neo. timed_out: a request clock or provider link expired. failed: the sign-in did not finish (no cause is carried).
+     * @enum {string}
+     */
+    ConnectorEndedRequestStatus: 'cancelled' | 'timed_out' | 'failed'
+    /**
+     * @description Machine-readable error codes returned by connector routes in ApiError.code.
+     * @enum {string}
+     */
+    ConnectorErrorCode:
+      | 'label_taken'
+      | 'request_open'
+      | 'limit_reached'
+      | 'invalid_label'
+      | 'not_entitled'
+      | 'not_set_up'
+      | 'key_rejected'
+      | 'different_project'
+      | 'provider_unreachable'
+    /** @description Address snapshot shown during confirm_identity for the previous or newly signed-in account. */
+    ConnectorAccountAddress: {
+      /** @description Address when known; absent when unavailable. */
+      address?: string
+      /** @description True only when the address was read directly from the app itself. */
+      confirmed: boolean
+    }
+    /** @description One connected, expired, or removing account for a connector. Carries only the local opaque account id, never a provider account id. */
+    ConnectorAccount: {
+      /** @description Local opaque account id; survives rename and same-account reconnect. */
+      id: string
+      /** @description Person-chosen short name unique per connector among active accounts. */
+      label: string
+      /** @description Account address when known; absent when unavailable. */
+      address?: string
+      /** @description True when the address was read from the app itself; false when unconfirmed from the provider display string or unavailable. */
+      addressConfirmed: boolean
+      status: components['schemas']['ConnectorAccountStatus']
+      access: components['schemas']['ConnectorAccess']
+      /** @description When the account was connected, as an ISO 8601 UTC timestamp. */
+      connectedAt: string
+    }
+    /** @description One app that can be connected, together with its local accounts. */
+    Connector: {
+      /** @description Stable connector slug, such as "gmail" or "googlecalendar". */
+      id: string
+      /** @description Display name for the app, such as "Gmail". */
+      name: string
+      /** @description Short one-line description of what the connector does. */
+      summary: string
+      /**
+       * Format: uri
+       * @description Optional app icon URL for the connector row.
+       */
+      logoUrl?: string
+      /** @description Optional category label, such as "Email" or "Calendar". */
+      category?: string
+      addAccount: components['schemas']['ConnectorAddAccountPolicy']
+      accounts: components['schemas']['ConnectorAccount'][]
+    }
+    /** @description The single open connect or reconnect request waiting on the person. Never carries a consent link or provider account id. */
+    ConnectorConnectRequest: {
+      /** @description Local opaque connect request id. */
+      id: string
+      /** @description Target connector slug. */
+      connector: string
+      /** @description Target account label. */
+      label: string
+      /** @description Local account id being reconnected; absent for a new account. */
+      accountId?: string
+      access?: components['schemas']['ConnectorAccess']
+      /** @description Name of the agent that raised the request; absent when started by the person. */
+      askedBy?: string
+      /** @description Short reason provided by the agent when asking to connect. */
+      reason?: string
+      /** @description When the request was opened, as an ISO 8601 UTC timestamp. */
+      askedAt: string
+      status: components['schemas']['ConnectorRequestStatus']
+      pausedBy?: components['schemas']['ConnectorRequestPauseReason']
+      question?: components['schemas']['ConnectorIdentityQuestion']
+      previous?: components['schemas']['ConnectorAccountAddress']
+      signedIn?: components['schemas']['ConnectorAccountAddress']
+      /** @description When the account being reconnected was originally connected, as an ISO 8601 UTC timestamp. Present in confirm_identity. */
+      firstConnectedAt?: string
+      /**
+       * Format: int32
+       * @description Number of connector changes recorded for this account in the last 24 hours. Present in confirm_identity when known; informs wording only.
+       */
+      recentChanges?: number
+    }
+    /** @description Last connect request that ended without connecting, kept for ten minutes so the person can continue or dismiss it. Carries no failure cause. */
+    ConnectorEndedRequest: {
+      /** @description Local opaque connect request id. */
+      id: string
+      /** @description Target connector slug. */
+      connector: string
+      /** @description Target account label. */
+      label: string
+      /** @description Name of the agent that asked; absent when started by the person. */
+      askedBy?: string
+      status: components['schemas']['ConnectorEndedRequestStatus']
+    }
+    /** @description Canonical state rendered by the Connectors page and returned by every connector route. Never carries the provider key, a consent link, or a provider account id. */
+    ConnectorsOverview: {
+      setup: components['schemas']['ConnectorsSetupState']
+      keySource: components['schemas']['ConnectorsKeySource']
+      /** @description Display name of the configured provider, such as "Composio". */
+      providerName: string
+      /**
+       * Format: int32
+       * @description Maximum active accounts allowed per connector.
+       */
+      accountLimit: number
+      /** @description Without query: connectors with accounts first, then featured connectors. With query: matching catalog connectors. */
+      connectors: components['schemas']['Connector'][]
+      /** @description The currently open connect request, or null when none is open. */
+      request: components['schemas']['ConnectorConnectRequest'] | null
+      /** @description The most recent request that ended without connecting (remembered for ten minutes), or null. */
+      ended: components['schemas']['ConnectorEndedRequest'] | null
+    }
+    /** @description Save or replace the provider project key from the Connectors page. */
+    SaveConnectorsSetupRequest: {
+      /** @description The provider project key. Write only. Verified with the provider, stored in an owner-only file, and never returned, logged or audited. */
+      key: string
+      /** @description Set to true only after the person confirms replacing the key with one belonging to a different provider project. */
+      replaceProject?: boolean
+    }
+    /** @description Start connecting a new account from the Connectors page. */
+    StartConnectorAccountRequest: {
+      /** @description Target connector slug. */
+      connector: string
+      /** @description Person-chosen label unique per connector among active accounts. */
+      label: string
+      access: components['schemas']['ConnectorAccess']
+      /**
+       * Format: int64
+       * @description The cockpit page's own browser tab id so sign-in opens in this window.
+       */
+      tabId: number
+    }
+    /** @description Start reconnecting an existing local account from the Connectors page. */
+    ReconnectConnectorAccountRequest: {
+      /** @description Local opaque id of the account to reconnect. */
+      accountId: string
+      access: components['schemas']['ConnectorAccess']
+      /**
+       * Format: int64
+       * @description The cockpit page's own browser tab id so sign-in opens in this window.
+       */
+      tabId: number
+    }
+    /** @description Start either a new account connection ({ connector, label, access, tabId }) or a reconnect of an existing account ({ accountId, access, tabId }). */
+    CreateConnectorRequest:
+      | components['schemas']['StartConnectorAccountRequest']
+      | components['schemas']['ReconnectConnectorAccountRequest']
+    /** @description Continue an open connect request: answer an agent's ask, reopen a paused sign-in, or start a fresh sign-in link from authorizing or confirm_identity. */
+    ContinueConnectorRequest: {
+      access: components['schemas']['ConnectorAccess']
+      /**
+       * Format: int64
+       * @description The cockpit page's own browser tab id so sign-in opens in this window.
+       */
+      tabId: number
+    }
+    /** @description Answer a confirm_identity prompt after reconnect. Both sameAccount and access are required; access is never carried over implicitly. */
+    ConfirmConnectorIdentityRequest: {
+      /** @description True when the newly signed-in account is the same account as before (keeps the local id); false to create a new local account under the label and remove the old one. */
+      sameAccount: boolean
+      access: components['schemas']['ConnectorAccess']
+    }
+    /** @description Confirm an open connect request: either Continue ({ access, tabId }) or an identity confirmation answer ({ sameAccount, access }). */
+    ConfirmConnectorRequest:
+      | components['schemas']['ContinueConnectorRequest']
+      | components['schemas']['ConfirmConnectorIdentityRequest']
+    /** @description Rename an account, change its access level, or both. */
+    UpdateConnectorAccountRequest: {
+      /** @description New label unique per connector among active accounts. */
+      label?: string
+      access?: components['schemas']['ConnectorAccess']
+    }
+    /** @description A conflict from saving a provider key. different_project carries accountCount (the number of accounts belonging to the previous project) so the page can confirm replacement with replaceProject: true. request_open carries no accountCount. */
+    ConnectorsSetupConflictError: {
+      code: string
+      message: string
+      requestId?: string
+      /**
+       * Format: int32
+       * @description Present only when code is different_project.
+       */
+      accountCount?: number
+    }
   }
   responses: {
     /** @description Invalid request input. */
@@ -2264,6 +2646,24 @@ export interface components {
         'application/json': components['schemas']['ApiError']
       }
     }
+    /** @description forbidden, when the request does not satisfy the connectors origin rule. */
+    ConnectorsForbidden: {
+      headers: {
+        [name: string]: unknown
+      }
+      content: {
+        'application/json': components['schemas']['ApiError']
+      }
+    }
+    /** @description not_set_up, when no provider key is configured on this computer. */
+    ConnectorsNotSetUp: {
+      headers: {
+        [name: string]: unknown
+      }
+      content: {
+        'application/json': components['schemas']['ApiError']
+      }
+    }
     /** @description The browser origin is not allowed to write recordings. */
     Forbidden: {
       headers: {
@@ -2287,6 +2687,10 @@ export interface components {
     RecordingGap: boolean
     CheckoutId: string
     InstallId: string
+    /** @description Local opaque connect request id. */
+    ConnectorRequestId: string
+    /** @description Local opaque connector account id. */
+    ConnectorAccountId: string
   }
   requestBodies: never
   headers: never
@@ -4097,6 +4501,384 @@ export interface operations {
       }
       403: components['responses']['PlanForbidden']
       500: components['responses']['InternalError']
+    }
+  }
+  getConnectors: {
+    parameters: {
+      query?: {
+        /** @description Optional search text to filter available connectors from the catalog. */
+        query?: string
+      }
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The current connectors overview. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      403: components['responses']['ConnectorsForbidden']
+      500: components['responses']['InternalError']
+    }
+  }
+  saveConnectorsSetup: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['SaveConnectorsSetupRequest']
+      }
+    }
+    responses: {
+      /** @description The fresh overview after saving the key. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      400: components['responses']['BadRequest']
+      403: components['responses']['ConnectorsForbidden']
+      /** @description different_project (carrying accountCount) when replacing the key with one from another project while accounts exist, or request_open while a connect request is open. */
+      409: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsSetupConflictError']
+        }
+      }
+      /** @description key_rejected when the provider did not accept the key. */
+      422: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      500: components['responses']['InternalError']
+      /** @description provider_unreachable when the provider could not be reached to verify the key, or not_set_up while placeholder handlers are active. */
+      503: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+    }
+  }
+  removeConnectorsSetup: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The fresh overview after removing the saved key. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      403: components['responses']['ConnectorsForbidden']
+      /** @description request_open while a connect request is open. */
+      409: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      500: components['responses']['InternalError']
+      503: components['responses']['ConnectorsNotSetUp']
+    }
+  }
+  createConnectorRequest: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['CreateConnectorRequest']
+      }
+    }
+    responses: {
+      /** @description The fresh overview with the opened connect request. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      400: components['responses']['BadRequest']
+      /** @description forbidden when Origin is not the cockpit extension origin, or not_entitled when the plan refuses connecting this account. */
+      403: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      404: components['responses']['NotFound']
+      /** @description label_taken when an active account or open request already uses this label for the connector, or request_open when another connect request is already open. */
+      409: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      /** @description limit_reached when the connector already has accountLimit accounts, or invalid_label when the label breaks the label rule. */
+      422: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      500: components['responses']['InternalError']
+      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      503: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+    }
+  }
+  confirmConnectorRequest: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        /** @description Local opaque connect request id. */
+        id: components['parameters']['ConnectorRequestId']
+      }
+      cookie?: never
+    }
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['ConfirmConnectorRequest']
+      }
+    }
+    responses: {
+      /** @description The fresh overview after handling the confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      400: components['responses']['BadRequest']
+      403: components['responses']['ConnectorsForbidden']
+      404: components['responses']['NotFound']
+      /** @description Validation error, including a confirm_identity answer that omits access. */
+      422: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      500: components['responses']['InternalError']
+      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      503: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+    }
+  }
+  cancelConnectorRequest: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        /** @description Local opaque connect request id. */
+        id: components['parameters']['ConnectorRequestId']
+      }
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The fresh overview after cancelling or dismissing the request. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      403: components['responses']['ConnectorsForbidden']
+      404: components['responses']['NotFound']
+      500: components['responses']['InternalError']
+      503: components['responses']['ConnectorsNotSetUp']
+    }
+  }
+  disconnectConnectorAccount: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        /** @description Local opaque connector account id. */
+        id: components['parameters']['ConnectorAccountId']
+      }
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The fresh overview after disconnecting or marking the account removing. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      403: components['responses']['ConnectorsForbidden']
+      404: components['responses']['NotFound']
+      500: components['responses']['InternalError']
+      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      503: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+    }
+  }
+  updateConnectorAccount: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        /** @description Local opaque connector account id. */
+        id: components['parameters']['ConnectorAccountId']
+      }
+      cookie?: never
+    }
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['UpdateConnectorAccountRequest']
+      }
+    }
+    responses: {
+      /** @description The fresh overview after updating the account. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      400: components['responses']['BadRequest']
+      /** @description forbidden when Origin is not the cockpit extension origin, or not_entitled when the plan refuses granting change access. */
+      403: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      404: components['responses']['NotFound']
+      /** @description label_taken when another active account or open request for this connector already uses the label. */
+      409: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      /** @description invalid_label when the label breaks the label rule. */
+      422: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      500: components['responses']['InternalError']
+      503: components['responses']['ConnectorsNotSetUp']
+    }
+  }
+  checkConnectorAccountAddress: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        /** @description Local opaque connector account id. */
+        id: components['parameters']['ConnectorAccountId']
+      }
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The fresh overview after checking the account address. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      403: components['responses']['ConnectorsForbidden']
+      404: components['responses']['NotFound']
+      500: components['responses']['InternalError']
+      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      503: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
     }
   }
 }

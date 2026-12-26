@@ -1,0 +1,65 @@
+{
+  "setup": "ready",
+  "keySource": "page",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [
+    {
+      "id": "gmail",
+      "name": "Gmail",
+      "summary": "Read mail, search threads, and send messages.",
+      "logoUrl": "https://assets.example.test/connectors/gmail.svg",
+      "category": "Email",
+      "addAccount": "limit_reached",
+      "accounts": [
+        {
+          "id": "acc_gmail_1",
+          "label": "work",
+          "address": "work@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read_and_change",
+          "connectedAt": "2026-12-01T09:00:00Z"
+        },
+        {
+          "id": "acc_gmail_2",
+          "label": "personal",
+          "address": "personal@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read",
+          "connectedAt": "2026-12-02T09:00:00Z"
+        },
+        {
+          "id": "acc_gmail_3",
+          "label": "ops",
+          "address": "ops@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read_and_change",
+          "connectedAt": "2026-12-03T09:00:00Z"
+        },
+        {
+          "id": "acc_gmail_4",
+          "label": "support",
+          "address": "support@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read",
+          "connectedAt": "2026-12-04T09:00:00Z"
+        },
+        {
+          "id": "acc_gmail_5",
+          "label": "billing",
+          "address": "billing@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read",
+          "connectedAt": "2026-12-05T09:00:00Z"
+        }
+      ]
+    }
+  ],
+  "request": null,
+  "ended": null
+}

@@ -1,0 +1,48 @@
+{
+  "setup": "ready",
+  "keySource": "page",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "summary": "Check availability and manage events.",
+      "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
+      "category": "Calendar",
+      "addAccount": "allowed",
+      "accounts": [
+        {
+          "id": "acc_gcal_work",
+          "label": "work",
+          "address": "old@example.test",
+          "addressConfirmed": true,
+          "status": "expired",
+          "access": "read_and_change",
+          "connectedAt": "2026-12-03T14:30:00Z"
+        }
+      ]
+    }
+  ],
+  "request": {
+    "id": "req_confirm_diff_1",
+    "connector": "googlecalendar",
+    "label": "work",
+    "accountId": "acc_gcal_work",
+    "access": "read_and_change",
+    "askedAt": "2026-12-26T09:04:00Z",
+    "status": "confirm_identity",
+    "question": "different_account",
+    "previous": {
+      "address": "old@example.test",
+      "confirmed": true
+    },
+    "signedIn": {
+      "address": "new@example.test",
+      "confirmed": true
+    },
+    "firstConnectedAt": "2026-12-03T14:30:00Z",
+    "recentChanges": 2
+  },
+  "ended": null
+}
