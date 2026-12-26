@@ -13,9 +13,12 @@ use super::own_text::{name_as_content, own_text};
 use super::rule::{Child, FIELD, Rule, actionable, kept_ref, named, section_label, shown_text};
 use super::walk::Walked;
 
-/// A nameless control's own text, or a link's url as its label, is clipped to this many UTF-16
-/// units when the page's text is left out.
+/// A nameless control's own text is clipped to this many UTF-16 units when the page's text is left
+/// out, and a link's url as its label always.
 const OWN_TEXT_CLIP: usize = 80;
+/// A url label's clip keeps this many UTF-16 units of its end, where sibling links differ (a sku,
+/// an id, a slug).
+const URL_CLIP_TAIL: usize = 35;
 
 /// Past this many options, a native select lists only its selected ones when the page's text is
 /// left out.
@@ -483,17 +486,19 @@ impl<'a, 't> Printer<'a, 't> {
             (!own.is_empty() && Some(own.as_str()) != name).then_some(own)
         } else if named(name).is_none() {
             // A link with no words of its own still says where it goes, unless its `/url` line
-            // does.
-            let mut label = own_text(node, self.inert.listed(), self.on_top);
-            if label.is_empty() && node.role == "link" && !self.urls {
-                label = node.url.clone().unwrap_or_default();
-            }
-            if label.is_empty() {
-                None
-            } else if text {
-                Some(label)
+            // does. That url is clipped in every form, at its middle: it is not the page's text, a
+            // site's long cursor urls (DoorDash's nav links) made up a third of a text snapshot,
+            // and sibling links differ at their ends. `urls: true` prints each one whole.
+            let own = own_text(node, self.inert.listed(), self.on_top);
+            if !own.is_empty() {
+                Some(if text { own } else { clip(&own, OWN_TEXT_CLIP) })
+            } else if node.role == "link" && !self.urls {
+                node.url
+                    .as_deref()
+                    .filter(|url| !url.is_empty())
+                    .map(|url| clip_middle(url, OWN_TEXT_CLIP))
             } else {
-                Some(clip(&label, OWN_TEXT_CLIP))
+                None
             }
         } else {
             None
@@ -750,6 +755,19 @@ fn clip(text: &str, max: usize) -> String {
     format!(
         "{}…",
         js::trim_end(js::prefix_between_characters(text, max))
+    )
+}
+
+/// `clipMiddle` in the TypeScript renderer: `text` cut to `max` units at its middle, its start, "…",
+/// then its last `URL_CLIP_TAIL` units, neither cut inside a character.
+fn clip_middle(text: &str, max: usize) -> String {
+    if js::units(text) <= max {
+        return text.to_owned();
+    }
+    format!(
+        "{}…{}",
+        js::prefix_between_characters(text, max - URL_CLIP_TAIL),
+        js::suffix_between_characters(text, URL_CLIP_TAIL)
     )
 }
 
