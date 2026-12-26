@@ -21,6 +21,8 @@ import { UltrafastWordmark } from '@/components/audit/UltrafastMarks'
 import { Button } from '@/components/motion/button/base'
 import { Card } from '@/components/motion/card'
 import { cn } from '@/lib/utils'
+import { AccessControl, AccountMenu } from './AccountActions'
+import { AccountLabel } from './AccountLabel'
 import { ConnectorLogo } from './ConnectorLogo'
 import {
   ACCESS_LABEL,
@@ -50,13 +52,20 @@ const ACCOUNT_STATUS: Record<
   removing: { word: 'Removing', icon: CircleMinus, className: 'text-ink-3' },
 }
 
+/** What the person can start from a card. Each one opens a dialog on the page. */
+export interface AccountHandlers {
+  onConnect: (connector: Connector) => void
+  onReconnect: (connector: Connector, account: ConnectorAccount) => void
+  onRename: (connector: Connector, account: ConnectorAccount) => void
+  onDisconnect: (connector: Connector, account: ConnectorAccount) => void
+}
+
 interface ConnectorCardProps {
   connector: Connector
   accountLimit: number
   /** False while the key or the provider doesn't work, when no sign-in could start. */
   canConnect: boolean
-  onAddAccount?: () => void
-  onReconnect?: (account: ConnectorAccount) => void
+  handlers: AccountHandlers
 }
 
 /**
@@ -68,14 +77,14 @@ export function ConnectorCard({
   connector,
   accountLimit,
   canConnect,
-  onAddAccount,
-  onReconnect,
+  handlers,
 }: ConnectorCardProps) {
   const { accounts, name } = connector
   return (
     <Card
       size="compact"
-      className="@container gap-0 overflow-hidden border-border-2 bg-card py-0 shadow-card"
+      // The access list opens over the edge of its card, and over the next one.
+      className="@container relative gap-0 border-border-2 bg-card py-0 shadow-card has-[[aria-expanded=true]]:z-10"
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-[18px] py-3.5">
         <ConnectorLogo connector={connector} />
@@ -94,10 +103,10 @@ export function ConnectorCard({
           <AccountRow
             key={account.id}
             account={account}
-            connectorName={name}
+            connector={connector}
             sameAs={sameAccountLabels(account, accounts)}
             canConnect={canConnect}
-            onReconnect={onReconnect ? () => onReconnect(account) : undefined}
+            handlers={handlers}
           />
         ))}
         {canConnect ? (
@@ -105,7 +114,7 @@ export function ConnectorCard({
             <AddAccount
               connector={connector}
               accountLimit={accountLimit}
-              onAddAccount={onAddAccount}
+              onAddAccount={() => handlers.onConnect(connector)}
             />
           </li>
         ) : null}
@@ -120,16 +129,16 @@ export function ConnectorCard({
  */
 function AccountRow({
   account,
-  connectorName,
+  connector,
   sameAs,
   canConnect,
-  onReconnect,
+  handlers,
 }: {
   account: ConnectorAccount
-  connectorName: string
+  connector: Connector
   sameAs: string[]
   canConnect: boolean
-  onReconnect?: () => void
+  handlers: AccountHandlers
 }) {
   const status = ACCOUNT_STATUS[account.status]
   const StatusIcon = status.icon
@@ -137,7 +146,7 @@ function AccountRow({
     <li
       data-status={account.status}
       className={cn(
-        'flex flex-wrap items-center gap-x-3 gap-y-2 px-[18px] py-3',
+        'flex flex-wrap items-center gap-x-3 gap-y-2 px-[18px] py-3 last:rounded-b-[15px]',
         account.status === 'expired' && 'bg-amber-tint/50',
       )}
     >
@@ -151,7 +160,7 @@ function AccountRow({
         {status.word}
       </span>
       <div className="@min-[606px]:order-2 order-1 flex min-w-0 @min-[606px]:flex-1 @min-[606px]:basis-0 basis-full flex-wrap items-center gap-x-2.5 gap-y-1">
-        <Label>{account.label}</Label>
+        <AccountLabel>{account.label}</AccountLabel>
         <AccountAddress account={account} />
         {sameAs.length > 0 ? (
           <span className="basis-full text-[13px] text-ink-3">
@@ -159,34 +168,61 @@ function AccountRow({
             {sameAs.map((label, index) => (
               <span key={label}>
                 {index > 0 ? ', ' : null}
-                <Label>{label}</Label>
+                <AccountLabel>{label}</AccountLabel>
               </span>
             ))}
           </span>
         ) : null}
       </div>
       <span className="order-3 ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-2 text-[13.5px] text-ink-2">
-        {account.status === 'removing'
-          ? 'Agents can’t use this account.'
-          : ACCESS_LABEL[account.access]}
-        {account.status === 'expired' && canConnect ? (
-          <ConnectButton
-            label="Reconnect"
-            ariaLabel={`Reconnect ${account.label} on ${connectorName}`}
-            onClick={onReconnect}
-          />
-        ) : null}
+        <RowActions
+          account={account}
+          connector={connector}
+          canConnect={canConnect}
+          handlers={handlers}
+        />
       </span>
     </li>
   )
 }
 
-/** The name scripts use for an account, set apart as something to type exactly. */
-function Label({ children }: { children: string }) {
+/** What can be done with the account now. One being removed offers nothing. */
+function RowActions({
+  account,
+  connector,
+  canConnect,
+  handlers,
+}: {
+  account: ConnectorAccount
+  connector: Connector
+  canConnect: boolean
+  handlers: AccountHandlers
+}) {
+  if (account.status === 'removing') return 'Agents can’t use this account.'
+  const isExpired = account.status === 'expired'
   return (
-    <span className="wrap-anywhere rounded-sm border border-border-2 bg-card-tint px-1.5 py-px font-mono text-[13px] text-cyanotype-ink">
-      {children}
-    </span>
+    <>
+      {isExpired ? (
+        // Reconnecting asks for the access again, so it isn't set here.
+        ACCESS_LABEL[account.access]
+      ) : (
+        <AccessControl account={account} connectorName={connector.name} />
+      )}
+      {isExpired && canConnect ? (
+        <ConnectButton
+          label="Reconnect"
+          ariaLabel={`Reconnect ${account.label} on ${connector.name}`}
+          onClick={() => handlers.onReconnect(connector, account)}
+        />
+      ) : null}
+      <AccountMenu
+        account={account}
+        connectorName={connector.name}
+        canCheck={canConnect && !isExpired}
+        onRename={() => handlers.onRename(connector, account)}
+        onDisconnect={() => handlers.onDisconnect(connector, account)}
+      />
+    </>
   )
 }
 
@@ -220,7 +256,7 @@ function AddAccount({
 }: {
   connector: Connector
   accountLimit: number
-  onAddAccount?: () => void
+  onAddAccount: () => void
 }) {
   if (connector.addAccount === 'limit_reached') {
     return (
@@ -246,7 +282,6 @@ function AddAccount({
       variant="ghost"
       size="sm"
       aria-label={`Add another account to ${connector.name}`}
-      aria-disabled={onAddAccount ? undefined : true}
       onClick={onAddAccount}
       className={cn(
         '-ml-2 px-2 font-semibold text-[13.5px] text-primary hover:text-primary',
@@ -265,7 +300,7 @@ export function AvailableConnector({
   onConnect,
 }: {
   connector: Connector
-  onConnect?: () => void
+  onConnect: () => void
 }) {
   return (
     <li className="flex items-center gap-3 rounded-xl border border-border-2 bg-card px-4 py-3 shadow-card">
@@ -291,7 +326,6 @@ export function AvailableConnector({
   )
 }
 
-/** Without a handler the button keeps its place in the Tab order and says it does nothing. */
 function ConnectButton({
   label,
   ariaLabel,
@@ -299,14 +333,13 @@ function ConnectButton({
 }: {
   label: string
   ariaLabel: string
-  onClick?: () => void
+  onClick: () => void
 }) {
   return (
     <Button
       variant="secondary"
       size="sm"
       aria-label={ariaLabel}
-      aria-disabled={onClick ? undefined : true}
       onClick={onClick}
       className={cn('shrink-0 font-semibold text-[13.5px]', FOCUS_RING)}
     >

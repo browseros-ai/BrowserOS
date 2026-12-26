@@ -5,14 +5,29 @@
  */
 
 import { Search, TriangleAlert } from 'lucide-react'
-import type { ReactNode } from 'react'
+import {
+  type ReactNode,
+  type Ref,
+  type RefObject,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
 import { Page } from '@/components/layout/Page'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/motion/button/base'
 import { Card } from '@/components/motion/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { AvailableConnector, ConnectorCard } from './ConnectorCard'
+import { AccountDialog, type AccountTarget } from './AccountDialog'
+import { ConnectDialog } from './ConnectDialog'
+import {
+  type AccountHandlers,
+  AvailableConnector,
+  ConnectorCard,
+} from './ConnectorCard'
+import { useConnectFlow } from './connect.hooks'
 import { type ConnectorsData, useConnectorsData } from './connectors.data'
+import { RequestCard } from './RequestCard'
 import { SetupSection } from './SetupSection'
 
 /**
@@ -24,6 +39,19 @@ export function Connectors() {
   const { overview } = data
   const setup = overview?.setup
   const needsKey = setup === 'not_set_up' || setup === 'key_rejected'
+  const flow = useConnectFlow(overview)
+  const [target, setTarget] = useState<AccountTarget | null>(null)
+  const title = useRef<HTMLHeadingElement>(null)
+  useFocusFallback(flow.step !== null || target !== null, title)
+
+  const handlers: AccountHandlers = {
+    onConnect: flow.connect,
+    onReconnect: flow.reconnect,
+    onRename: (connector, account) =>
+      setTarget({ action: 'rename', connector, account }),
+    onDisconnect: (connector, account) =>
+      setTarget({ action: 'disconnect', connector, account }),
+  }
 
   return (
     <Page>
@@ -46,12 +74,57 @@ export function Connectors() {
 
       {data.isLoading ? <ListSkeleton /> : null}
       {overview && needsKey ? <SetupSection overview={overview} /> : null}
+      <RequestCard flow={flow} />
       {overview && setup !== 'not_set_up' ? (
-        <ConnectorLists data={data} accountLimit={overview.accountLimit} />
+        <ConnectorLists
+          data={data}
+          accountLimit={overview.accountLimit}
+          handlers={handlers}
+          titleRef={title}
+        />
       ) : null}
       {overview && !needsKey ? <SetupSection overview={overview} /> : null}
+
+      <p role="status" className="sr-only">
+        {flow.announcement}
+      </p>
+      {overview ? (
+        <>
+          <ConnectDialog
+            flow={flow}
+            providerName={overview.providerName}
+            accountLimit={overview.accountLimit}
+          />
+          <AccountDialog
+            target={target}
+            providerName={overview.providerName}
+            onClose={() => setTarget(null)}
+          />
+        </>
+      ) : null}
     </Page>
   )
+}
+
+/**
+ * A dialog gives focus back to the button that opened it. That button can be
+ * gone by then: a connected app leaves More apps, a disconnected account takes
+ * its row along. Focus then goes to the list's heading, not to the page's start.
+ */
+function useFocusFallback(
+  isOpen: boolean,
+  fallback: RefObject<HTMLElement | null>,
+) {
+  const wasOpen = useRef(isOpen)
+  useEffect(() => {
+    if (wasOpen.current && !isOpen) {
+      const active = document.activeElement
+      if (!active || active === document.body || active.closest('[inert]')) {
+        fallback.current?.focus()
+      }
+    }
+    wasOpen.current = isOpen
+  }, [isOpen, fallback])
 }
 
 // ---------------------------------------------------------------------------
@@ -60,9 +133,13 @@ export function Connectors() {
 function ConnectorLists({
   data,
   accountLimit,
+  handlers,
+  titleRef,
 }: {
   data: ConnectorsData
   accountLimit: number
+  handlers: AccountHandlers
+  titleRef: Ref<HTMLHeadingElement>
 }) {
   const { yours, more, search } = data
   const ready = data.overview?.setup === 'ready'
@@ -91,7 +168,7 @@ function ConnectorLists({
       ) : null}
 
       {yours.length > 0 || !searching ? (
-        <Group title="Your apps">
+        <Group title="Your apps" titleRef={titleRef}>
           {yours.length > 0 ? (
             <div className="flex flex-col gap-3">
               {yours.map((connector) => (
@@ -100,6 +177,7 @@ function ConnectorLists({
                   connector={connector}
                   accountLimit={accountLimit}
                   canConnect={ready}
+                  handlers={handlers}
                 />
               ))}
             </div>
@@ -121,7 +199,11 @@ function ConnectorLists({
           <div className="@container">
             <ul className="grid @min-[606px]:grid-cols-2 gap-3">
               {more.map((connector) => (
-                <AvailableConnector key={connector.id} connector={connector} />
+                <AvailableConnector
+                  key={connector.id}
+                  connector={connector}
+                  onConnect={() => handlers.onConnect(connector)}
+                />
               ))}
             </ul>
           </div>
@@ -156,10 +238,22 @@ function AppSearch({
   )
 }
 
-function Group({ title, children }: { title: string; children: ReactNode }) {
+function Group({
+  title,
+  titleRef,
+  children,
+}: {
+  title: string
+  titleRef?: Ref<HTMLHeadingElement>
+  children: ReactNode
+}) {
   return (
     <section aria-label={title} className="flex flex-col gap-3.5">
-      <h2 className="font-bold text-[19px] text-cyanotype-ink tracking-[-0.015em]">
+      <h2
+        ref={titleRef}
+        tabIndex={titleRef ? -1 : undefined}
+        className="font-bold text-[19px] text-cyanotype-ink tracking-[-0.015em] outline-none"
+      >
         {title}
       </h2>
       {children}

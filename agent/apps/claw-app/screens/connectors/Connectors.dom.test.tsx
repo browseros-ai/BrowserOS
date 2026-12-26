@@ -793,7 +793,9 @@ describe('searching for an app', () => {
 describe('keyboard', () => {
   /** What Tab stops at. Nothing sets a positive tabindex, so that is document order. */
   function stops(): Element[] {
-    return [...container.querySelectorAll('a[href], button, input')]
+    return [...container.querySelectorAll('a[href], button, input')].filter(
+      (stop) => !stop.closest('[inert]'),
+    )
   }
 
   function nameOf(element: Element): string {
@@ -804,8 +806,13 @@ describe('keyboard', () => {
     await mount('connectors-accounts')
     expect(stops().map(nameOf)).toEqual([
       '',
+      'Access for work on Gmail:Can read and change',
+      'More for work on Gmail',
       'Reconnect personal on Gmail',
+      'More for personal on Gmail',
       'Add another account to Gmail',
+      'Access for work on Google Calendar:Can read and change',
+      'More for work on Google Calendar',
       'Add another account to Google Calendar',
       'Connect Slack',
       'Replace the Composio key',
@@ -829,17 +836,6 @@ describe('keyboard', () => {
       }
     })
   }
-
-  it('tests that a button with nothing behind it yet says so', async () => {
-    await mount('connectors-accounts')
-    for (const name of [
-      'Connect Slack',
-      'Reconnect personal on Gmail',
-      'Add another account to Gmail',
-    ]) {
-      expect(button(name).getAttribute('aria-disabled')).toBe('true')
-    }
-  })
 })
 
 describe('what leaves the page', () => {

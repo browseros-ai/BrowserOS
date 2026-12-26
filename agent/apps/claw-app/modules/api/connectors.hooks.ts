@@ -8,7 +8,14 @@
  * mutation's reply goes into the cache through `storeConnectors`.
  */
 
-import type { ConnectorsOverview } from '@browseros/claw-api'
+import type {
+  ConfirmConnectorIdentityRequest,
+  ConnectorAccess,
+  ConnectorsOverview,
+  ReconnectConnectorAccountRequest,
+  StartConnectorAccountRequest,
+  UpdateConnectorAccountRequest,
+} from '@browseros/claw-api'
 import type { QueryClient } from '@tanstack/react-query'
 import { createMutation, createQuery } from 'react-query-kit'
 import { apiClient } from './client'
@@ -38,6 +45,86 @@ interface SaveConnectorsKeyVariables {
   replaceProject?: boolean
 }
 
+/**
+ * This page's own browser tab. The server opens the sign-in page in that tab's
+ * window, so the person is offered the accounts of the profile they are in.
+ * Every call that can open one asks for it here, so none can leave it out.
+ */
+async function ownTabId(): Promise<number> {
+  const tab = await chrome.tabs.getCurrent()
+  if (tab?.id === undefined) throw new Error('This page is not in a tab')
+  return tab.id
+}
+
+/** A new account under a label, or a new sign-in for an account that has one. */
+export type StartConnectorRequestVariables =
+  | Omit<StartConnectorAccountRequest, 'tabId'>
+  | Omit<ReconnectConnectorAccountRequest, 'tabId'>
+
+export const useStartConnectorRequest = createMutation<
+  ConnectorsOverview,
+  StartConnectorRequestVariables
+>({
+  mutationFn: async (variables) => {
+    const tabId = await ownTabId()
+    return (await apiClient()).createConnectorRequest({ ...variables, tabId })
+  },
+})
+
+/**
+ * The person's Continue on an open request: it answers an agent's ask, and
+ * opens the sign-in page again. The server never keeps more than one open.
+ */
+export const useContinueConnectorRequest = createMutation<
+  ConnectorsOverview,
+  { id: string; access: ConnectorAccess }
+>({
+  mutationFn: async ({ id, access }) => {
+    const tabId = await ownTabId()
+    return (await apiClient()).confirmConnectorRequest({
+      id,
+      body: { access, tabId },
+    })
+  },
+})
+
+/** Says which account a reconnect came back with, and what agents may do with it. */
+export const useAnswerConnectorIdentity = createMutation<
+  ConnectorsOverview,
+  { id: string } & ConfirmConnectorIdentityRequest
+>({
+  mutationFn: async ({ id, sameAccount, access }) =>
+    (await apiClient()).confirmConnectorRequest({
+      id,
+      body: { sameAccount, access },
+    }),
+})
+
+export const useUpdateConnectorAccount = createMutation<
+  ConnectorsOverview,
+  { id: string } & UpdateConnectorAccountRequest
+>({
+  mutationFn: async ({ id, ...body }) =>
+    (await apiClient()).updateConnectorAccount({ id, body }),
+})
+
+/** One more read of the account's address, from the app itself. */
+export const useCheckConnectorAddress = createMutation<
+  ConnectorsOverview,
+  { id: string }
+>({
+  mutationFn: async ({ id }) =>
+    (await apiClient()).checkConnectorAccountAddress({ id }),
+})
+
+export const useDisconnectConnectorAccount = createMutation<
+  ConnectorsOverview,
+  { id: string }
+>({
+  mutationFn: async ({ id }) =>
+    (await apiClient()).disconnectConnectorAccount({ id }),
+})
+
 export const useSaveConnectorsKey = createMutation<
   ConnectorsOverview,
   SaveConnectorsKeyVariables
@@ -55,6 +142,15 @@ export const useRemoveConnectorsKey = createMutation<ConnectorsOverview>({
   mutationFn: async () => (await apiClient()).removeConnectorsSetup(),
 })
 
+/** Declines an open request, or dismisses one that ended. Never stops the agent's task. */
+export const useCancelConnectorRequest = createMutation<
+  ConnectorsOverview,
+  { id: string }
+>({
+  mutationFn: async ({ id }) =>
+    (await apiClient()).cancelConnectorRequest({ id }),
+})
+
 /**
  * Puts a mutation's overview on the page and drops searches made before it.
  * A read already on its way started before the change, so it is cancelled
@@ -67,4 +163,13 @@ export async function storeConnectors(
   await queryClient.cancelQueries({ queryKey: useConnectors.getKey() })
   queryClient.setQueryData(useConnectors.getKey(), overview)
   void queryClient.invalidateQueries({ queryKey: useConnectorSearch.getKey() })
+}
+
+/**
+ * Reads the overview and any search again. For a refused change, which usually
+ * means the page was behind, and for a change that a poll brought in.
+ */
+export function rereadConnectors(queryClient: QueryClient): void {
+  // The search key starts with the overview's, so this covers both.
+  void queryClient.invalidateQueries({ queryKey: useConnectors.getKey() })
 }
