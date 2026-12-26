@@ -55,6 +55,15 @@ export const useRemoveConnectorsKey = createMutation<ConnectorsOverview>({
   mutationFn: async () => (await apiClient()).removeConnectorsSetup(),
 })
 
+/** Declines an open request, or dismisses one that ended. Never stops the agent's task. */
+export const useCancelConnectorRequest = createMutation<
+  ConnectorsOverview,
+  { id: string }
+>({
+  mutationFn: async ({ id }) =>
+    (await apiClient()).cancelConnectorRequest({ id }),
+})
+
 /**
  * Puts a mutation's overview on the page and drops searches made before it.
  * A read already on its way started before the change, so it is cancelled
