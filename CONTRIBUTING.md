@@ -116,7 +116,7 @@ gh pr view "$pr" -R "$repo" --json headRefOid,statusCheckRollup
 
 ### Validate risky changes before merge
 
-For forks, [set up the agent](agent/CONTRIBUTING.md#setup) and run the relevant checks from `agent/`, such as `bun run test:claw-mcp-contract`, `cargo test --workspace --locked` or [`bun run test:neo-spec --ci`](agent/crates/neo-sdk/neo-playwright-tests/README.md#ci). Share results on the PR.
+For forks, [set up the agent](agent/CONTRIBUTING.md#setup) and run the relevant checks from `agent/`. For MCP, [set `BROWSEROS_BINARY`](agent/contracts/claw-mcp/README.md#run-the-tests) before `bun run test:claw-mcp-contract`. The suite skips when the variable is unset. For Rust or spec changes, run `cargo test --workspace --locked` or [`bun run test:neo-spec --ci`](agent/crates/neo-sdk/neo-playwright-tests/README.md#ci). Share results on the PR.
 
 Authorized maintainers can choose the relevant command below. Replace the example branch with a **trusted branch in this repository**. Never dispatch untrusted fork code. A manual `test.yml` run covers every suite. Image validation keeps the defaults (`publish=false`, empty `confirm`).
 
