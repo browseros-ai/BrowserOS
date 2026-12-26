@@ -215,10 +215,32 @@ pub fn classify(message: &str) -> ErrorClass {
         };
     }
 
+    let identifier = if kind == "TypeError"
+        && let Some(name) = quickjs_property(rest.trim_start())
+    {
+        SDK_SURFACE.contains(&name).then(|| name.to_owned())
+    } else {
+        sdk_identifier_in(rest)
+    };
     ErrorClass::Engine {
         kind: kind.to_string(),
-        identifier: sdk_identifier_in(rest),
+        identifier,
     }
+}
+
+// QuickJS uses "read" in both diagnostics and does not escape quotes in names.
+// Match from the right so a name containing "' of null" stays intact.
+fn quickjs_property(message: &str) -> Option<&str> {
+    let (name, suffix) = if let Some(read) = message.strip_prefix("cannot read property '") {
+        let (name, receiver) = read.rsplit_once("' of ")?;
+        let suffix = receiver
+            .strip_prefix("null")
+            .or_else(|| receiver.strip_prefix("undefined"))?;
+        (name, suffix)
+    } else {
+        message.strip_prefix('\'')?.rsplit_once("' is read-only")?
+    };
+    (suffix.is_empty() || suffix.starts_with(" (run:") || suffix.starts_with(". ")).then_some(name)
 }
 
 /// Pulls the first identifier we own out of free text. Returning `None` is always safe;
