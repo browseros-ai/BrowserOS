@@ -215,9 +215,55 @@ pub fn classify(message: &str) -> ErrorClass {
         };
     }
 
+    let identifier = if kind == "TypeError" {
+        type_error_identifier(rest.trim_start())
+    } else {
+        sdk_identifier_in(rest)
+    };
     ErrorClass::Engine {
         kind: kind.to_string(),
-        identifier: sdk_identifier_in(rest),
+        identifier,
+    }
+}
+
+// QuickJS uses "read" in both diagnostics and does not escape quotes in names.
+// Match from the right so a name containing "' of null" stays intact.
+fn type_error_identifier(message: &str) -> Option<String> {
+    let (name, suffix) = if let Some(read) = message.strip_prefix("cannot read property '") {
+        // The observer may cut off the receiver. Never scan a partial read as prose.
+        let (name, receiver) = read.rsplit_once("' of ")?;
+        let suffix = receiver
+            .strip_prefix("null")
+            .or_else(|| receiver.strip_prefix("undefined"))?;
+        (name, suffix)
+    } else if let Some(write) = message
+        .strip_prefix('\'')
+        .and_then(|s| s.rsplit_once("' is read-only"))
+    {
+        write
+    } else {
+        return sdk_identifier_in(message);
+    };
+    (SDK_SURFACE.contains(&name) && valid_property_suffix(suffix)).then(|| name.to_owned())
+}
+
+fn valid_property_suffix(suffix: &str) -> bool {
+    let position = suffix
+        .split_once(". This run uses Playwright.")
+        .map_or(suffix, |(position, _)| position);
+    if position.is_empty() {
+        return true;
+    }
+    let Some(site) = position
+        .strip_prefix(" (run:")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let coordinate = |s: &str| s.parse::<u32>().is_ok() && !s.starts_with('+');
+    match site.split_once(':') {
+        Some((line, column)) => coordinate(line) && coordinate(column),
+        None => coordinate(site),
     }
 }
 
@@ -283,6 +329,10 @@ mod tests {
     #[test]
     fn engine_errors_keep_the_identifier_when_it_is_ours() {
         assert_eq!(
+            classify("ReferenceError: read is not defined").label(),
+            "engine:ReferenceError:read"
+        );
+        assert_eq!(
             classify("TypeError: browser.wait(...).forText is not a function").label(),
             "engine:TypeError:browser"
         );
@@ -294,6 +344,91 @@ mod tests {
             classify("ReferenceError: document is not defined").label(),
             "engine:ReferenceError:document"
         );
+    }
+
+    #[test]
+    fn quickjs_property_errors_only_name_exact_sdk_members() {
+        for (name, expected) in [
+            ("unrelated", "engine:TypeError"),
+            ("browser page", "engine:TypeError"),
+            ("content", "engine:TypeError"),
+            ("page.content", "engine:TypeError"),
+            ("person@example.com", "engine:TypeError"),
+            ("click' of null", "engine:TypeError"),
+            ("click", "engine:TypeError:click"),
+            ("page", "engine:TypeError:page"),
+            ("read", "engine:TypeError:read"),
+        ] {
+            for fault in [
+                format!("cannot read property '{name}' of null"),
+                format!("cannot read property '{name}' of undefined"),
+                format!("'{name}' is read-only"),
+            ] {
+                for position in ["", " (run:1)", " (run:1:13)"] {
+                    let message = format!("TypeError: {fault}{position}");
+                    assert_eq!(classify(&message).label(), expected, "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_property_reads_never_fall_back_to_free_text() {
+        for length in [158, 159, 175] {
+            let name = "x".repeat(length);
+            let message = format!("TypeError: cannot read property '{name}' of null");
+            let bounded: String = message.chars().take(200).collect();
+            assert_eq!(classify(&bounded).label(), "engine:TypeError", "{length}");
+        }
+    }
+
+    #[test]
+    fn clipped_property_names_cannot_supply_their_own_receiver() {
+        for prefix in [
+            "click' of null. ",
+            "click' of null (run:1:2) ",
+            "page' of undefined (run:",
+        ] {
+            let name = format!("{prefix}{}", "x".repeat(175 - prefix.len()));
+            let message = format!("TypeError: cannot read property '{name}' of null");
+            let bounded: String = message.chars().take(200).collect();
+            assert_eq!(classify(&bounded).label(), "engine:TypeError", "{prefix}");
+        }
+    }
+
+    #[test]
+    fn malformed_run_positions_do_not_confirm_a_property_read() {
+        for site in ["", "1:", "2:3:4", "+1", "4294967296", "3:page"] {
+            let message = format!("TypeError: cannot read property 'click' of null (run:{site})");
+            assert_eq!(classify(&message).label(), "engine:TypeError", "{site}");
+        }
+    }
+
+    #[test]
+    fn quickjs_const_reassignment_does_not_name_read() {
+        assert_eq!(
+            classify("TypeError: 'total' is read-only (run:1:5)").label(),
+            "engine:TypeError"
+        );
+    }
+
+    #[test]
+    fn playwright_hints_do_not_override_quoted_properties() {
+        let hint = ". This run uses Playwright. Replace the old browser.* helpers with page";
+        for (fault, expected) in [
+            (
+                "cannot read property 'list' of undefined",
+                "engine:TypeError:list",
+            ),
+            (
+                "cannot read property 'other' of undefined",
+                "engine:TypeError",
+            ),
+            ("not a function", "engine:TypeError:browser"),
+        ] {
+            let message = format!("TypeError: {fault} (run:1:13){hint}");
+            assert_eq!(classify(&message).label(), expected, "{message}");
+        }
     }
 
     /// The failure class the page handle can still produce: a caller reaching for a
