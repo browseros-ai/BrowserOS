@@ -18,6 +18,11 @@ pub use plan::{PlanAsk, PlanRefusal, PlanRules, RULES, Tier};
 pub use provider::{
     ActionSpec, BuiltProvider, ConnectorInfo, Link, Provider, ProviderAccount,
     ProviderAccountStatus, ProviderError, ProviderFactory, SYNTHETIC_DEFAULT_KEY, SYNTHETIC_ENV,
+    composio::{
+        COMPOSIO_API_BASE, COMPOSIO_CONSENT_HOST, COMPOSIO_FILE_HOST,
+        COMPOSIO_MAX_ACCOUNTS_PER_TOOLKIT, COMPOSIO_PROVIDER_NAME, Composio, ComposioConfig,
+        composio_factory,
+    },
     default_provider_factory, default_provider_factory_from_env,
 };
 pub use types::{

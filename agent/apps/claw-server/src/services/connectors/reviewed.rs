@@ -38,8 +38,10 @@ pub struct IdentityRead {
     pub doc_url: &'static str,
 }
 
-/// Documented read-only actions confirmed via Context7 (`/websites/composio_dev`).
+/// Documented read-only actions of the featured connectors confirmed via Context7
+/// (`/websites/composio_dev`). Deprecated actions and file-download actions are excluded.
 pub const READS: &[ReadEntry] = &[
+    // Gmail (https://docs.composio.dev/toolkits/gmail)
     ReadEntry {
         action: "GMAIL_FETCH_EMAILS",
         connector: "gmail",
@@ -51,10 +53,41 @@ pub const READS: &[ReadEntry] = &[
         doc_url: "https://docs.composio.dev/toolkits/gmail",
     },
     ReadEntry {
+        action: "GMAIL_FETCH_MESSAGE_BY_THREAD_ID",
+        connector: "gmail",
+        doc_url: "https://docs.composio.dev/toolkits/gmail",
+    },
+    ReadEntry {
+        action: "GMAIL_LIST_THREADS",
+        connector: "gmail",
+        doc_url: "https://docs.composio.dev/toolkits/gmail",
+    },
+    ReadEntry {
+        action: "GMAIL_LIST_LABELS",
+        connector: "gmail",
+        doc_url: "https://docs.composio.dev/toolkits/gmail",
+    },
+    ReadEntry {
+        action: "GMAIL_GET_LABEL",
+        connector: "gmail",
+        doc_url: "https://docs.composio.dev/toolkits/gmail",
+    },
+    ReadEntry {
+        action: "GMAIL_LIST_DRAFTS",
+        connector: "gmail",
+        doc_url: "https://docs.composio.dev/toolkits/gmail",
+    },
+    ReadEntry {
         action: "GMAIL_GET_PROFILE",
         connector: "gmail",
         doc_url: "https://docs.composio.dev/toolkits/gmail",
     },
+    ReadEntry {
+        action: "GMAIL_WHO_AM_I",
+        connector: "gmail",
+        doc_url: "https://docs.composio.dev/toolkits/gmail",
+    },
+    // Google Calendar (https://docs.composio.dev/toolkits/googlecalendar)
     ReadEntry {
         action: "GOOGLECALENDAR_GET_CURRENT_USER",
         connector: "googlecalendar",
@@ -64,6 +97,211 @@ pub const READS: &[ReadEntry] = &[
         action: "GOOGLECALENDAR_EVENTS_LIST",
         connector: "googlecalendar",
         doc_url: "https://docs.composio.dev/toolkits/googlecalendar",
+    },
+    ReadEntry {
+        action: "GOOGLECALENDAR_FIND_EVENT",
+        connector: "googlecalendar",
+        doc_url: "https://docs.composio.dev/toolkits/googlecalendar",
+    },
+    ReadEntry {
+        action: "GOOGLECALENDAR_LIST_CALENDARS",
+        connector: "googlecalendar",
+        doc_url: "https://docs.composio.dev/toolkits/googlecalendar",
+    },
+    ReadEntry {
+        action: "GOOGLECALENDAR_GET_CALENDAR",
+        connector: "googlecalendar",
+        doc_url: "https://docs.composio.dev/toolkits/googlecalendar",
+    },
+    ReadEntry {
+        action: "GOOGLECALENDAR_FREE_BUSY_QUERY",
+        connector: "googlecalendar",
+        doc_url: "https://docs.composio.dev/toolkits/googlecalendar",
+    },
+    ReadEntry {
+        action: "GOOGLECALENDAR_FIND_FREE_SLOTS",
+        connector: "googlecalendar",
+        doc_url: "https://docs.composio.dev/toolkits/googlecalendar",
+    },
+    // Slack (https://docs.composio.dev/toolkits/slack)
+    ReadEntry {
+        action: "SLACK_FETCH_CONVERSATION_HISTORY",
+        connector: "slack",
+        doc_url: "https://docs.composio.dev/toolkits/slack",
+    },
+    ReadEntry {
+        action: "SLACK_LIST_ALL_CHANNELS",
+        connector: "slack",
+        doc_url: "https://docs.composio.dev/toolkits/slack",
+    },
+    ReadEntry {
+        action: "SLACK_FIND_CHANNELS",
+        connector: "slack",
+        doc_url: "https://docs.composio.dev/toolkits/slack",
+    },
+    ReadEntry {
+        action: "SLACK_SEARCH_MESSAGES",
+        connector: "slack",
+        doc_url: "https://docs.composio.dev/toolkits/slack",
+    },
+    ReadEntry {
+        action: "SLACK_LIST_ALL_USERS",
+        connector: "slack",
+        doc_url: "https://docs.composio.dev/toolkits/slack",
+    },
+    ReadEntry {
+        action: "SLACK_RETRIEVE_CONVERSATION_INFORMATION",
+        connector: "slack",
+        doc_url: "https://docs.composio.dev/toolkits/slack",
+    },
+    // Google Drive (https://docs.composio.dev/toolkits/googledrive)
+    ReadEntry {
+        action: "GOOGLEDRIVE_FIND_FILE",
+        connector: "googledrive",
+        doc_url: "https://docs.composio.dev/toolkits/googledrive",
+    },
+    ReadEntry {
+        action: "GOOGLEDRIVE_FIND_FOLDER",
+        connector: "googledrive",
+        doc_url: "https://docs.composio.dev/toolkits/googledrive",
+    },
+    ReadEntry {
+        action: "GOOGLEDRIVE_GET_FILE_METADATA",
+        connector: "googledrive",
+        doc_url: "https://docs.composio.dev/toolkits/googledrive",
+    },
+    ReadEntry {
+        action: "GOOGLEDRIVE_LIST_COMMENTS",
+        connector: "googledrive",
+        doc_url: "https://docs.composio.dev/toolkits/googledrive",
+    },
+    // GitHub (https://docs.composio.dev/toolkits/github)
+    ReadEntry {
+        action: "GITHUB_GET_THE_AUTHENTICATED_USER",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_LIST_REPOSITORIES",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_GET_A_REPOSITORY",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_LIST_REPOSITORY_ISSUES",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_GET_AN_ISSUE",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_SEARCH_ISSUES",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_LIST_PULL_REQUESTS",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    ReadEntry {
+        action: "GITHUB_GET_A_PULL_REQUEST",
+        connector: "github",
+        doc_url: "https://docs.composio.dev/toolkits/github",
+    },
+    // Linear (https://docs.composio.dev/toolkits/linear)
+    ReadEntry {
+        action: "LINEAR_GET_CURRENT_USER",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    ReadEntry {
+        action: "LINEAR_LIST_LINEAR_TEAMS",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    ReadEntry {
+        action: "LINEAR_LIST_LINEAR_PROJECTS",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    ReadEntry {
+        action: "LINEAR_LIST_LINEAR_ISSUES",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    ReadEntry {
+        action: "LINEAR_LIST_ISSUES_BY_TEAM_ID",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    ReadEntry {
+        action: "LINEAR_GET_LINEAR_ISSUE",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    ReadEntry {
+        action: "LINEAR_SEARCH_ISSUES",
+        connector: "linear",
+        doc_url: "https://docs.composio.dev/toolkits/linear",
+    },
+    // Notion (https://docs.composio.dev/toolkits/notion)
+    ReadEntry {
+        action: "NOTION_SEARCH_NOTION_PAGE",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_FETCH_DATA",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_FETCH_BLOCK_CONTENTS",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_FETCH_BLOCK_METADATA",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_FETCH_ROW",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_FETCH_DATABASE",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_QUERY_DATABASE",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_RETRIEVE_DATABASE_PROPERTY",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_LIST_USERS",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
+    },
+    ReadEntry {
+        action: "NOTION_GET_ABOUT_USER",
+        connector: "notion",
+        doc_url: "https://docs.composio.dev/toolkits/notion",
     },
 ];
 
@@ -77,7 +315,16 @@ pub const HELD: &[HeldEntry] = &[HeldEntry {
 }];
 
 /// Per-connector reviewed read used after sign-in to confirm which account signed in
-/// (design 7.5). Entries are declared here and confirmed against docs in ticket 07.
+/// (design 7.5).
+///
+/// Confirmed against Context7 (`/websites/composio_dev`):
+/// - `gmail`: `GMAIL_GET_PROFILE` (`user_id: "me"`) returns the mailbox profile with
+///   `emailAddress` (https://docs.composio.dev/toolkits/gmail,
+///   https://docs.composio.dev/examples/restrict-gmail-domain).
+/// - `googlecalendar`: `GOOGLECALENDAR_GET_CURRENT_USER` identifies the connected Google
+///   Calendar user from the primary calendar resource, returning account identifier, email
+///   when available, and primary calendar ID (https://docs.composio.dev/toolkits/googlecalendar;
+///   exact nested JSON key names are not enumerated in the APIDOC table).
 pub const IDENTITY_READS: &[IdentityRead] = &[
     IdentityRead {
         connector: "gmail",
@@ -188,38 +435,122 @@ pub fn classify_action(action: &str, hints: &ActionHints) -> ActionClass {
     ActionClass::Change
 }
 
+/// Verifies that every entry in `reads`, `held`, and `identity_reads` carries a non-empty
+/// `https://` documentation link and that every identity read is also listed in `reads`.
+pub fn validate_documentation_links(
+    reads: &[ReadEntry],
+    held: &[HeldEntry],
+    identity_reads: &[IdentityRead],
+) -> Result<(), String> {
+    let is_valid_doc_url = |url: &str| {
+        url.starts_with("https://")
+            && url::Url::parse(url)
+                .ok()
+                .is_some_and(|parsed| parsed.scheme() == "https" && parsed.host_str().is_some())
+    };
+
+    for entry in reads {
+        if !is_valid_doc_url(entry.doc_url) {
+            return Err(format!(
+                "missing or invalid doc link on READS entry {}",
+                entry.action
+            ));
+        }
+    }
+    for entry in held {
+        if !is_valid_doc_url(entry.doc_url) {
+            return Err(format!(
+                "missing or invalid doc link on HELD entry {}",
+                entry.action
+            ));
+        }
+    }
+    for entry in identity_reads {
+        if !is_valid_doc_url(entry.doc_url) {
+            return Err(format!(
+                "missing or invalid doc link on IDENTITY_READS entry {}",
+                entry.action
+            ));
+        }
+        if !reads
+            .iter()
+            .any(|read| read.action.eq_ignore_ascii_case(entry.action))
+        {
+            return Err(format!(
+                "identity read {} must also be listed in READS",
+                entry.action
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn all_reviewed_and_identity_entries_have_documentation_links() {
+        assert_eq!(
+            validate_documentation_links(READS, HELD, IDENTITY_READS),
+            Ok(())
+        );
+
+        let mut seen = HashSet::new();
         for entry in READS {
             assert!(
-                entry.doc_url.starts_with("https://"),
-                "missing doc link on READS entry {}",
-                entry.action
-            );
-        }
-        for entry in HELD {
-            assert!(
-                entry.doc_url.starts_with("https://"),
-                "missing doc link on HELD entry {}",
-                entry.action
-            );
-        }
-        for entry in IDENTITY_READS {
-            assert!(
-                entry.doc_url.starts_with("https://"),
-                "missing doc link on IDENTITY_READS entry {}",
+                seen.insert(entry.action.to_ascii_uppercase()),
+                "duplicate READS entry {}",
                 entry.action
             );
             assert!(
-                find_reviewed_read(entry.action).is_some(),
-                "identity read {} must also be listed in READS",
+                find_held_action(entry.action).is_none(),
+                "action {} cannot appear in both READS and HELD",
+                entry.action
+            );
+            assert!(
+                !is_meta_action(entry.action),
+                "meta action {} must never appear in READS",
                 entry.action
             );
         }
+
+        // Every featured connector has at least one documented read action.
+        for featured in FEATURED_CONNECTORS {
+            assert!(
+                READS
+                    .iter()
+                    .any(|entry| entry.connector.eq_ignore_ascii_case(featured)),
+                "featured connector {featured} has no documented READS entry"
+            );
+        }
+    }
+
+    #[test]
+    fn validator_fails_on_entry_without_source_link() {
+        let missing_read = [ReadEntry {
+            action: "GMAIL_FETCH_EMAILS",
+            connector: "gmail",
+            doc_url: "",
+        }];
+        assert!(validate_documentation_links(&missing_read, &[], &[]).is_err());
+
+        let non_https_read = [ReadEntry {
+            action: "GMAIL_FETCH_EMAILS",
+            connector: "gmail",
+            doc_url: "http://docs.composio.dev/toolkits/gmail",
+        }];
+        assert!(validate_documentation_links(&non_https_read, &[], &[]).is_err());
+
+        let missing_identity = [IdentityRead {
+            connector: "gmail",
+            action: "GMAIL_GET_PROFILE",
+            address_fields: &["emailAddress"],
+            default_input: r#"{"user_id":"me"}"#,
+            doc_url: "",
+        }];
+        assert!(validate_documentation_links(READS, HELD, &missing_identity).is_err());
     }
 
     #[test]
