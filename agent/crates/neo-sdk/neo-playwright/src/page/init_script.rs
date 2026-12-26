@@ -76,7 +76,7 @@ use crate::op_spec::Capability;
 use crate::page::TabFence;
 use crate::target::PageRef;
 use crate::wire::{Nothing, options};
-use crate::{ErrorCode, Playwright, PlaywrightError};
+use crate::{ErrorCode, Playwright, PlaywrightError, url_scheme};
 
 /// The page side of every binding: upstream's `BindingsController`, which installs itself at
 /// `globalThis.__playwright__binding__controller__` unless a run already did. Built by
@@ -274,10 +274,11 @@ async fn run_in_loaded_documents(session: &ProtocolSession, source: &str) {
     struct AddedScript {
         identifier: String,
     }
+    let guarded = url_scheme::guard_new_document_script(source, false);
     let added: Result<AddedScript, CoreError> = session
         .send(
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": source, "runImmediately": true }),
+            json!({ "source": guarded, "runImmediately": true }),
         )
         .await;
     if let Ok(AddedScript { identifier }) = added {
@@ -610,6 +611,7 @@ impl InitScripts {
                         session,
                         BINDINGS_CONTROLLER_JS,
                         RunNow::Yes,
+                        ClearBinding::Yes,
                         None,
                         scope.removal_fence(admitted),
                     ),
@@ -690,7 +692,7 @@ impl InitScripts {
                         scope.sending_main_world();
                         let crash = scope.begin_protocol(&session);
                         let fence = scope.removal_fence(admitted);
-                        add_script(&session, source, RunNow::No, None, fence)
+                        add_script(&session, source, RunNow::No, ClearBinding::No, None, fence)
                             .await
                             .map_err(|error| scope.protocol_error(&crash, &error))?
                     }
@@ -801,7 +803,7 @@ async fn add(
     fence: Option<TabFence>,
     _sent: &Sent<'_>,
 ) -> Result<Registration, CoreError> {
-    add_script(session, source, RunNow::No, None, fence).await
+    add_script(session, source, RunNow::No, ClearBinding::No, None, fence).await
 }
 
 /// A binding's stub on a tab session whose plumbing it brings in first. Takes `&Sent`. A name
@@ -893,6 +895,7 @@ async fn add_binding(
         session,
         &binding.stub(),
         RunNow::Yes,
+        ClearBinding::No,
         Some(binding.cleanup()),
         scope.removal_fence(admitted),
     )
@@ -910,9 +913,21 @@ enum RunNow {
     Yes,
 }
 
+/// Whether the refused-document guard should also delete the raw CDP binding transport
+/// (`globalThis.__playwright__binding__`) on cockpit/`file:` documents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClearBinding {
+    No,
+    Yes,
+}
+
 /// Registers `source` for new documents, in a task of its own, and returns the registration
 /// that removes it (and runs `cleanup`, when given, in the documents loaded then), holding
 /// `fence` while a dropped registration's removal is in flight.
+///
+/// Every script is wrapped with [`url_scheme::guard_new_document_script`] so neither user init
+/// scripts nor binding stubs execute if the tab navigates into a `file:` or BrowserOS cockpit
+/// document (for example via the page's own `history.back()`).
 ///
 /// The command goes out from a task of its own, which the op awaits. The host drops an op's
 /// future at the run's stop or deadline, and that can land after the command was sent and before
@@ -923,6 +938,7 @@ async fn add_script(
     session: &ProtocolSession,
     source: &str,
     run_now: RunNow,
+    clear_binding: ClearBinding,
     cleanup: Option<String>,
     fence: Option<TabFence>,
 ) -> Result<Registration, CoreError> {
@@ -930,11 +946,12 @@ async fn add_script(
     struct AddedScript {
         identifier: String,
     }
+    let guarded = url_scheme::guard_new_document_script(source, clear_binding == ClearBinding::Yes);
     let session = session.cancellation_endpoint();
     let params = if run_now == RunNow::Yes {
-        json!({ "source": source, "runImmediately": true })
+        json!({ "source": guarded, "runImmediately": true })
     } else {
-        json!({ "source": source })
+        json!({ "source": guarded })
     };
     let added = tokio::spawn(async move {
         let AddedScript { identifier } = session

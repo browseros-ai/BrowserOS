@@ -253,6 +253,8 @@ struct TargetInfo {
     tab_id: Option<i64>,
     #[serde(default)]
     opener_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 /// `Target.getTargets`' reply, as far as the watch reads it.
@@ -288,6 +290,8 @@ struct TargetInfoChanged {
 #[serde(rename_all = "camelCase")]
 struct ChangedTarget {
     target_id: String,
+    #[serde(default)]
+    url: Option<String>,
 }
 
 impl Watch {
@@ -386,6 +390,9 @@ impl Watch {
                 }
                 if let Some(tab) = target_info.tab_id {
                     self.targets.insert(target_info.target_id, TabId(tab));
+                    if let Some(url) = target_info.url.as_deref() {
+                        self.tabs.note_url(TabId(tab), url);
+                    }
                 }
             }
             "Target.targetDestroyed" => {
@@ -412,6 +419,9 @@ impl Watch {
                     TargetInfoChanged::deserialize(&event.params)
                     && let Some(tab) = self.targets.get(&target_info.target_id).copied()
                 {
+                    if let Some(url) = target_info.url.as_deref() {
+                        self.tabs.note_url(tab, url);
+                    }
                     self.tabs
                         .life()
                         .recovered(tab, &TargetId(target_info.target_id));
@@ -460,6 +470,7 @@ impl Watch {
         for page in &pages {
             self.targets
                 .insert(page.target_id.as_str().to_owned(), page.tab_id);
+            self.tabs.note_url(page.tab_id, &page.url);
         }
         for page in &pages {
             if let Some(opener) = self
@@ -504,6 +515,9 @@ impl Watch {
         for tab in mem::take(&mut self.closing) {
             if !open.contains(&tab) {
                 self.tabs.forget_announced(tab);
+                if !self.targets.values().any(|&live| live == tab) {
+                    self.tabs.host_reserved_closed(tab);
+                }
                 self.send(TabEvent::Closed {
                     epoch: current.epoch,
                     tab,

@@ -50,7 +50,7 @@ pub(super) struct SyntheticWindow {
 
 #[derive(Clone)]
 pub(super) struct SyntheticTab {
-    tab_id: i64,
+    pub(super) tab_id: i64,
     target_id: String,
     pub(super) window_id: i64,
     pub(super) group_id: Option<String>,
@@ -127,6 +127,7 @@ impl ScreenshotFixture {
     }
 }
 
+#[derive(Default)]
 pub(super) struct SavedFixture {
     pub(super) loader: Option<&'static str>,
     pub(super) malformed: bool,
@@ -197,10 +198,13 @@ pub(super) struct World {
     pub(super) console_history: Vec<Value>,
     profiles: Vec<SyntheticProfile>,
     windows: Vec<SyntheticWindow>,
-    tabs: Vec<SyntheticTab>,
+    pub(super) tabs: Vec<SyntheticTab>,
     pub(super) groups: Vec<SyntheticGroup>,
     pub(super) calls: Vec<RecordedCall>,
     pub(super) omit_legacy_directory_on_create: bool,
+    pub(super) extra_history: Vec<Value>,
+    pub(super) navigation_history: std::collections::HashMap<i64, (i64, Vec<String>)>,
+    session_tabs: std::collections::HashMap<String, i64>,
     delay_next_get_profiles: Option<Duration>,
     delay_next_load_profile: Option<Duration>,
     catalog_reads: usize,
@@ -230,6 +234,9 @@ impl World {
             groups: Vec::new(),
             calls: Vec::new(),
             omit_legacy_directory_on_create: false,
+            extra_history: Vec::new(),
+            navigation_history: std::collections::HashMap::new(),
+            session_tabs: std::collections::HashMap::new(),
             delay_next_get_profiles: None,
             delay_next_load_profile: None,
             catalog_reads: 0,
@@ -316,6 +323,8 @@ impl World {
         let mut info = json!({
             "targetId": tab.target_id,
             "type": "page",
+            "tabId": tab.tab_id,
+            "windowId": tab.window_id,
             "title": tab.title,
             "url": tab.url,
             "attached": false,
@@ -328,6 +337,15 @@ impl World {
     }
 
     fn handle(&mut self, method: &str, params: &Value) -> Result<(Value, Vec<Value>), String> {
+        self.handle_on_session(None, method, params)
+    }
+
+    fn handle_on_session(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: &Value,
+    ) -> Result<(Value, Vec<Value>), String> {
         // A native request can carry private form values. Record only its method.
         if let Some(fixture) = &self.saved
             && let Some(reply) = fixture.reply(method, params)
@@ -574,6 +592,16 @@ impl World {
                 let tab_id = self.next_tab_id;
                 self.next_tab_id += 1;
                 let target_id = format!("target-{tab_id}");
+                let activate = params["background"] == false;
+                if activate {
+                    for existing in self
+                        .tabs
+                        .iter_mut()
+                        .filter(|existing| existing.window_id == window.id)
+                    {
+                        existing.is_active = false;
+                    }
+                }
                 let tab = SyntheticTab {
                     tab_id,
                     target_id,
@@ -581,7 +609,7 @@ impl World {
                     group_id: None,
                     url: params["url"].as_str().unwrap_or("about:blank").to_owned(),
                     title: String::new(),
-                    is_active: false,
+                    is_active: activate,
                     is_hidden: false,
                     legacy_directory: window.legacy_directory.clone(),
                     profile_id: window.profile_id.clone(),
@@ -811,17 +839,14 @@ impl World {
                 let (dir, name) = profile.map_or(("unknown", "unknown"), |profile| {
                     (profile.directory.as_str(), profile.name.as_str())
                 });
-                Ok((
-                    json!({
-                        "entries": [{
-                            "url": format!("https://{}.synthetic.test/history", dir.to_ascii_lowercase().replace(' ', "-")),
-                            "title": format!("{name} Synthetic History"),
-                            "visitCount": 1,
-                            "lastVisitTime": 1_700_000_000_000_i64,
-                        }]
-                    }),
-                    Vec::new(),
-                ))
+                let mut entries = vec![json!({
+                    "url": format!("https://{}.synthetic.test/history", dir.to_ascii_lowercase().replace(' ', "-")),
+                    "title": format!("{name} Synthetic History"),
+                    "visitCount": 1,
+                    "lastVisitTime": 1_700_000_000_000_i64,
+                })];
+                entries.extend(self.extra_history.iter().cloned());
+                Ok((json!({ "entries": entries }), Vec::new()))
             }
             "Target.getTargets" => {
                 let infos: Vec<Value> = self.tabs.iter().map(|tab| self.target_info(tab)).collect();
@@ -847,7 +872,103 @@ impl World {
             "Target.attachToTarget" => {
                 let session_id = format!("sess-{}", self.next_session_id);
                 self.next_session_id += 1;
+                if let Some(target_id) = params["targetId"].as_str()
+                    && let Some(tab) = self.tabs.iter().find(|tab| tab.target_id == target_id)
+                {
+                    self.session_tabs.insert(session_id.clone(), tab.tab_id);
+                }
                 Ok((json!({ "sessionId": session_id }), Vec::new()))
+            }
+            "Page.navigate" => {
+                let url = params["url"].as_str().unwrap_or("about:blank").to_owned();
+                let mut frame_id = "frame-main".to_owned();
+                let loader_id = format!("loader-nav-{}", self.next_session_id);
+                self.next_session_id += 1;
+                let mut emitted = Vec::new();
+                if let Some(sid) = session_id
+                    && let Some(&tab_id) = self.session_tabs.get(sid)
+                    && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.tab_id == tab_id)
+                {
+                    tab.url.clone_from(&url);
+                    frame_id.clone_from(&tab.target_id);
+                    let updated = tab.clone();
+                    emitted.push(json!({
+                        "method": "Target.targetInfoChanged",
+                        "params": { "targetInfo": self.target_info(&updated) }
+                    }));
+                    emitted.push(json!({
+                        "sessionId": sid,
+                        "method": "Page.frameNavigated",
+                        "params": {
+                            "frame": {
+                                "id": frame_id,
+                                "loaderId": loader_id,
+                                "url": url,
+                                "securityOrigin": "://",
+                                "mimeType": "text/html",
+                            }
+                        }
+                    }));
+                    emitted.push(json!({
+                        "sessionId": sid,
+                        "method": "Page.lifecycleEvent",
+                        "params": {
+                            "frameId": frame_id,
+                            "loaderId": loader_id,
+                            "name": "DOMContentLoaded",
+                            "timestamp": 1.0,
+                        }
+                    }));
+                    emitted.push(json!({
+                        "sessionId": sid,
+                        "method": "Page.lifecycleEvent",
+                        "params": {
+                            "frameId": frame_id,
+                            "loaderId": loader_id,
+                            "name": "load",
+                            "timestamp": 2.0,
+                        }
+                    }));
+                    emitted.push(json!({
+                        "sessionId": sid,
+                        "method": "Page.domContentEventFired",
+                        "params": { "timestamp": 1.0 }
+                    }));
+                    emitted.push(json!({
+                        "sessionId": sid,
+                        "method": "Page.loadEventFired",
+                        "params": { "timestamp": 2.0 }
+                    }));
+                }
+                Ok((
+                    json!({ "frameId": frame_id, "loaderId": loader_id }),
+                    emitted,
+                ))
+            }
+            "Page.getNavigationHistory" => {
+                if let Some(sid) = session_id
+                    && let Some(&tab_id) = self.session_tabs.get(sid)
+                    && let Some((index, urls)) = self.navigation_history.get(&tab_id)
+                {
+                    let entries: Vec<Value> = urls
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, url)| {
+                            json!({
+                                "id": idx + 1,
+                                "url": url,
+                                "userTypedURL": url,
+                                "title": "",
+                                "transitionType": "link",
+                            })
+                        })
+                        .collect();
+                    return Ok((
+                        json!({ "currentIndex": index, "entries": entries }),
+                        Vec::new(),
+                    ));
+                }
+                Ok((json!({ "currentIndex": 0, "entries": [] }), Vec::new()))
             }
             "Target.setDiscoverTargets"
             | "Target.setAutoAttach"
@@ -872,6 +993,11 @@ impl World {
                 }),
                 Vec::new(),
             )),
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let id = self.next_session_id;
+                self.next_session_id += 1;
+                Ok((json!({ "identifier": format!("script-{id}") }), Vec::new()))
+            }
             "Page.createIsolatedWorld" => Ok((json!({ "executionContextId": 1 }), Vec::new())),
             "Runtime.evaluate"
                 if let Some((expression, value)) = &self.evaluation
@@ -893,6 +1019,8 @@ impl World {
 
 pub(super) struct SyntheticCdp {
     pub(super) world: Arc<Mutex<World>>,
+    #[allow(dead_code)]
+    events: broadcast::Sender<String>,
     port: u16,
     server: JoinHandle<()>,
 }
@@ -906,12 +1034,13 @@ impl SyntheticCdp {
         let router = Router::new()
             .route("/json/version", get(version_handler))
             .route("/devtools/browser/synthetic", get(ws_handler))
-            .with_state((state.clone(), events, port));
+            .with_state((state.clone(), events.clone(), port));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(Self {
             world: state,
+            events,
             port,
             server,
         })
@@ -1001,6 +1130,114 @@ impl SyntheticCdp {
         if let Some(tab) = world.tabs.iter_mut().find(|tab| tab.tab_id == tab_id) {
             tab.url = url.to_owned();
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn navigate_tab(&self, tab_id: i64, url: &str) {
+        let event = {
+            let mut world = self
+                .world
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let Some(tab) = world.tabs.iter_mut().find(|tab| tab.tab_id == tab_id) else {
+                return;
+            };
+            tab.url = url.to_owned();
+            let updated = tab.clone();
+            json!({
+                "method": "Target.targetInfoChanged",
+                "params": { "targetInfo": world.target_info(&updated) }
+            })
+        };
+        let _ = self.events.send(event.to_string());
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn emit_popup(
+        &self,
+        opener_tab_id: i64,
+        new_popup_window: bool,
+        url: &str,
+    ) -> anyhow::Result<SyntheticTab> {
+        let (popup, event) = {
+            let mut world = self
+                .world
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let opener = world
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == opener_tab_id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("opener tab {opener_tab_id} not found"))?;
+            let window_id = if new_popup_window {
+                let wid = world.next_window_id;
+                world.next_window_id += 1;
+                world.windows.push(SyntheticWindow {
+                    id: wid,
+                    window_type: "popup".to_owned(),
+                    profile_id: opener.profile_id.clone(),
+                    legacy_directory: opener.legacy_directory.clone(),
+                    live_context_id: opener.live_context_id.clone(),
+                    is_active: false,
+                    is_visible: true,
+                });
+                wid
+            } else {
+                opener.window_id
+            };
+            let tab_id = world.next_tab_id;
+            world.next_tab_id += 1;
+            let popup = SyntheticTab {
+                tab_id,
+                target_id: format!("target-{tab_id}"),
+                window_id,
+                group_id: None,
+                url: url.to_owned(),
+                title: String::new(),
+                is_active: false,
+                is_hidden: false,
+                legacy_directory: opener.legacy_directory.clone(),
+                profile_id: opener.profile_id.clone(),
+                live_context_id: opener.live_context_id.clone(),
+            };
+            world.tabs.push(popup.clone());
+            let mut info = world.target_info(&popup);
+            info["openerId"] = json!(opener.target_id);
+            let event = json!({
+                "method": "Target.targetCreated",
+                "params": { "targetInfo": info }
+            });
+            (popup, event)
+        };
+        let _ = self.events.send(event.to_string());
+        Ok(popup)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn add_history_entry(&self, url: &str, title: &str) {
+        let mut world = self
+            .world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        world.extra_history.push(json!({
+            "url": url,
+            "title": title,
+            "visitCount": 1,
+            "lastVisitTime": 1_700_000_000_123_i64,
+        }));
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_navigation_history(&self, tab_id: i64, current_index: i64, urls: Vec<&str>) {
+        let mut world = self
+            .world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        world.navigation_history.insert(
+            tab_id,
+            (current_index, urls.into_iter().map(str::to_owned).collect()),
+        );
     }
 
     pub(super) fn set_delay_next_get_profiles(&self, delay: Option<Duration>) {
@@ -1208,6 +1445,7 @@ async fn serve_ws(socket: WebSocket, world: Arc<Mutex<World>>, events: broadcast
             continue;
         };
         let method = request["method"].as_str().unwrap_or_default().to_owned();
+        let session_id = request["sessionId"].as_str().map(str::to_owned);
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let (delay, hold, outcome) = {
             let mut guard = world.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -1235,7 +1473,7 @@ async fn serve_ws(socket: WebSocket, world: Arc<Mutex<World>>, events: broadcast
             let outcome = if hold.is_some() {
                 None
             } else {
-                Some(guard.handle(&method, &params))
+                Some(guard.handle_on_session(session_id.as_deref(), &method, &params))
             };
             (delay, hold, outcome)
         };
@@ -1243,13 +1481,14 @@ async fn serve_ws(socket: WebSocket, world: Arc<Mutex<World>>, events: broadcast
             let world = Arc::clone(&world);
             let events = events.clone();
             let reply_tx = reply_tx.clone();
+            let session_id = session_id.clone();
             tokio::spawn(async move {
                 hold.entered.notify_one();
                 hold.release.notified().await;
                 let outcome = world
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
-                    .handle(&method, &params);
+                    .handle_on_session(session_id.as_deref(), &method, &params);
                 let reply = match outcome {
                     Ok((result, emitted)) => {
                         for event in emitted {

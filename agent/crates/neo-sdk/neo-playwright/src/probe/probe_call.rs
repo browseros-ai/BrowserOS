@@ -26,6 +26,7 @@ use crate::page::{self, MAX_VALUE_DEPTH, OpPage};
 use crate::private_entry::PrivateStep;
 use crate::probe::probe_reply::{self, ProbeReply};
 use crate::probe::probe_request::{ProbeCall, ProbePolicy, ProbeRequest};
+use crate::url_scheme::RefusedPage;
 use crate::world::{BackendNodeId, IsolatedWorld, Pin, Place};
 
 /// The function declaration every request is sent with. It must equal `CALL_FUNCTION` in
@@ -96,6 +97,9 @@ pub(crate) enum ProbeFailure {
     /// The page asset and the crate disagree: a reply this build cannot read, a probe that
     /// threw, a stale asset.
     Broken(String),
+    /// The tab moved onto a person-only page (`file:` or cockpit/new-tab), so no probe install
+    /// or call may touch that document. Never retried as `Gone`.
+    RefusedPage(RefusedPage),
 }
 
 /// Whether a call whose world went away ran there.
@@ -170,6 +174,7 @@ impl fmt::Display for ProbeFailure {
             Self::Gone(_) => f.write_str("the isolated world's document or session is gone"),
             Self::Cdp(error) => error.fmt(f),
             Self::Broken(why) => f.write_str(why),
+            Self::RefusedPage(kind) => f.write_str(kind.rule_message()),
         }
     }
 }

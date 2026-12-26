@@ -653,6 +653,7 @@ pub(crate) fn failure_code(failure: ProbeFailure) -> EntryCode {
             _ => EntryCode::Internal,
         },
         ProbeFailure::Broken(_) => EntryCode::Internal,
+        ProbeFailure::RefusedPage(_) => EntryCode::PageChanged,
     }
 }
 

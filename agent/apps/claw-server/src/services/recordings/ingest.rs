@@ -35,6 +35,9 @@ impl RecordingIngestService {
         batch_id: &str,
         has_gap: bool,
     ) -> AppResult<bool> {
+        if self.tabs.is_host_reserved(tab_id).await {
+            return Ok(false);
+        }
         let session = self.browser.session().await;
         let target_id = self
             .tabs

@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::probe::{self, BootOptions, PROBE_PROTOCOL, ProbeFailure, ProbeReply, Ran};
+use crate::url_scheme;
 use crate::world::engine_source::install_function;
 use crate::world::{ContextId, Epoch, FrameSeq};
 
@@ -282,6 +283,9 @@ impl IsolatedWorld {
             }
             Err(failure) => return Err(failure),
         };
+        if let Some(kind) = url_scheme::refused_page_kind(&url) {
+            return Err(ProbeFailure::RefusedPage(kind));
+        }
         Ok(Installed {
             world: Self {
                 session,

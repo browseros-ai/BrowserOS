@@ -4,14 +4,20 @@
 mod membership;
 mod page_read;
 
+use std::collections::{HashMap, HashSet};
+
 use browseros_cdp::CdpError;
+use browseros_cdp::browser::GetTabsResult;
 use browseros_core::{
     BrowserProfileId, BrowserView, CoreError, DEFAULT_PROFILE_DIRECTORY, NativeFeature,
     ProfileSelector, TabId, TargetBinding, TargetError, TargetIntent, TargetSource, TargetStatus,
     WindowId, WindowSelection,
 };
 use membership::Membership;
-use neo_server::hosted::{HostError, HostOperation};
+use neo_server::hosted::{
+    HostError, HostOperation,
+    url_scheme::{self, RefusedPage},
+};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -123,6 +129,7 @@ impl BrowserAction {
             ),
             Self::OpenTabInWindow => {
                 let (id, url): (WindowId, String) = decode(input)?;
+                validate_open_url(&url)?;
                 (
                     "Browser.createTab",
                     json!({"windowId": id, "url": url, "background": true}),
@@ -535,7 +542,8 @@ pub(super) async fn invoke(
         tabs,
     )
     .await?;
-    let mut reservation = operation.reserve(&members.tabs())?;
+    let reserve = members.reserve_tabs(|tab| !state.neo.is_host_reserved(tab));
+    let mut reservation = operation.reserve(&reserve)?;
     if matches!(
         action,
         BrowserAction::CloseWindow | BrowserAction::CloseTabGroup
@@ -565,10 +573,11 @@ pub(super) async fn invoke(
         _ => {}
     }
     let group = params["groupId"].as_str().map(str::to_owned);
-    let result = reservation
+    let mut result = reservation
         .send(command, params)
         .await?
         .map_err(|error| answer_error(method.name, error))?;
+    filter_host_reserved(state, reservation.view(), action, &mut result).await;
     // Only the creation response proves which tab we opened. Never infer
     // ownership from a subsequent window census or a script-provided id.
     let created = match action {
@@ -591,4 +600,138 @@ pub(super) async fn invoke(
         }
     }
     Ok(result)
+}
+
+/// Applies the SDK's navigable URL scheme rule to `neo.openTabInWindow`, refusing `file:`,
+/// cockpit/new-tab URLs, `javascript:`, and other unsupported schemes before `Browser.createTab`.
+fn validate_open_url(url: &str) -> Result<(), String> {
+    if let Some(kind) = url_scheme::refused_page_kind(url) {
+        let which = match kind {
+            RefusedPage::File => "Neo does not open this URL, a `file:` one",
+            RefusedPage::Cockpit => "Neo does not open this URL",
+        };
+        return Err(kind.refusal_message(which));
+    }
+    if url.starts_with("localhost") || url.starts_with("127.0.0.1") {
+        return Ok(());
+    }
+    match url_scheme::url_scheme(url) {
+        Some(scheme) if url_scheme::is_navigable_scheme(&scheme) => Ok(()),
+        Some(scheme) => Err(format!(
+            "Neo does not open this URL: this one is `{scheme}:`."
+        )),
+        None => Err(
+            "Neo does not open this URL: this one has no scheme; write it whole, such as https://example.com/."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Removes host-reserved tabs (and their URLs while reserved) from script-facing browser listings
+/// and history replies.
+async fn filter_host_reserved(
+    state: &AppState,
+    view: &BrowserView,
+    action: BrowserAction,
+    result: &mut Value,
+) {
+    match action {
+        BrowserAction::ActiveTab => {
+            if result
+                .get("tab")
+                .and_then(|tab| tab.get("tabId"))
+                .and_then(Value::as_i64)
+                .is_some_and(|id| state.neo.is_host_reserved(TabId(id)))
+            {
+                result["tab"] = Value::Null;
+            }
+        }
+        BrowserAction::ListTabGroups => {
+            if let Some(groups) = result.get_mut("groups").and_then(Value::as_array_mut) {
+                groups.retain_mut(|group| {
+                    let Some(tab_ids) = group.get_mut("tabIds").and_then(Value::as_array_mut)
+                    else {
+                        return true;
+                    };
+                    tab_ids.retain(|id| {
+                        id.as_i64()
+                            .is_none_or(|tab_id| !state.neo.is_host_reserved(TabId(tab_id)))
+                    });
+                    !tab_ids.is_empty()
+                });
+            }
+        }
+        BrowserAction::ListWindows => {
+            let reserved = state.neo.host_reserved_tabs();
+            if reserved.is_empty() {
+                return;
+            }
+            let mut reserved_per_window: HashMap<i64, u64> = HashMap::new();
+            if let Ok(raw_tabs) = view.cdp("Browser.getTabs", json!({}), None).await
+                && let Ok(listed) = serde_json::from_value::<GetTabsResult>(raw_tabs)
+            {
+                for tab in listed.tabs {
+                    if reserved.contains(&TabId(tab.tab_id))
+                        && let Some(window_id) = tab.window_id
+                    {
+                        *reserved_per_window.entry(window_id).or_default() += 1;
+                    }
+                }
+            }
+            if let Some(windows) = result.get_mut("windows").and_then(Value::as_array_mut) {
+                windows.retain_mut(|window| {
+                    let Some(obj) = window.as_object_mut() else {
+                        return true;
+                    };
+                    if obj
+                        .get("activeTabId")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|id| reserved.contains(&TabId(id)))
+                    {
+                        obj.remove("activeTabId");
+                    }
+                    let Some(window_id) = obj.get("windowId").and_then(Value::as_i64) else {
+                        return true;
+                    };
+                    let hidden = reserved_per_window.get(&window_id).copied().unwrap_or(0);
+                    if hidden == 0 {
+                        return true;
+                    }
+                    if let Some(count) = obj.get("tabCount").and_then(Value::as_u64) {
+                        let visible = count.saturating_sub(hidden);
+                        if visible == 0 {
+                            return false;
+                        }
+                        obj.insert("tabCount".to_owned(), json!(visible));
+                    }
+                    true
+                });
+            }
+        }
+        BrowserAction::RecentHistory => {
+            let reserved_urls = state.neo.host_reserved_urls();
+            if reserved_urls.is_empty() {
+                return;
+            }
+            let normalized: HashSet<String> = reserved_urls
+                .iter()
+                .filter_map(|raw| url::Url::parse(raw).ok().map(String::from))
+                .collect();
+            if let Some(entries) = result.get_mut("entries").and_then(Value::as_array_mut) {
+                entries.retain(|entry| {
+                    let Some(raw) = entry.get("url").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    if reserved_urls.contains(raw) {
+                        return false;
+                    }
+                    url::Url::parse(raw)
+                        .ok()
+                        .map(String::from)
+                        .is_none_or(|parsed| !normalized.contains(&parsed))
+                });
+            }
+        }
+        _ => {}
+    }
 }

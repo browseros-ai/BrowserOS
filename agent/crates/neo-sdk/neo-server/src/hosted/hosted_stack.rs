@@ -12,6 +12,7 @@ use browseros_core::capture_holds::CaptureHolds;
 use clack_private_fs::PrivateDirectory;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
+use neo_playwright::url_scheme;
 use neo_takeover::Locks;
 use neo_telemetry::Telemetry;
 use neo_trace::{
@@ -174,6 +175,7 @@ impl HostedStack {
             let native_holds = Arc::clone(native_holds);
             let link = Arc::clone(&browser);
             let facade = Arc::clone(&playwright);
+            let camera_tabs = Arc::clone(&tabs);
             tokio::spawn(async move {
                 let session = link.linked().await;
                 let entry = Arc::clone(facade.get().await);
@@ -183,7 +185,14 @@ impl HostedStack {
                     jobs,
                     native_holds,
                     Arc::new(move |tab| {
-                        entry.took_private_text(tab) || entry.withholds_replay(tab)
+                        entry.took_private_text(tab)
+                            || entry.withholds_replay(tab)
+                            || entry.refused_tab(tab).is_some()
+                            || camera_tabs.is_reserved(tab)
+                            || camera_tabs
+                                .tab_url(tab)
+                                .as_deref()
+                                .is_some_and(url_scheme::refuses_page)
                     }),
                 );
             });

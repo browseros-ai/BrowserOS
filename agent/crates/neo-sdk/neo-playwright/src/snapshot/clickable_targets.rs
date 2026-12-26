@@ -398,7 +398,9 @@ async fn resolve(
             ProbeFailure::Gone(_) => Err(Skipped::Read(FrameReadReason::Detached)),
             // "No node with given id found": the backend id names nothing here any more.
             ProbeFailure::Cdp(CoreError::Cdp(CdpError::Protocol { .. })) => Ok(None),
-            ProbeFailure::Cdp(_) | ProbeFailure::Broken(_) => Err(Skipped::Resolve),
+            ProbeFailure::Cdp(_) | ProbeFailure::Broken(_) | ProbeFailure::RefusedPage(_) => {
+                Err(Skipped::Resolve)
+            }
         },
     }
 }

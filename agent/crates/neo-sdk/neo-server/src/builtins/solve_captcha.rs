@@ -8,6 +8,7 @@ use neo_captcha::types::{
     CaptchaEvent, CaptchaKind, ProviderName, SolveMethod, SolveOutcome, SolveReason,
 };
 use neo_captcha::{CaptchaSolver, HumanHelp, SolveRefusal};
+use neo_playwright::url_scheme;
 use neo_trace::Effect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,8 +110,15 @@ impl Method for SolveCaptcha {
             .try_claim(page.tab, op.id())
             .map_err(LeafError::definite)?;
         // A tab that closed since the door resolved it fails here, with nothing sent.
-        op.race(op.run().view().page(op.core_page()?.clone()))
+        let info = op
+            .race(op.run().view().page(op.core_page()?.clone()))
             .await?;
+        if let Some(kind) = url_scheme::refused_page_kind(&info.url) {
+            return Err(LeafError::definite(OperationError::script(
+                ErrorCode::INVALID_INPUT,
+                kind.refusal_message("Neo does not act on this tab"),
+            )));
+        }
         // Held across the solve, as claw-server holds it, so no viewport change lands mid-solve.
         let _viewport = op.viewport(&page).await?;
         op.recheck()?;

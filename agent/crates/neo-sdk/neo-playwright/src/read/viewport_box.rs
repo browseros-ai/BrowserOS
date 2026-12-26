@@ -168,6 +168,7 @@ async fn frame_origin(
         )),
         Err(ProbeFailure::Cdp(error)) => Err(scope.core_error(&error)),
         Err(ProbeFailure::Broken(why)) => Err(scope.fail(ErrorCode::Internal, &why)),
+        Err(ProbeFailure::RefusedPage(kind)) => Err(scope.refused_page(kind)),
     }
 }
 

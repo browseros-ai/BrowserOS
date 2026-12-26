@@ -31,6 +31,11 @@ pub(super) async fn append_document_events(
             "recording tab, document, batch, and gap headers are invalid",
         ));
     }
+    if state.neo.is_host_reserved(browseros_core::TabId(tab_id))
+        || state.tab_registry.is_host_reserved(tab_id).await
+    {
+        return Ok(Json(AppendRecordingEventsResponse::new(0, true)));
+    }
     let parsed = parse_recording_events(&body);
     let appended = state
         .recording_ingest

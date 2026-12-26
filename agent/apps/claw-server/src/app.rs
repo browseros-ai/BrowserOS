@@ -93,6 +93,30 @@ pub struct AppState {
     pub migration: MigrationOutcome,
 }
 
+impl AppState {
+    /// Opens a blank tab, reserves it in both the SDK and recording tab registries before scripts
+    /// can observe it, and navigates it to `url`.
+    pub async fn open_reserved_tab(
+        &self,
+        url: &str,
+        window_id: Option<i64>,
+        activate: bool,
+    ) -> Result<
+        (browseros_core::TabId, browseros_core::TargetId),
+        crate::services::neo::EngineUnavailable,
+    > {
+        let (tab, target) = self.neo.open_reserved_tab(url, window_id, activate).await?;
+        self.tab_registry.reserve_for_host(tab.0).await;
+        Ok((tab, target))
+    }
+
+    /// Marks an already-open tab as reserved by the host in both the SDK and recording registries.
+    pub async fn reserve_host_tab(&self, tab: browseros_core::TabId) {
+        self.neo.reserve_tab(tab);
+        self.tab_registry.reserve_for_host(tab.0).await;
+    }
+}
+
 pub use crate::services::billing::ULTRAFAST_FEATURE;
 
 /// Why the ultrafast switch moved, from where the plan stands now.

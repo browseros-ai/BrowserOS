@@ -52,7 +52,7 @@ use serde_json::Value;
 use tokio::time::{self, Instant};
 
 use crate::call_log::CallLog;
-use crate::events::EventFence;
+use crate::events::{EventFence, RefusedTabs};
 use crate::object_group::ObjectGroup;
 use crate::op::Op;
 use crate::op_spec::{Capability, OpSpec};
@@ -60,9 +60,30 @@ use crate::page::{RemovalFences, TabFence};
 use crate::playwright_error::{self, TARGET_CRASH_MESSAGE};
 use crate::target::CallHeader;
 use crate::target_crashes::{TargetCrashes, TargetTicket};
+use crate::url_scheme::RefusedPage;
 use crate::{ErrorCode, OpEnv, PlaywrightError, ReadPath, RunState, WritePath};
 
 pub(crate) use sent::Sent;
+
+/// Which person-only page kinds an operation may still proceed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusedAllowance {
+    /// Refuses both `file:` and cockpit/new-tab documents.
+    None,
+    /// Allows departing a cockpit/new-tab document (main-frame non-`javascript:` `page.goto`).
+    CockpitOnly,
+    /// Allows closing either a `file:` or cockpit/new-tab tab (`page.close`).
+    All,
+}
+
+impl RefusedAllowance {
+    const fn allows(self, kind: RefusedPage) -> bool {
+        match (self, kind) {
+            (Self::All, _) | (Self::CockpitOnly, RefusedPage::Cockpit) => true,
+            (Self::None, _) | (Self::CockpitOnly, RefusedPage::File) => false,
+        }
+    }
+}
 
 /// One operation in flight. Lives for one `Playwright::invoke`; every method takes `&self`,
 /// so a leaf can log and read its deadline while it holds a [`Sent`].
@@ -89,6 +110,10 @@ pub(crate) struct OpScope<'env> {
     objects: ObjectGroup,
     /// Facade-owned facts survive runs. Each observation still captures its own native target.
     crashes: Option<CrashTracking<'env>>,
+    /// Live person-only tab URLs observed by the watcher; consulted on `recheck` / `send_effect`.
+    refused_tabs: Option<&'env RefusedTabs>,
+    /// Which person-only page kinds this op may still proceed on.
+    refused_allowance: RefusedAllowance,
     /// The facade's init-script removals in flight, by tab: [`OpScope::admit`] waits out its
     /// tab's, and every script this op registers fences its tab when it is removed.
     removals: Option<&'env Arc<RemovalFences>>,
@@ -207,6 +232,8 @@ impl<'env> OpScope<'env> {
             page: OnceLock::new(),
             objects: ObjectGroup::new(),
             crashes: None,
+            refused_tabs: None,
+            refused_allowance: RefusedAllowance::None,
             removals: None,
             renderer: OnceLock::new(),
             crash_refused: AtomicBool::new(false),
@@ -228,6 +255,17 @@ impl<'env> OpScope<'env> {
         self
     }
 
+    /// Binds live person-only page refusal checks for this op's recheck and send boundary.
+    pub(crate) fn refusing_tabs(
+        mut self,
+        refused_tabs: &'env RefusedTabs,
+        allowance: RefusedAllowance,
+    ) -> Self {
+        self.refused_tabs = Some(refused_tabs);
+        self.refused_allowance = allowance;
+        self
+    }
+
     /// Batch observations need independent admission tickets. They share the operation's
     /// policy, deadline and log, but an error from one tab cannot stamp another tab's ticket.
     pub(crate) fn observation(&self) -> Self {
@@ -237,6 +275,8 @@ impl<'env> OpScope<'env> {
         scope.timeout = self.timeout;
         scope.conformance = self.conformance;
         scope.crashes = self.crashes;
+        scope.refused_tabs = self.refused_tabs;
+        scope.refused_allowance = self.refused_allowance;
         scope.removals = self.removals;
         scope.log = Arc::clone(&self.log);
         scope
@@ -619,14 +659,31 @@ impl<'env> OpScope<'env> {
         self.check_renderer()
     }
 
-    /// Host policy goes first; a known crash then refuses renderer work before `mark_sent`.
+    /// Host policy goes first; a known crash or person-only page then refuses renderer work
+    /// before `mark_sent`.
     pub(crate) fn check_renderer(&self) -> Result<(), PlaywrightError> {
         if let (Some(tracking), Some(renderer)) = (self.crashes, self.renderer.get())
             && tracking.crashes.refuses(&renderer.ticket)
         {
             return Err(self.cached_crash());
         }
+        if let (Some(refused_tabs), Some(admitted)) = (self.refused_tabs, self.page.get())
+            && let Some(kind) = refused_tabs
+                .of_target(&admitted.session.target_id)
+                .or_else(|| refused_tabs.of_tab(admitted.tab))
+            && !self.refused_allowance.allows(kind)
+        {
+            return Err(self.refused_page(kind));
+        }
         Ok(())
+    }
+
+    /// Refusal for an op whose tab is showing (or moved onto) a `file:` or cockpit document.
+    pub(crate) fn refused_page(&self, kind: RefusedPage) -> PlaywrightError {
+        self.fail(
+            ErrorCode::InvalidInput,
+            &kind.refusal_message("Neo does not act on this tab"),
+        )
     }
 
     fn cached_crash(&self) -> PlaywrightError {

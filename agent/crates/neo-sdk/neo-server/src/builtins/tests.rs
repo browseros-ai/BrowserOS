@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::event_release::EventRelease;
 use super::op_marks::{Hold, OpMarks};
-use super::playwright_ops::{self, FILE_PAGES, OpCtxEnv, leaf_error};
+use super::playwright_ops::{self, COCKPIT_PAGES, FILE_PAGES, OpCtxEnv, leaf_error};
 use super::{BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor};
 use crate::browser::{Adopt, BrowserLink, NeoTab, OpenFor, PageRef, TabRegistry, TabsScope};
 use crate::config::Defaults;
@@ -7430,6 +7430,330 @@ async fn a_taskless_task_new_page_asks_again_after_its_open() -> Result<(), Box<
     assert!(
         harness.tabs.task(&created)?.tabs.is_empty(),
         "the host's task gained no tab"
+    );
+    Ok(())
+}
+
+/// BOSM-35 acceptance #1 & #4: `page.goto`, `page.goBack`, and `page.goForward` refuse cockpit
+/// extension and new-tab URLs with `COCKPIT_PAGES` and send nothing to the browser.
+#[tokio::test]
+async fn a_goto_and_history_step_refuse_cockpit_and_new_tab_urls() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::new().await?;
+    let owners = harness.owner_tab("https://bank.example/").await?;
+    let (run, _guard) = harness.run()?;
+
+    for url in [
+        "chrome://newtab",
+        "chrome://newtab/",
+        "CHROME://NEW-TAB-PAGE/",
+        "chrome://new-tab-page-third-party/",
+        "chrome-untrusted://new-tab-page/",
+        "chrome-extension://pjimfkbpehlcllblajnpfamdfjhhlgkc/",
+        "chrome-extension://pjimfkbpehlcllblajnpfamdfjhhlgkc/newtab.html",
+    ] {
+        let refused = failure(
+            harness
+                .submit(&run, "page.goto", goto_input(&owners, url))
+                .await,
+        )?;
+        assert_eq!(
+            (
+                refused.error.owner(),
+                refused.error.code(),
+                refused.delivery
+            ),
+            (
+                ErrorOwner::Script,
+                ErrorCode::INVALID_INPUT,
+                Delivery::NotSent
+            ),
+            "{url:?}: {}",
+            refused.error
+        );
+        assert!(
+            refused.error.message().contains(COCKPIT_PAGES),
+            "{url:?}: {}",
+            refused.error
+        );
+    }
+    assert_eq!(harness.fake.count("Page.navigate"), 0);
+
+    let step = |name: &str| {
+        json!({
+            "call": { "api": name, "timeoutMs": 500 },
+            "page": handle(&owners),
+            "waitUntil": "load",
+        })
+    };
+    let history = |entries: [&str; 3]| {
+        json!({
+            "currentIndex": 1,
+            "entries": entries
+                .iter()
+                .enumerate()
+                .map(|(id, url)| json!({ "id": id, "url": url, "title": "" }))
+                .collect::<Vec<_>>(),
+        })
+    };
+    for (name, entries) in [
+        (
+            "page.goBack",
+            [
+                "chrome-extension://pjimfkbpehlcllblajnpfamdfjhhlgkc/newtab.html",
+                "https://bank.example/",
+                "https://bank.example/next",
+            ],
+        ),
+        (
+            "page.goForward",
+            [
+                "https://bank.example/before",
+                "https://bank.example/",
+                "chrome://newtab/",
+            ],
+        ),
+    ] {
+        harness
+            .fake
+            .answer("Page.getNavigationHistory", history(entries));
+        let refused = failure(harness.submit(&run, name, step(name)).await)?;
+        assert_eq!(
+            (
+                refused.error.owner(),
+                refused.error.code(),
+                refused.delivery
+            ),
+            (
+                ErrorOwner::Script,
+                ErrorCode::INVALID_INPUT,
+                Delivery::NotSent
+            ),
+            "{name}: {}",
+            refused.error
+        );
+        assert!(
+            refused.error.message().contains(COCKPIT_PAGES),
+            "{name}: {}",
+            refused.error
+        );
+    }
+    assert_eq!(harness.fake.count("Page.navigateToHistoryEntry"), 0);
+    Ok(())
+}
+
+/// BOSM-35 acceptance #4 & #5 (door withholding): when a website tab steps itself back onto the
+/// cockpit (`history.back()`) while an op is in flight, the door withholds the op's answer with
+/// `COCKPIT_PAGES`.
+#[tokio::test]
+async fn an_op_whose_tab_moves_to_cockpit_via_history_back_is_withheld()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::new().await?;
+    let owners = harness.owner_tab("https://bank.example/").await?;
+    let (run, _guard) = harness.run()?;
+    harness.fake.hold_next("Page.createIsolatedWorld");
+    let title =
+        json!({ "call": { "api": "page.title", "timeoutMs": 5000 }, "page": handle(&owners) });
+    let (reply, moved) = tokio::join!(harness.submit(&run, "page.title", title), async {
+        within(async {
+            while harness.fake.count("Page.createIsolatedWorld") == 0 {
+                task::yield_now().await;
+            }
+        })
+        .await?;
+        let moved = harness.fake.navigate_tab(
+            owners.tab,
+            "chrome-extension://pjimfkbpehlcllblajnpfamdfjhhlgkc/newtab.html",
+            "BrowserOS",
+        );
+        harness.fake.release_held();
+        Ok::<_, Box<dyn Error>>(moved)
+    });
+    assert!(moved?, "the fake has the owner's tab");
+    let withheld = failure(reply)?;
+    assert_eq!(
+        (withheld.error.owner(), withheld.error.code()),
+        (ErrorOwner::Script, ErrorCode::INVALID_INPUT),
+        "{}",
+        withheld.error
+    );
+    assert!(
+        withheld.error.message().contains(COCKPIT_PAGES)
+            && withheld.error.message().contains("withholds"),
+        "the op's answer never reaches the script: {}",
+        withheld.error
+    );
+    Ok(())
+}
+
+async fn refusal_shape_of(
+    harness: &Harness,
+    run: &Arc<RunCtx>,
+    tab: TabId,
+) -> Result<(ErrorOwner, ErrorCode, Delivery, String), Box<dyn Error>> {
+    let failed = failure(
+        harness
+            .submit(
+                run,
+                "page.opener",
+                json!({ "page": handle(&PageRef { tab }) }),
+            )
+            .await,
+    )?;
+    Ok((
+        failed.error.owner(),
+        failed.error.code(),
+        failed.delivery,
+        failed.error.message().to_owned(),
+    ))
+}
+
+/// BOSM-35 acceptance #7 & #10: a host-reserved tab, its popup, and its popup's popup stay absent
+/// from `context.pages()`, `page.opener()`, and page events, and a guessed tab id is answered
+/// byte-for-byte identically to a foreign tab in bound task scope (and to an absent tab in
+/// browser scope), never revealing that the tab is reserved. Closing the opener leaves its popups
+/// reserved.
+#[tokio::test]
+async fn host_reserved_tab_and_nested_popups_are_invisible_and_match_foreign_tab_in_bound_scope()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::new().await?;
+    let host = TaskId::parse("host-mine")?;
+    let other = TaskId::parse("host-other")?;
+
+    let mine = harness.owner_tab("https://mine.example/").await?;
+    let foreign = harness.owner_tab("https://foreign.example/").await?;
+    for (page, task) in [(&mine, &host), (&foreign, &other)] {
+        harness.tabs.ensure_task(task)?;
+        harness.tabs.touched(page, harness.tabs.seen());
+        harness.tabs.own(page, task)?;
+    }
+
+    let reserved = harness.owner_tab("about:blank").await?;
+    harness.tabs.reserve_for_host(reserved.tab);
+    let popup1 = harness
+        .fake
+        .open_popup(reserved.tab, "https://idp.example/mfa");
+    let popup2 = harness
+        .fake
+        .open_popup(popup1, "https://idp.example/passkey");
+    within(async {
+        while !(harness.tabs.is_host_reserved(popup1) && harness.tabs.is_host_reserved(popup2)) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+
+    let (bound, _bound_guard) = run_scoped(&harness, TabsScope::Task, Some(&host))?;
+    let (unbound, _unbound_guard) = run_scoped(&harness, TabsScope::Browser, None)?;
+    let hidden_tabs = [reserved.tab, popup1, popup2];
+
+    for (label, run) in [("bound", &bound), ("unbound", &unbound)] {
+        let listed = listed_tabs(&value(
+            harness.submit(run, "context.pages", json!({})).await,
+        )?);
+        for hidden in hidden_tabs {
+            assert!(
+                !listed.contains(&hidden.0),
+                "{label} context.pages() leaked reserved tab {}: {listed:?}",
+                hidden.0
+            );
+        }
+    }
+
+    let foreign_answer = refusal_shape_of(&harness, &bound, foreign.tab).await?;
+    assert_eq!(foreign_answer.1, ErrorCode::PAGE_NOT_IN_TASK);
+    let absent_answer = refusal_shape_of(&harness, &unbound, TabId(999_999)).await?;
+    assert_eq!(absent_answer.1, ErrorCode::PAGE_CLOSED);
+    for hidden in hidden_tabs {
+        assert_eq!(
+            refusal_shape_of(&harness, &bound, hidden).await?,
+            foreign_answer
+        );
+        assert_eq!(
+            refusal_shape_of(&harness, &unbound, hidden).await?,
+            absent_answer
+        );
+    }
+
+    let reserved_target = harness
+        .link
+        .page(reserved.tab)
+        .await
+        .ok_or("reserved target cached")?
+        .target_id;
+    harness.fake.answer(
+        "Target.getTargetInfo",
+        json!({ "targetInfo": { "openerId": reserved_target } }),
+    );
+    let opener_reply = value(
+        harness
+            .submit(&unbound, "page.opener", json!({ "page": handle(&mine) }))
+            .await,
+    )?;
+    assert_eq!(opener_reply, json!({ "opener": null }));
+
+    harness.tabs.host_reserved_closed(reserved.tab);
+    assert!(harness.tabs.is_host_reserved(popup1));
+    assert!(harness.tabs.is_host_reserved(popup2));
+    Ok(())
+}
+
+/// BOSM-35 acceptance #13: with raw CDP permission (`script_cdp: true`), page-targeted `neo.cdp`
+/// refuses a host-reserved tab identically to an absent tab, while raw root CDP commands without
+/// a `page` argument (`Browser.getTabs`, `Browser.getTabInfo`) can still see the tab. Do not work
+/// around this; this test pins both halves so the known limit of `flags.script_cdp` is explicit.
+#[tokio::test]
+async fn script_cdp_refuses_page_targeted_reserved_tab_while_raw_root_cdp_remains_a_known_limit()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let reserved = harness.owner_tab("https://consent.provider.test/").await?;
+    harness.tabs.reserve_for_host(reserved.tab);
+    let (run, _guard) = harness.run()?;
+
+    // Page-targeted `neo.cdp` IS refused identically to an absent tab, sending nothing.
+    let before = harness.fake.count("Runtime.evaluate");
+    let targeted = failure(
+        harness
+            .submit(
+                &run,
+                "neo.cdp",
+                json!({ "method": "Runtime.evaluate", "page": handle(&reserved) }),
+            )
+            .await,
+    )?;
+    let absent = failure(
+        harness
+            .submit(
+                &run,
+                "neo.cdp",
+                json!({
+                    "method": "Runtime.evaluate",
+                    "page": handle(&PageRef { tab: TabId(999_999) }),
+                }),
+            )
+            .await,
+    )?;
+    assert_eq!(targeted.delivery, Delivery::NotSent);
+    assert_eq!(targeted.error.code(), absent.error.code());
+    assert_eq!(targeted.error.message(), absent.error.message());
+    assert_eq!(harness.fake.count("Runtime.evaluate"), before);
+
+    // Raw root CDP (`Browser.getTabs`) with `script_cdp: true` can still list the tab (known
+    // limit of enabling raw CDP permission; desktop `claw-server` runs with `script_cdp: false`).
+    let raw_reply = value(
+        harness
+            .submit(&run, "neo.cdp", json!({ "method": "Browser.getTabs" }))
+            .await,
+    )?;
+    let raw_tabs: Value =
+        serde_json::from_str(raw_reply.as_str().ok_or("neo.cdp returns JSON string")?)?;
+    let listed = raw_tabs["tabs"]
+        .as_array()
+        .ok_or("Browser.getTabs returns tabs")?
+        .iter()
+        .any(|tab| tab["tabId"].as_i64() == Some(reserved.tab.0));
+    assert!(
+        listed,
+        "raw Browser.getTabs under script_cdp=true reaches Chromium directly (documented limit)"
     );
     Ok(())
 }

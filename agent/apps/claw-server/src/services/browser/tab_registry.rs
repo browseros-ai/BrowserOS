@@ -6,7 +6,7 @@ use browseros_core::{BrowserSession, TabId};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{
         Arc,
@@ -59,6 +59,11 @@ struct TargetMaps {
     /// A popup's own popup can open before the first popup is claimed, so an opened tab
     /// looks past an unclaimed opener to the opener's opener.
     opener_by_tab: HashMap<i64, i64>,
+    /// Live host-reserved tabs (e.g. consent tabs) and every popup opened from them.
+    host_reserved: HashSet<i64>,
+    /// Recently destroyed host-reserved tabs kept across the grace window so late post-close
+    /// recording batches are still dropped.
+    recently_destroyed_reserved: HashMap<i64, Instant>,
 }
 
 struct RecentlyDestroyed {
@@ -125,13 +130,61 @@ impl TabRegistry {
         })
     }
 
+    /// Marks `tab_id` (and any already-known descendants) as reserved by the host so recordings
+    /// and session tab inheritance drop it and its popups.
+    pub async fn reserve_for_host(&self, tab_id: i64) {
+        let mut maps = self.maps.write().await;
+        maps.host_reserved.insert(tab_id);
+        propagate_host_reserved(&mut maps);
+    }
+
+    /// Whether `tab_id` (or any opener in its chain, or a recently closed reserved tab) is
+    /// host-reserved and must never be recorded.
+    pub async fn is_host_reserved(&self, tab_id: i64) -> bool {
+        let maps = self.maps.read().await;
+        if maps.host_reserved.contains(&tab_id) {
+            return true;
+        }
+        if maps
+            .recently_destroyed_reserved
+            .get(&tab_id)
+            .is_some_and(|&at| at.elapsed() < Duration::from_millis(GRACE_MS))
+        {
+            return true;
+        }
+        let mut current = tab_id;
+        for _ in 0..MAX_OPENER_CHAIN {
+            let Some(&opener) = maps.opener_by_tab.get(&current) else {
+                return false;
+            };
+            if maps.host_reserved.contains(&opener)
+                || maps
+                    .recently_destroyed_reserved
+                    .get(&opener)
+                    .is_some_and(|&at| at.elapsed() < Duration::from_millis(GRACE_MS))
+            {
+                return true;
+            }
+            if opener == current {
+                return false;
+            }
+            current = opener;
+        }
+        false
+    }
+
     /// Subscribes to target lifecycle events and seeds the map from live tabs.
     pub async fn observe_session(
         self: &Arc<Self>,
         session: Arc<BrowserSession>,
         epoch: u64,
     ) -> anyhow::Result<()> {
-        self.current_epoch.store(epoch, Ordering::SeqCst);
+        let previous = self.current_epoch.swap(epoch, Ordering::SeqCst);
+        if previous != NO_EPOCH && previous != epoch {
+            let mut maps = self.maps.write().await;
+            maps.host_reserved.clear();
+            maps.recently_destroyed_reserved.clear();
+        }
         let mut events = session.cdp_events();
         let seed_result = self.rebuild_from_session(&session, epoch, false).await;
         let map = self.clone();
@@ -294,6 +347,9 @@ impl TabRegistry {
                         destroyed_at: now,
                     },
                 );
+                if maps.host_reserved.remove(tab_id) {
+                    maps.recently_destroyed_reserved.insert(*tab_id, now);
+                }
             }
             maps.target_by_tab.clear();
             maps.tab_by_target.clear();
@@ -376,8 +432,15 @@ impl TabRegistry {
                 if let Some(opener_tab_id) = opener_tab_id
                     && opener_tab_id != tab_id
                 {
-                    let openers = self.record_opener(tab_id, opener_tab_id).await;
-                    self.inherit_owner(session.cloned(), openers, tab_id, target_id.to_string());
+                    let (openers, reserved) = self.record_opener(tab_id, opener_tab_id).await;
+                    if !reserved {
+                        self.inherit_owner(
+                            session.cloned(),
+                            openers,
+                            tab_id,
+                            target_id.to_string(),
+                        );
+                    }
                 }
             }
             "Target.targetDestroyed" => {
@@ -403,6 +466,9 @@ impl TabRegistry {
                     destroyed_at: now,
                 },
             );
+            if maps.host_reserved.remove(&tab_id) {
+                maps.recently_destroyed_reserved.insert(tab_id, now);
+            }
         }
         drop(maps);
         self.release_claims(target_id.to_string());
@@ -417,9 +483,9 @@ impl TabRegistry {
         });
     }
 
-    /// Records `opener_tab_id` as the opener of `tab_id` and returns the opener chain,
-    /// nearest first.
-    async fn record_opener(&self, tab_id: i64, opener_tab_id: i64) -> Vec<i64> {
+    /// Records `opener_tab_id` as the opener of `tab_id`, propagates host reservation across
+    /// the opener chain, and returns `(openers, is_host_reserved)`.
+    async fn record_opener(&self, tab_id: i64, opener_tab_id: i64) -> (Vec<i64>, bool) {
         let mut maps = self.maps.write().await;
         maps.opener_by_tab.insert(tab_id, opener_tab_id);
         let mut openers = vec![opener_tab_id];
@@ -432,7 +498,15 @@ impl TabRegistry {
             }
             openers.push(next);
         }
-        openers
+        let reserved = maps.host_reserved.contains(&tab_id)
+            || openers
+                .iter()
+                .any(|opener| maps.host_reserved.contains(opener));
+        if reserved {
+            maps.host_reserved.insert(tab_id);
+            propagate_host_reserved(&mut maps);
+        }
+        (openers, reserved)
     }
 
     fn inherit_owner(
@@ -501,10 +575,31 @@ async fn inherit_page_owner(
     }
 }
 
+fn propagate_host_reserved(maps: &mut TargetMaps) {
+    loop {
+        let newly_reserved: Vec<i64> = maps
+            .opener_by_tab
+            .iter()
+            .filter(|(tab, opener)| {
+                !maps.host_reserved.contains(tab) && maps.host_reserved.contains(opener)
+            })
+            .map(|(tab, _)| *tab)
+            .collect();
+        if newly_reserved.is_empty() {
+            return;
+        }
+        maps.host_reserved.extend(newly_reserved);
+    }
+}
+
 fn prune_recently_destroyed(maps: &mut TargetMaps, now: Instant) {
     maps.recently_destroyed.retain(|_, entry| {
         now.duration_since(entry.destroyed_at) < Duration::from_millis(GRACE_MS)
     });
+    maps.recently_destroyed_reserved
+        .retain(|_, &mut destroyed_at| {
+            now.duration_since(destroyed_at) < Duration::from_millis(GRACE_MS)
+        });
 }
 
 #[cfg(test)]

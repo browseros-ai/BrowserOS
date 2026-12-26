@@ -18,7 +18,7 @@ use tokio::time::error::Elapsed;
 use crate::op_scope::OpScope;
 use crate::target::CallHeader;
 use crate::test_env::{EnvCall, TestEnv};
-use crate::{ErrorCode, EventFence, Op, OpEnv, Playwright, Refusal, test_support};
+use crate::{ErrorCode, EventFence, Op, OpEnv, Playwright, Refusal, test_support, url_scheme};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -124,9 +124,9 @@ async fn tests_that_a_context_script_reaches_a_written_tab_once_and_leaves_with_
     assert_eq!(
         sent(&connection, ADD)?,
         vec![
-            json!({ "source": "window.c = 1" }),
-            json!({ "source": "window.p = 1" }),
-            json!({ "source": "window.q = 1" }),
+            json!({ "source": url_scheme::guard_new_document_script("window.c = 1", false) }),
+            json!({ "source": url_scheme::guard_new_document_script("window.p = 1", false) }),
+            json!({ "source": url_scheme::guard_new_document_script("window.q = 1", false) }),
         ],
         "the context's script first, at the first write's admission, and only once"
     );
@@ -244,7 +244,7 @@ async fn tests_that_a_script_disposed_after_a_writes_snapshot_is_not_added() -> 
         .await?;
     assert_eq!(
         sent(&connection, ADD)?,
-        vec![json!({ "source": "window.one = 1" })],
+        vec![json!({ "source": url_scheme::guard_new_document_script("window.one = 1", false) })],
         "the disposed script never goes out"
     );
     Ok(())
@@ -289,7 +289,7 @@ async fn tests_that_a_write_reports_the_main_world_when_it_adds_a_context_script
     invoke(&playwright, &env, "page.requestGC", page.clone()).await?;
     assert_eq!(
         sent(&connection, ADD)?,
-        vec![json!({ "source": "window.c = 1" })]
+        vec![json!({ "source": url_scheme::guard_new_document_script("window.c = 1", false) })]
     );
     assert_eq!(
         main_world_reports(&env),

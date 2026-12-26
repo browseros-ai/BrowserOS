@@ -21,6 +21,8 @@ use browseros_decide::vocabulary::{How, Operation};
 use browseros_mcp::{
     OutputFileAccess, TargetStore, ToolDef, token_estimate::estimate_text_tokens, tools,
 };
+use neo_server::hosted::url_scheme;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -273,6 +275,58 @@ impl PageDriver {
     }
 
     async fn travel(&self, journey: &Journey) -> Result<(), ActError> {
+        match journey {
+            Journey::To(destination) => {
+                if url_scheme::refused_page_kind(&destination.url).is_some() {
+                    return Err(ActError::NotSent("the page URL is not allowed"));
+                }
+                if let Some(scheme) = url_scheme::url_scheme(&destination.url)
+                    && !matches!(scheme.as_str(), "http" | "https")
+                {
+                    return Err(ActError::NotSent("only http(s) URLs are allowed"));
+                }
+            }
+            Journey::Back => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct History {
+                    current_index: i64,
+                    entries: Vec<HistoryEntry>,
+                }
+                #[derive(Deserialize)]
+                struct HistoryEntry {
+                    url: String,
+                }
+                let raw = self
+                    .view
+                    .cdp_json_for_page(PageId(self.page), "Page.getNavigationHistory", "{}")
+                    .await
+                    .map_err(|_| ActError::NotSent("could not verify the tab's history"))?;
+                let history: History = serde_json::from_str(&raw)
+                    .map_err(|_| ActError::NotSent("could not read the tab's history"))?;
+                let target = history
+                    .current_index
+                    .checked_sub(1)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| history.entries.get(idx));
+                if target.is_some_and(|entry| url_scheme::refuses_page(&entry.url)) {
+                    return Err(ActError::NotSent(
+                        "the previous history entry is a person-only page",
+                    ));
+                }
+            }
+            Journey::Again => {
+                let info = self
+                    .view
+                    .page(PageId(self.page))
+                    .await
+                    .map_err(|_| ActError::NotSent("the page is no longer open"))?;
+                if url_scheme::refuses_page(&info.url) {
+                    return Err(ActError::NotSent("the page is a person-only page"));
+                }
+            }
+            Journey::Tab(_) => return Err(ActError::NotOffered(Operation::Tabs)),
+        }
         self.run(&NAVIGATE, journey_args(self.page, journey)?).await
     }
 }
@@ -295,6 +349,12 @@ impl Driver for PageDriver {
     async fn observe(&self) -> Result<PageView, String> {
         let mark = self.take_mark();
         settle(&self.view, self.page, mark, SETTLE_BUDGET).await;
+        if let Ok(info) = self.view.page(PageId(self.page)).await
+            && let Some(kind) = url_scheme::refused_page_kind(&info.url)
+        {
+            self.cancel.cancel();
+            return Err(kind.refusal_message("Neo does not act on this tab"));
+        }
         let observer = self
             .view
             .observe(PageId(self.page))
@@ -307,6 +367,10 @@ impl Driver for PageDriver {
             })
             .await
             .map_err(|error| error.to_string())?;
+        if let Some(kind) = url_scheme::refused_page_kind(&snapshot.url) {
+            self.cancel.cancel();
+            return Err(kind.refusal_message("Neo withholds this page"));
+        }
         self.pages_read.fetch_add(1, Ordering::Relaxed);
         self.page_tokens.fetch_add(
             i64::try_from(estimate_text_tokens(&snapshot.text)).unwrap_or(i64::MAX),
