@@ -215,10 +215,8 @@ pub fn classify(message: &str) -> ErrorClass {
         };
     }
 
-    let identifier = if kind == "TypeError"
-        && let Some(name) = quickjs_property(rest.trim_start())
-    {
-        SDK_SURFACE.contains(&name).then(|| name.to_owned())
+    let identifier = if kind == "TypeError" {
+        type_error_identifier(rest.trim_start())
     } else {
         sdk_identifier_in(rest)
     };
@@ -230,17 +228,43 @@ pub fn classify(message: &str) -> ErrorClass {
 
 // QuickJS uses "read" in both diagnostics and does not escape quotes in names.
 // Match from the right so a name containing "' of null" stays intact.
-fn quickjs_property(message: &str) -> Option<&str> {
+fn type_error_identifier(message: &str) -> Option<String> {
     let (name, suffix) = if let Some(read) = message.strip_prefix("cannot read property '") {
+        // The observer may cut off the receiver. Never scan a partial read as prose.
         let (name, receiver) = read.rsplit_once("' of ")?;
         let suffix = receiver
             .strip_prefix("null")
             .or_else(|| receiver.strip_prefix("undefined"))?;
         (name, suffix)
+    } else if let Some(write) = message
+        .strip_prefix('\'')
+        .and_then(|s| s.rsplit_once("' is read-only"))
+    {
+        write
     } else {
-        message.strip_prefix('\'')?.rsplit_once("' is read-only")?
+        return sdk_identifier_in(message);
     };
-    (suffix.is_empty() || suffix.starts_with(" (run:") || suffix.starts_with(". ")).then_some(name)
+    (SDK_SURFACE.contains(&name) && valid_property_suffix(suffix)).then(|| name.to_owned())
+}
+
+fn valid_property_suffix(suffix: &str) -> bool {
+    let position = suffix
+        .split_once(". This run uses Playwright.")
+        .map_or(suffix, |(position, _)| position);
+    if position.is_empty() {
+        return true;
+    }
+    let Some(site) = position
+        .strip_prefix(" (run:")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let coordinate = |s: &str| s.parse::<u32>().is_ok() && !s.starts_with('+');
+    match site.split_once(':') {
+        Some((line, column)) => coordinate(line) && coordinate(column),
+        None => coordinate(site),
+    }
 }
 
 /// Pulls the first identifier we own out of free text. Returning `None` is always safe;
@@ -340,11 +364,43 @@ mod tests {
                 format!("cannot read property '{name}' of undefined"),
                 format!("'{name}' is read-only"),
             ] {
-                for position in ["", " (run:1:13)"] {
+                for position in ["", " (run:1)", " (run:1:13)"] {
                     let message = format!("TypeError: {fault}{position}");
                     assert_eq!(classify(&message).label(), expected, "{message}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn clipped_property_reads_never_fall_back_to_free_text() {
+        for length in [158, 159, 175] {
+            let name = "x".repeat(length);
+            let message = format!("TypeError: cannot read property '{name}' of null");
+            let bounded: String = message.chars().take(200).collect();
+            assert_eq!(classify(&bounded).label(), "engine:TypeError", "{length}");
+        }
+    }
+
+    #[test]
+    fn clipped_property_names_cannot_supply_their_own_receiver() {
+        for prefix in [
+            "click' of null. ",
+            "click' of null (run:1:2) ",
+            "page' of undefined (run:",
+        ] {
+            let name = format!("{prefix}{}", "x".repeat(175 - prefix.len()));
+            let message = format!("TypeError: cannot read property '{name}' of null");
+            let bounded: String = message.chars().take(200).collect();
+            assert_eq!(classify(&bounded).label(), "engine:TypeError", "{prefix}");
+        }
+    }
+
+    #[test]
+    fn malformed_run_positions_do_not_confirm_a_property_read() {
+        for site in ["", "1:", "2:3:4", "+1", "4294967296", "3:page"] {
+            let message = format!("TypeError: cannot read property 'click' of null (run:{site})");
+            assert_eq!(classify(&message).label(), "engine:TypeError", "{site}");
         }
     }
 
