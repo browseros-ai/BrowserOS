@@ -1,23 +1,23 @@
 name: Neo spec suite
 
-# Playwright's own spec tests (v1.64.1) against Neo on Linux: the test for every change to the
-# SDK. One job on WarpBuild's 16-vCPU runner runs `bun run test:neo-spec --ci`, the command a
-# person runs locally, which runs the whole corpus and then holds it to the committed list of
+# Playwright's own spec tests (v1.64.1) against Neo on Linux.
+# On main and on demand, WarpBuild's 16-vCPU runner runs the same command as a local
+# check, `bun run test:neo-spec --ci`. It holds the whole corpus to the committed list of
 # in-scope tests that do not pass on Linux,
 # agent/crates/neo-sdk/neo-playwright-tests/node/expected/linux-x64.tsv.
 # The job fails on a regression (an expected pass that does not pass, also when rerun alone
-# twice) and on a listed test that now passes, so the list only shrinks. The crate's README,
-# "CI", says how a pull request updates the list.
+# twice) and on a listed test that now passes, so the list only shrinks. See "CI" in the
+# crate's README for instructions on validating a branch and updating the list.
 #
 # The browser is the build the SDK image pins (neo-server/docker/browser.lock), installed from
 # its .deb with the image's fonts, headless: no display, no Docker image, no server build. The
 # suite drives the browser through the claw Node add-on, which the run compiles.
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - .github/workflows/neo-spec.yml
-      # Everything the claw add-on compiles (crates/neo-sdk and the browseros-cdp and
-      # browseros-core crates it links), the prelude, and the spec runner itself.
+      # The add-on, its workspace dependencies, the prelude and the spec runner.
       - agent/crates/**
       # The CAPTCHA test bed under neo-captcha is none of those.
       - "!agent/crates/neo-sdk/neo-captcha/testbed/**"
@@ -27,34 +27,16 @@ on:
       - agent/package.json
       - agent/tools/browser-process.mjs
       - agent/tools/test-browser.mjs
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/neo-spec.yml
-      - agent/crates/**
-      - "!agent/crates/neo-sdk/neo-captcha/testbed/**"
-      - agent/Cargo.toml
-      - agent/Cargo.lock
-      - agent/package.json
-      - agent/tools/browser-process.mjs
-      - agent/tools/test-browser.mjs
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: neo-spec-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   spec:
     name: Neo spec / linux-x64
-    # WarpBuild runs on BrowserOS's own Azure subscription. A fork's pull request would run its
-    # code there, so only branches of this repository get this job.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    # Keep pushes and dispatches in forks off the BrowserOS Warp fleet.
+    if: github.repository == 'browseros-ai/BrowserOS'
     runs-on: warp-custom-browseros-ubuntu-2204-x64-16x
     timeout-minutes: 45
     defaults:
