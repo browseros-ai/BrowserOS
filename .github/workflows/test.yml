@@ -436,7 +436,7 @@ jobs:
           rows = []
           failed_cases = []
           bad_reports = False
-          all_skipped = True
+          passed_tests = skipped_tests = 0
           for name in selection["all"] if selection else []:
               if name in deferred:
                   rows.append(f"| `{name}` | Deferred to main | — | — | — |")
@@ -452,12 +452,13 @@ jobs:
                   bad_reports = True
                   continue
               bad_reports |= failed > 0
-              all_skipped &= skipped == total and total > 0
               failed_cases.extend((name, label) for label in cases)
               outcome = "Executed" if total else "Executed (no counts)"
               if failed:
                   outcome = ":x: Failed"
               passed = total - failed - skipped
+              passed_tests += passed
+              skipped_tests += skipped
               counts = f"{passed} | {failed} | {skipped}" if total else "— | — | —"
               rows.append(f"| `{name}` | {outcome} | {counts} |")
 
@@ -465,10 +466,12 @@ jobs:
               header = ":x: Suite discovery failed or returned invalid outputs"
           elif os.environ["STATUS"] != "success" or bad_reports:
               header = f":x: Tests failed or reports incomplete (matrix: {os.environ['MATRIX_RESULT']})"
-          elif selected and all_skipped:
-              header = "All selected tests were skipped"
-          elif selected:
+          elif passed_tests:
               header = ":white_check_mark: Selected PR suites passed"
+          elif skipped_tests:
+              header = "All reported tests were skipped"
+          elif selected:
+              header = "Checks completed without test counts"
           elif deferred:
               header = "All affected suites deferred to main"
           else:

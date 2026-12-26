@@ -193,6 +193,32 @@ class TestMatrixWorkflowTest(unittest.TestCase):
         report = '<testsuites tests="0" failures="0"></testsuites>'
         body = self.comment(needs(), {"agent": report}, passes=True)
         self.assertIn("agent` | Executed (no counts)", body)
+        self.assertIn("Checks completed without test counts", body)
+
+    def test_count_free_lint_does_not_mask_skips_or_failures(self):
+        selected = ["agent", LINT]
+        reports = {"agent": '<testsuite tests="2" skipped="2"/>', LINT: LINT_PASS}
+        body = self.comment(needs(selected), reports, passes=True)
+        self.assertIn("All reported tests were skipped", body)
+        self.assertIn("agent` | Executed | 0 | 0 | 2", body)
+        self.assertIn(f"{LINT}` | Executed (no counts)", body)
+        self.assertNotIn("suites passed", body)
+
+        for result, lint in (
+            ("failure", LINT_PASS),
+            ("success", '<testsuite tests="1" failures="1"/>'),
+        ):
+            body = self.comment(
+                needs(selected, result=result), {**reports, LINT: lint}, passes=False
+            )
+            self.assertIn("Tests failed", body)
+            self.assertNotIn("All reported tests were skipped", body)
+
+    def test_only_count_free_lint_reports_neither_test_passes_nor_skips(self):
+        body = self.comment(needs([LINT]), {LINT: LINT_PASS}, passes=True)
+        self.assertIn("Checks completed without test counts", body)
+        self.assertNotIn("suites passed", body)
+        self.assertNotIn("tests were skipped", body)
 
     def test_discovery_and_setup_failures(self):
         discovery = self.comment(needs(discovery="failure"), {}, passes=False)
