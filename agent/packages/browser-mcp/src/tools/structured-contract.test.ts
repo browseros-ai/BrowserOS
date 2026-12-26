@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { BrowserSession } from '@browseros/browser-core/core/session'
@@ -192,6 +192,9 @@ describe('browser tool structured contract', () => {
   it('pins the exact structured keys emitted by every browser tool', async () => {
     const previous = process.env.BROWSEROS_DIR
     const browserosDir = mkdtempSync(join(tmpdir(), 'structured-contract-'))
+    // upload resolves its paths on disk, so it needs a real file.
+    const uploadFile = join(browserosDir, 'upload.txt')
+    writeFileSync(uploadFile, 'upload')
     process.env.BROWSEROS_DIR = browserosDir
     try {
       const session = createContractSession()
@@ -240,7 +243,7 @@ describe('browser tool structured contract', () => {
         upload: await call('upload', {
           page: 1,
           ref: 'e2',
-          file: '/tmp/upload.txt',
+          file: uploadFile,
         }),
         read: await call('read', { page: 1, format: 'text' }),
         grep: await call('grep', {
