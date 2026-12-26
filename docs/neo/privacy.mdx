@@ -1,10 +1,10 @@
 ---
 title: "Privacy and data"
-description: "Everything BrowserOS neo records about your work stays on your computer. Anonymous product events help us improve the app, and they're opt-out. This page walks through both."
+description: "Everything BrowserOS neo records about your work stays on your computer. Anonymous product events help us improve the app, and they're opt-out. Connectors are optional and send data through a provider. This page walks through all three."
 keywords: ["BrowserOS neo privacy", "AI browser privacy", "local-first browser", "no telemetry AI browser"]
 ---
 
-Everything BrowserOS neo records about your work stays on your computer. No cloud sync, no account, no server-side history of what your agents did. This page walks through exactly what stays local, what leaves as anonymous product events, and what your AI's own provider handles.
+Everything BrowserOS neo records about your work stays on your computer. No cloud sync, no account, and we keep no history of what your agents did. This page walks through exactly what stays local, what leaves as anonymous product events, what passes through the connector provider if you use [connectors](#connectors), and what your AI's own provider handles.
 
 ## What stays on your machine
 
@@ -16,7 +16,7 @@ If you want to wipe any of it, delete the files.
 
 ## What we never see
 
-The following never leaves your machine, not in any stream, not in any log:
+The following never reaches us, not in any stream, not in any log:
 
 - URLs your agents visit
 - Page titles and page content
@@ -28,6 +28,8 @@ The following never leaves your machine, not in any stream, not in any log:
 - API keys
 - Your email
 
+If you use connectors, some of this goes from your computer to the connector provider instead. [Connectors](#connectors) says what.
+
 ## Anonymous product events
 
 BrowserOS neo sends a small amount of anonymous usage data so we can see how the product is used and fix rough edges. It's on by default and off with one toggle in Settings.
@@ -38,9 +40,38 @@ Here's every field that goes out:
 - Which AI tools connect and disconnect (the tool's name from a fixed list, plus session end times)
 - BrowserOS neo version and your operating system
 
-None of the fields in the "never leaves" list above are in this stream. There is no user identifier. There is no page content.
+None of the fields in the "never see" list above are in this stream. There is no user identifier. There is no page content.
 
 These events go to [PostHog](https://posthog.com), a product analytics service. They're subject to PostHog's own privacy policy. If you'd rather send nothing at all, open Settings and switch the toggle off.
+
+## Connectors
+
+[Connectors](/neo/connectors) let your agents use apps like Gmail without opening a page. They're off until you save a project key. Once you use them, some data has to leave your computer.
+
+### What passes through the provider
+
+Connectors run through Composio, the connector provider. This passes through it, straight from your computer and not through us:
+
+- What your agents search for, and what you type in **Search apps**
+- The inputs of every action, such as the text of an email an agent sends
+- What the app sends back, such as the messages an agent reads
+
+The connector provider also keeps the sign-in to each app you connect. By default it keeps logs of the calls too, with their inputs and results. How long it keeps them depends on its [data retention rules](https://docs.composio.dev/docs/security/data-retention) and the settings of your project there.
+
+Your labels and access levels aren't sent to it. It identifies this computer by a random ID.
+
+### What stays on your computer
+
+- **Your project key**, in an owner-only file, `~/.browserclaw/connectors.json`, until you replace or remove it. It's only ever sent to the connector provider, to approve each call.
+- **Each account's label, access level, and address**, in the local database in `~/.browserclaw/`, until you disconnect the account.
+- **The first result of each change an agent makes**, up to 64 KB, in the same database, for 24 hours or until you disconnect the account. It's kept so a repeat isn't sent twice.
+- **The file from an action BrowserOS neo knows returns one**, such as a Gmail attachment. It's saved to your Downloads folder and stays until you delete it.
+- **The text of each script an agent runs**, up to 64 KB, in your local history, as for every run. That includes anything written into it, such as a search or a message. It stays as long as the rest of your history.
+- **What a script returns or saves**, which can include app data, in `~/.browserclaw/` or `~/.browseros/`, for up to 24 hours, as for every run.
+
+Anything else an app returns, links included, is passed to your agent as data. Your agent also sees each account's label, address, status, and access level, so it can pick the right one. It's never given the key.
+
+Disconnect your accounts before you delete the files in `~/.browserclaw/`. Deleting the files doesn't remove the sign-ins the connector provider keeps. [Disconnect an account](/neo/connectors#disconnect-an-account) shows how, and how to remove the permission at the app itself.
 
 ## Your AI's own provider
 
