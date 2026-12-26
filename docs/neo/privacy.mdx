@@ -1,22 +1,45 @@
 ---
 title: "Privacy and data"
-description: "Everything BrowserOS neo records about your work stays on your computer. Anonymous product events help us improve the app, and they're opt-out. This page walks through both."
-keywords: ["BrowserOS neo privacy", "AI browser privacy", "local-first browser", "no telemetry AI browser"]
+description: "BrowserOS neo keeps your history and recordings on your computer. It sends some usage data, which you can turn off. Connectors are optional and send data through a provider. This page covers all three."
+keywords: ["BrowserOS neo privacy", "AI browser privacy", "local-first browser", "AI browser usage data"]
 ---
 
-Everything BrowserOS neo records about your work stays on your computer. No cloud sync, no account, no server-side history of what your agents did. This page walks through exactly what stays local, what leaves as anonymous product events, and what your AI's own provider handles.
+BrowserOS neo keeps your history and recordings on your computer. You don't need an account, and your history isn't synced to a cloud. This page covers what's kept on your computer, what [usage data](#usage-data) BrowserOS neo sends and how to turn it off, what passes through the connector provider if you use [connectors](#connectors), and what your AI's own provider handles.
 
 ## What stays on your machine
 
 Your history, cookies, logged-in sessions, downloads, and every recording of what your agents did live in BrowserOS neo's local browser profile on your disk. Sessions and screenshots the [audit and replay](/neo/audit-and-replay) pages show you all live under `~/.browserclaw/`.
 
-None of it uploads. There is no cloud sync, no server-side account, no shared history.
+BrowserOS neo doesn't upload these files or sync them to a cloud. It does send usage data about what your agents do, which can include a short summary of a task. [Usage data](#usage-data) says what's in it.
 
 If you want to wipe any of it, delete the files.
 
-## What we never see
+## Usage data
 
-The following never leaves your machine, not in any stream, not in any log:
+BrowserOS neo sends usage data so we can see how the product is used and fix rough edges. It's on by default. To stop it, open Settings and turn off **Share anonymous usage**.
+
+### What it includes
+
+- **App use**: when BrowserOS neo starts, which of its screens and buttons you use, and which plan you're on
+- **Agent sessions**: which AI tool connected, when a session starts and ends, which BrowserOS neo tools it called, and counts, timings, and token estimates
+- **Skills**: how a skill was made and how its runs went
+- **The kind of task**, which your agent picks from a fixed list, such as `shopping` or `email-and-messaging`
+- **A short task summary**, if your agent writes one. [The task summary](#the-task-summary) says what can be in it.
+- **Error reports**: the type of error and rough timing. For a script that failed, a report can include its code with the text and numbers taken out. Names your agent made up in the code stay in.
+- **Recordings of BrowserOS neo's own screens**, for up to about one in five sessions. What you type is hidden, and task history, live tasks, and the Connectors page are blocked out. Other text on the screen, such as a skill's name and steps, can appear. The websites you and your agents visit aren't part of these recordings.
+- **Your setup**: the BrowserOS neo version, your operating system, and a random ID for this installation
+
+Usage events and recordings go to [PostHog](https://posthog.com), a product analytics service. Error reports go to [Sentry](https://sentry.io), an error tracking service. Each has its own privacy policy. Like any service your computer connects to, they can see your IP address, and PostHog can use it to estimate your location.
+
+### The task summary
+
+Your agent can describe its task once per session, with a category and a summary of up to 200 characters. The summary is in the agent's own words, so it can say what you asked for or what the agent did, including in an app you connected. For example: "Reply to the landlord about the lease".
+
+Before sending it, BrowserOS neo removes words that look like email addresses, links, file paths, or long numbers. That doesn't catch everything. A person's name or the subject of a message can stay in.
+
+### What it leaves out
+
+Usage data has no field for any of these:
 
 - URLs your agents visit
 - Page titles and page content
@@ -28,19 +51,38 @@ The following never leaves your machine, not in any stream, not in any log:
 - API keys
 - Your email
 
-## Anonymous product events
+A task summary, a name in a failed script, or a skill shown in a recording can still mention something on this list, because a person or an agent wrote it.
 
-BrowserOS neo sends a small amount of anonymous usage data so we can see how the product is used and fix rough edges. It's on by default and off with one toggle in Settings.
+## Connectors
 
-Here's every field that goes out:
+[Connectors](/neo/connectors) let your agents use apps like Gmail without opening a page. They're off until you save a project key. Once you use them, some data has to leave your computer.
 
-- Startup and shutdown
-- Which AI tools connect and disconnect (the tool's name from a fixed list, plus session end times)
-- BrowserOS neo version and your operating system
+### What passes through the provider
 
-None of the fields in the "never leaves" list above are in this stream. There is no user identifier. There is no page content.
+Connectors run through Composio, the connector provider. This goes from your computer to the connector provider, without passing through our servers:
 
-These events go to [PostHog](https://posthog.com), a product analytics service. They're subject to PostHog's own privacy policy. If you'd rather send nothing at all, open Settings and switch the toggle off.
+- What your agents search for, and what you type in **Search apps**
+- The inputs of every action, such as the text of an email an agent sends
+- What the app sends back, such as the messages an agent reads
+
+The connector provider also keeps the sign-in to each app you connect. By default it keeps logs of the calls too, with their inputs and results. How long it keeps them depends on its [data retention rules](https://docs.composio.dev/docs/security/data-retention) and the settings of your project there.
+
+BrowserOS neo doesn't send it your labels or access levels. It identifies this computer by a random ID.
+
+What an agent does in a connected app can also be mentioned in [the task summary](#the-task-summary), which is part of usage data and goes to PostHog.
+
+### What's kept on your computer
+
+- **Your project key**, in an owner-only file, `~/.browserclaw/connectors.json`, until you replace or remove it. It's sent to the connector provider to approve each call.
+- **Each account's label, access level, and address**, in the local database in `~/.browserclaw/`, until you disconnect the account.
+- **The first result of each change an agent makes**, up to 64 KB, in the same database, for 24 hours or until you disconnect the account. It's kept so a repeat isn't sent twice.
+- **Gmail attachments your agents save**, up to 25 MB each, until you delete them. They go to your Downloads folder by default. If you've set your own list of folders in `files.readDirs`, they go to the first one.
+- **The text of each script an agent runs**, up to 64 KB, in your local history, as for every run. That includes anything written into it, such as a search or a message. It stays as long as the rest of your history.
+- **What a script returns or saves**, which can include app data, in `~/.browserclaw/` or `~/.browseros/`, for up to 24 hours, as for every run.
+
+Anything else an app returns, links included, is passed to your agent as data. Your agent also sees each account's label, address, status, and access level, so it can pick the right one. BrowserOS neo doesn't give it the key.
+
+Disconnect your accounts before you delete the files in `~/.browserclaw/`. Deleting the files doesn't remove the sign-ins the connector provider keeps. [Disconnect an account](/neo/connectors#disconnect-an-account) shows how, and how to remove the permission at the app itself.
 
 ## Your AI's own provider
 
@@ -56,7 +98,7 @@ The extension is a small forwarder: Claude Desktop asks it something, it hands t
 
 <CardGroup cols={2}>
   <Card title="BrowserOS neo privacy policy" icon="scroll" href="https://browseros.com/privacy/browserclaw/">
-    Every field, every promise, in legal-clean wording.
+    The policy in legal wording.
   </Card>
   <Card title="Claude Desktop extension privacy" icon="scroll" href="https://browseros.com/privacy/browserclaw-extension/">
     The zero-data extension policy in full.
