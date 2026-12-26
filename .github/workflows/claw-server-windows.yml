@@ -1,7 +1,8 @@
 name: Claw server on Windows
 
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - .github/workflows/claw-server-windows.yml
       - agent/ci/claw-server-smoke.mjs
@@ -10,13 +11,10 @@ on:
       - agent/crates/**
       - agent/Cargo.toml
       - agent/Cargo.lock
+  workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: claw-server-windows-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   smoke:

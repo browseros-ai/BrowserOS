@@ -48,10 +48,19 @@ Claw builds `node/claw-addon` with `cargo build --release --locked`, then instal
 ## CI
 
 `.github/workflows/neo-spec.yml` runs `bun run test:neo-spec --ci --workers 16` on WarpBuild's
-32-vCPU Linux runner for every pull request and push to `main` that touches `crates/`, the
-workspace manifest or this command, with the browser `neo-server/docker/browser.lock` pins
-(headless, the SDK image's fonts). `--ci` is the same run plus a verdict (`ci.ts`, rules in
-`node/expected.mjs`). Two lists steer the positive expectations without changing scope:
+16-vCPU Linux runner on matching pushes to `main` and on demand. It uses the headless browser
+pinned in `neo-server/docker/browser.lock` and the SDK image's fonts. Changes confined to
+`neo-captcha/testbed/` skip this suite.
+
+Pull requests do not start this job. Before changing expectations, maintainers should
+[validate a trusted branch](../README.md#validate-a-trusted-branch) with `workflow=neo-spec.yml`.
+Update the branch with current `main` first for an integration check. The dispatch tests the
+pushed branch SHA without creating a merge commit. A push run on `main` covers the resulting
+`main` SHA. Fork authors can run `bun run test:neo-spec --ci` locally from `agent` on Linux x64
+with the pinned browser and fonts, or [reproduce individual specs](#running).
+
+`--ci` adds a verdict (`ci.ts`, rules in `node/expected.mjs`). Two lists steer the positive
+expectations without changing scope:
 
 - `node/expected/<platform>.tsv` (`linux-x64` in CI) lists the in-scope tests that do not pass
   there, each `fail` or `skip`. The runner writes it; nobody edits it by hand.
@@ -80,7 +89,7 @@ The rules for every other in-scope test:
   regression straight away: a skip is decided by the spec or the harness, not by timing.
 - A listed test that passes is rerun alone up to three times. It leaves the list only on proof:
   it passed the full run **and** three of three reruns alone in the same job. Then it is **newly
-  passing**, and the job fails until the pull request takes it off the list, so the count only
+  passing**, and the job fails until you commit the updated list, so the count only
   ratchets up. A failed rerun makes it flaky; it stays listed.
 - A listed `fail` that now skips (or the reverse) is a **changed outcome**; a listed test that
   left the corpus is **stale**; a rerun that produced no result is **inconclusive**. Each fails
@@ -90,23 +99,33 @@ The rules for every other in-scope test:
   artifact. The list the run supports, with the proof for every test it drops, is
   `neo-spec-expected`.
 
-**Updating the list**, when your pull request fixes or (deliberately) changes a test: take the
-list your pull request's CI run wrote, with the GitHub CLI signed in,
+### Updating the list
+
+Use the finished **Neo spec suite** run for the revision you are updating. Check the run's
+`headSha` against `git rev-parse HEAD` and read its summary. A newly passing test makes the
+job red but can still produce valid proof. From `agent`, with the GitHub CLI signed in,
+use the run URL or ID to download `neo-spec-expected`, verify its proof and apply the list.
 
 ```sh
-bun run test:neo-spec --expected-from <run URL or ID>
+bun run test:neo-spec --expected-from "<run URL or ID>"
 ```
 
-then commit `node/expected/linux-x64.tsv`. It prints what it removed, added and changed. It
-refuses, writes nothing and names the test, when the list drops a test without that run's proof:
+The command runs no tests. It prints what it removed, added and changed. It refuses to
+write and names the test when the list drops a test without that run's proof:
 a passing full run and three of three passing reruns alone, or the test gone from the corpus, or
 on this checkout's `known-flaky.tsv`. A test the run never judged (its list already lacked it)
 may go only if `origin/main`'s list lacks it too: `main` dropped it with its own proof. A run
-that reported an error (a broken rerun, browsers left behind) proves no pass. An added test accepts a regression, so the pull request
-says why. A pull request's run tests it merged into the current `main`, so a test `main` fixed
-since the list last changed shows up as newly passing too; the same command takes it. Two pull
-requests that each fix a test change different lines and merge cleanly. On a Linux machine,
-`bun run test:neo-spec --ci --write-expected` writes the list from a local run instead.
+that reported an error (a broken rerun, browsers left behind) proves no pass.
+
+On Linux x64, `bun run test:neo-spec --ci --write-expected` generates the list locally
+from the full corpus. In either case, review the diff from `agent` before committing.
+
+```sh
+git diff -- crates/neo-sdk/neo-playwright-tests/node/expected/linux-x64.tsv
+```
+
+An added test accepts a regression, so fix it or explain the deliberate change in the pull
+request. Commit the generated list and validate the new revision again.
 
 ### Reading the check (`Neo spec / linux-x64`)
 
