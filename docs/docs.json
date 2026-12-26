@@ -35,6 +35,7 @@
             "pages": [
               "neo/cockpit",
               "neo/tabs-and-isolation",
+              "neo/connectors",
               "neo/audit-and-replay"
             ]
           },

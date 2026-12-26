@@ -1,0 +1,129 @@
+---
+title: "Connectors"
+description: "Connect apps like Gmail, Google Calendar, and Slack so your agents can use them without opening a page."
+keywords: ["BrowserOS neo connectors", "connect Gmail to AI agent", "AI agent Google Calendar", "multiple accounts AI agent", "Composio"]
+---
+
+A connector lets your agents use an app without opening its page. Connect Gmail and an agent can find an email for you. Connect Google Calendar and it can add the event, in the same task where it works on a website.
+
+You choose which accounts to connect and what agents may do with each one.
+
+## How it works
+
+Each app you connect is a **connector**, and each sign-in to it is an **account** with a label you pick, such as `work` or `personal`. You can connect several accounts to the same app. Agents say which label they are using every time, and BrowserOS neo never switches to another account on its own.
+
+BrowserOS neo uses a service called Composio to sign in to your apps and act in them. What your agents search for, send, and receive in these apps passes through Composio, and Composio keeps the sign-ins. [Privacy and data](/neo/privacy#connectors) has the full list.
+
+## Set up connectors
+
+You need a project key from your own Composio project. Composio's plan and usage limits apply to it.
+
+1. Open a new tab in BrowserOS neo and click **Connectors** in the sidebar.
+2. On the **Connect your apps** card, click **Where is my key?** to open the key page in Composio. The key is under Settings, Project Settings, API Keys, and starts with `ak_`. Composio shows a key in full only once, when it's created, so make a new one if you didn't save yours.
+3. Paste it into **Composio project key** and click **Save**.
+
+BrowserOS neo checks the key with Composio before it keeps it. When the page says **Key saved**, connectors are on.
+
+The key is stored on this computer in an owner-only file, `~/.browserclaw/connectors.json`. The page never shows it again, and scripts that agents run in BrowserOS neo can't read it. Use **Replace** or **Remove** next to **Key saved** to change it. Removing the key turns connectors off but keeps your accounts saved, so [disconnect](#disconnect-an-account) any account you no longer want first.
+
+## Connect an account
+
+1. Under **More apps**, find the app and click **Connect**. Use **Search apps** if you don't see it.
+2. Pick a **Label**. Agents use it to find the account, as in "check my work Gmail". Labels use lowercase letters, numbers, and hyphens.
+3. Under **Access**, choose [what agents may do](#choose-what-agents-may-do).
+4. Click **Continue to sign in**. A new tab shows Composio first, then the app's own sign-in page. That page may name Composio too.
+5. Check which account the page shows, then allow it.
+
+The sign-in tab closes and the account appears under **Your apps** as **Connected**. If you close the tab too early, click **Open sign-in again**.
+
+To check that it works, ask your agent:
+
+```text
+Which accounts have I connected in BrowserOS neo?
+```
+
+If your agent doesn't know about connectors, restart your AI tool and ask again.
+
+### Add another account
+
+Click **Add another account** on the app's card and give the new account its own label. Each app can have up to five accounts. Then name the one you mean when you ask:
+
+```text wrap
+Find the movie ticket in my personal Gmail and block the time on my work calendar.
+```
+
+To change a label later, open the `…` menu and click **Rename**. Scripts and instructions that use the old label won't find the account after that.
+
+## Check which account it is
+
+Each row shows the account's address next to its label. After you sign in, BrowserOS neo asks the app which account it is.
+
+- **An address on its own** came from the app itself.
+- **An address marked unconfirmed** is only what Composio reports. The app didn't confirm it, so don't rely on it to tell two accounts apart.
+- **Address unavailable** means neither gave an address. The row shows the date you connected it instead.
+
+To ask the app again, open the `…` menu and click **Check address**. If two labels lead to the same confirmed address, the row says **Same account as** and names the other label.
+
+## Choose what agents may do
+
+Every account has one of two access levels. You can change it on the account's row while the account is connected.
+
+| Access | What it means |
+| --- | --- |
+| **Can read and change** | Agents can read, send, edit, and delete. BrowserOS neo won't ask each time. |
+| **Can read only** | BrowserOS neo blocks anything that isn't a known read. That can include a harmless lookup it doesn't recognize yet. |
+
+Read only is BrowserOS neo's own rule. The app's sign-in page may list more than reading, because the permission you give there can be wider than what BrowserOS neo lets agents use.
+
+## When an agent asks
+
+If a task needs an account you haven't connected, or one whose sign-in expired, the agent can ask you for it. You get a notification, such as "Claude Code needs Google Calendar", and a card on Home. No sign-in page opens until you continue.
+
+1. Click **Open Connectors**. The dialog shows who asked and why, with the label filled in. If you already have accounts for that app, it lists them.
+2. Choose the **Access**, then click **Continue to sign in**. To decline, click **Not now**.
+3. Sign in. If the agent has stopped waiting, tell it to continue.
+
+You have 20 minutes to answer, then 10 minutes to sign in. If you decline or run out of time, a card stays on the Connectors page for ten minutes. Click **Continue** to start again or **Dismiss** to clear it. The same request can't alert you again during that time.
+
+If the account it needs is already connected under another label, click **Not now** and tell the agent which label to use.
+
+## Reconnect an account
+
+When a sign-in stops working, the row says **Sign-in expired** and agents can't use that account. Your other accounts keep working. Click **Reconnect**, check the access, and sign in again.
+
+If the app confirms the same address as before, you're done. Otherwise BrowserOS neo asks which account came back and what agents may do with it:
+
+- **You signed in to a different account**: click **Use this account** to put it under this label, or **Sign in again** to pick another.
+- **Is this the same account as before?**: click **Same account** or **A different account**.
+
+It asks because agents trust the label. If `work` quietly became another mailbox, every later task would read and send from the wrong one. The label stays expired until you answer.
+
+## Disconnect an account
+
+Open the `…` menu on the account's row, click **Disconnect**, and confirm. Agents lose the account right away. Anything already sent or changed stays. If the row says **Removing**, agents already can't use the account, and BrowserOS neo keeps trying until Composio has deleted the sign-in.
+
+### Remove the permission at the app
+
+Disconnecting deletes the sign-in Composio keeps. It doesn't remove the permission you gave at the app, so do that there:
+
+- **Google apps**: open your Google Account's security page and find the list of third-party apps with access.
+- **Other apps**: open the app's own security settings.
+
+Look for **Composio**, not BrowserOS neo. That's the name we expect, because you sign in through Composio. We haven't confirmed it on a live page yet, so check the access details before you remove an entry.
+
+Google may treat several of its apps as one permission. Removing it can also sign out your other Google connectors for the same Google Account.
+
+## See what agents did
+
+Click **History** in the sidebar and open a task. Each connector step names the app and the label, such as "Read Gmail as personal" or "Changed Google Calendar as work".
+
+## Where to next
+
+<CardGroup cols={2}>
+  <Card title="Privacy and data" icon="lock" href="/neo/privacy">
+    What passes through the connector provider, and what stays on your computer.
+  </Card>
+  <Card title="Audit and replay" icon="play" href="/neo/audit-and-replay">
+    Go back through any task, step by step.
+  </Card>
+</CardGroup>
