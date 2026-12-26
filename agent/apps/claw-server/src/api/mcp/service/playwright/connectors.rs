@@ -662,10 +662,13 @@ fn serialize_account_summaries(accounts: &[AccountSummary]) -> Vec<Value> {
 
 fn serialize_called(called: Called) -> (&'static str, Option<&'static str>, Value) {
     match called {
-        Called::Done { data } => {
+        Called::Done { data, note } => {
             let mut body = json!({ "status": "done" });
             if let Some(inert) = data {
                 body["data"] = inert.into_value();
+            }
+            if let Some(note) = note {
+                body["note"] = Value::String(note);
             }
             ("done", None, body)
         }

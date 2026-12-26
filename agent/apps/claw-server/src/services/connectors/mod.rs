@@ -5,6 +5,7 @@
 //! [`Connectors`] struct. Callers (the `run` host and cockpit HTTP routes) see only local
 //! labels, local [`AccountId`]s, sanitized [`Inert`] replies, and structured outcomes.
 
+pub mod files;
 pub mod inert;
 mod key_store;
 pub mod plan;
@@ -15,6 +16,7 @@ pub mod tabs;
 pub mod types;
 pub mod validate;
 
+pub use files::MAX_FILE_BYTES;
 pub use inert::Inert;
 pub use plan::{PlanAsk, PlanRefusal, PlanRules, RULES, Tier};
 pub use provider::{
@@ -107,6 +109,8 @@ pub struct Waits {
     pub action_cache_ttl: Duration,
     /// Deadline for a single `Provider::run` call (design 7.3: 60 s).
     pub run_timeout: Duration,
+    /// Deadline for one `Provider::fetch_file` download (design 7.9: 60 s).
+    pub file_download_timeout: Duration,
     /// Age past which a `sending` ledger row reads as `unknown` (design 7.3: 90 s).
     pub sending_stale: Duration,
     /// How long change ledger rows are retained (design 7.3: 24 hours).
@@ -141,6 +145,7 @@ impl Default for Waits {
             account_list_ttl: Duration::from_secs(30),
             action_cache_ttl: Duration::from_secs(10 * 60),
             run_timeout: Duration::from_secs(60),
+            file_download_timeout: Duration::from_secs(60),
             sending_stale: Duration::from_secs(90),
             ledger_retention: Duration::from_secs(24 * 60 * 60),
             ledger_purge_interval: Duration::from_secs(5 * 60),
@@ -158,6 +163,10 @@ impl Default for Waits {
     }
 }
 
+/// Live supplier of the host's `files.readDirs` (first entry is Downloads for `FILE_READS`,
+/// design section 7.9).
+pub type ReadDirsFn = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
 /// Dependencies required to construct [`Connectors`].
 pub struct Deps {
     pub db: Database,
@@ -170,6 +179,8 @@ pub struct Deps {
     pub cancel: CancellationToken,
     /// Optional environment-variable key override (`CLAW_CONNECTORS_KEY`).
     pub env_key: Option<Secret>,
+    /// Live host `files.readDirs` supplier (first entry is the Downloads folder for `FILE_READS`).
+    pub read_dirs: ReadDirsFn,
 }
 
 impl Deps {
@@ -180,6 +191,12 @@ impl Deps {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .map(Secret::new)
+    }
+
+    /// Builds a [`ReadDirsFn`] pinned to a fixed list of directories.
+    #[must_use]
+    pub fn static_read_dirs(dirs: Vec<PathBuf>) -> ReadDirsFn {
+        Arc::new(move || dirs.clone())
     }
 }
 
@@ -217,6 +234,7 @@ struct Inner {
     waits: Waits,
     provider_factory: ProviderFactory,
     env_key: Option<Secret>,
+    read_dirs: ReadDirsFn,
     state: Mutex<RuntimeState>,
     requests: Mutex<RequestRegistry>,
     /// Serializes authorizing poll / timeout-rescue passes without blocking `cancel()`.
@@ -308,6 +326,7 @@ impl Connectors {
             waits: deps.waits.clone(),
             provider_factory: deps.provider_factory,
             env_key,
+            read_dirs: deps.read_dirs,
             state: Mutex::new(RuntimeState {
                 provider_user_id,
                 provider,
@@ -1548,7 +1567,17 @@ impl Connectors {
         }
 
         // 6. Classify action into ReviewedRead, UnreviewedRead, or Change.
+        let file_read = reviewed::find_file_read(&spec.action);
         let class = reviewed::classify_action(&spec.action, &spec.hints);
+        if file_read.is_some() && class != ActionClass::ReviewedRead {
+            return Err(ConnectorError::refused(
+                Refusal::UnsupportedAction,
+                format!(
+                    "Action '{}' is listed in FILE_READS but carried an unexpected change hint and is held.",
+                    spec.action
+                ),
+            ));
+        }
         if let Some(tracker) = audit {
             let connector_name = self
                 .connector_display_name(&spec.connector)
@@ -1658,19 +1687,31 @@ impl Connectors {
         let target_account_id = AccountId::new(target_row.id.clone());
         let target_provider_id = ProviderAccountId::new(target_row.provider_account_id.clone());
 
-        // 12. Dispatch by class: ReviewedRead, UnreviewedRead, or Change.
+        // 12. Dispatch by class: ReviewedRead (plain or FILE_READS), UnreviewedRead, or Change.
         match class {
             ActionClass::ReviewedRead => {
                 // Never marks sent and never uses the duplicate guard.
-                self.dispatch_read_or_unreviewed(
-                    &provider,
-                    &spec,
-                    &target_account_id,
-                    &target_provider_id,
-                    &call.input,
-                    false,
-                )
-                .await
+                if let Some(file_entry) = file_read {
+                    self.dispatch_file_read(
+                        &provider,
+                        &spec,
+                        file_entry,
+                        &target_account_id,
+                        &target_provider_id,
+                        &call.input,
+                    )
+                    .await
+                } else {
+                    self.dispatch_read_or_unreviewed(
+                        &provider,
+                        &spec,
+                        &target_account_id,
+                        &target_provider_id,
+                        &call.input,
+                        false,
+                    )
+                    .await
+                }
             }
             ActionClass::UnreviewedRead => {
                 // Marks sent, never answered from the record.
@@ -1722,6 +1763,9 @@ impl Connectors {
         if let Some(entry) = reviewed::find_reviewed_read(action_name) {
             return Some(entry.connector.to_string());
         }
+        if let Some(entry) = reviewed::find_file_read(action_name) {
+            return Some(entry.connector.to_string());
+        }
         let lower = action_name.to_ascii_lowercase();
         for &featured in reviewed::FEATURED_CONNECTORS {
             if lower
@@ -1741,6 +1785,225 @@ impl Connectors {
             }
         }
         None
+    }
+
+    /// Runs a `FILE_READS` reviewed read, fetches the provider-hosted download link through
+    /// `Provider::fetch_file` (<= 25 MB, 60 s), saves the bytes into the first `files.readDirs`
+    /// folder under a cleaned non-colliding filename, and replaces the reply with
+    /// `{ file: { name, type, bytes, path } }` (design section 7.9).
+    ///
+    /// The signed link and raw provider reply are dropped before leaving this function and are
+    /// never returned, stored, or logged. Any wrong reply shape, disallowed host/redirect, size
+    /// limit breach, download failure, or disk failure returns `Called::Done { data: None, note }`
+    /// without writing a file.
+    async fn dispatch_file_read(
+        &self,
+        provider: &Arc<dyn Provider>,
+        spec: &ActionSpec,
+        entry: &reviewed::FileReadEntry,
+        account_id: &AccountId,
+        provider_account_id: &ProviderAccountId,
+        input: &Value,
+    ) -> Result<Called, ConnectorError> {
+        let run_result = tokio::time::timeout(
+            self.inner.waits.run_timeout,
+            provider.run(provider_account_id, spec, input),
+        )
+        .await;
+
+        let inert = match run_result {
+            Ok(Ok(inert)) => inert,
+            Ok(Err(ProviderError::ReplyTooLarge { .. })) => {
+                return Err(ConnectorError::refused(
+                    Refusal::ReplyTooLarge,
+                    "Provider reply exceeded 1 MB; narrow the input.",
+                ));
+            }
+            Ok(Err(ProviderError::NotSent(msg))) => {
+                return Err(ConnectorError::refused(
+                    Refusal::NotLeftComputer { marked_sent: false },
+                    bounded_error_message(&msg),
+                ));
+            }
+            Ok(Err(ProviderError::RefusedBeforeRun {
+                kind: RejectKind::AccountState,
+                ..
+            })) => {
+                return self
+                    .mark_account_needs_sign_in(account_id, &spec.connector)
+                    .await;
+            }
+            Ok(Err(ProviderError::RefusedBeforeRun { kind, message })) => {
+                if kind == RejectKind::BadInput {
+                    self.invalidate_action(&spec.action).await;
+                }
+                return Err(ConnectorError::refused(
+                    Refusal::ProviderRefused {
+                        kind,
+                        marked_sent: false,
+                    },
+                    bounded_error_message(&message),
+                ));
+            }
+            Ok(Err(ProviderError::Unauthorized)) => {
+                return self
+                    .handle_run_401(provider, account_id, &spec.connector, false)
+                    .await;
+            }
+            Ok(Err(ProviderError::Unclear(msg))) => {
+                return Err(ConnectorError::refused(
+                    Refusal::ProviderUnclear,
+                    bounded_error_message(&msg),
+                ));
+            }
+            Err(_elapsed) => {
+                return Err(ConnectorError::refused(
+                    Refusal::ProviderUnclear,
+                    "Connector read timed out.",
+                ));
+            }
+        };
+
+        if serialized_byte_len(inert.as_value()) > MAX_REPLY_BYTES {
+            drop(inert);
+            return Err(ConnectorError::refused(
+                Refusal::ReplyTooLarge,
+                "Provider reply exceeded 1 MB; narrow the input.",
+            ));
+        }
+
+        // Extract only the documented link, name, and MIME type, then drop the raw reply
+        // immediately so no signed link or extraneous provider fields can leave the module.
+        let extracted = files::extract_file_descriptor(inert.as_value(), input, entry);
+        drop(inert);
+
+        let extracted = match extracted {
+            Ok(file) => file,
+            Err(files::FileExtractError::WrongShape) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some(
+                        "Could not save file: the app reply did not have the expected file shape."
+                            .to_owned(),
+                    ),
+                });
+            }
+        };
+
+        let Some(downloads_dir) = (self.inner.read_dirs)().into_iter().next() else {
+            return Ok(Called::Done {
+                data: None,
+                note: Some(
+                    "Could not save file: no downloads folder is configured in files.readDirs."
+                        .to_owned(),
+                ),
+            });
+        };
+        if !downloads_dir.is_absolute() {
+            return Ok(Called::Done {
+                data: None,
+                note: Some(
+                    "Could not save file: the configured downloads folder is not an absolute path."
+                        .to_owned(),
+                ),
+            });
+        }
+
+        // Fetch through the adapter's allow-listed HTTPS client; map every failure to a fixed
+        // link-free note so neither the URL nor its host can leak to scripts or logs.
+        let fetched = tokio::time::timeout(
+            self.inner.waits.file_download_timeout,
+            provider.fetch_file(&extracted.link, MAX_FILE_BYTES),
+        )
+        .await;
+        // Drop the signed URL before touching the filesystem or building the receipt.
+        let files::ExtractedFile {
+            link: _,
+            requested_name,
+            mime_type,
+        } = extracted;
+
+        let bytes = match fetched {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(ProviderError::RefusedBeforeRun {
+                kind: RejectKind::Permission,
+                ..
+            })) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some(
+                        "Could not save file: the download link or redirect is not on an allowed https host."
+                            .to_owned(),
+                    ),
+                });
+            }
+            Ok(Err(ProviderError::ReplyTooLarge { .. })) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some("Could not save file: the file exceeds the 25 MB limit.".to_owned()),
+                });
+            }
+            Ok(Err(ProviderError::RefusedBeforeRun {
+                kind: RejectKind::NotFound,
+                ..
+            })) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some(
+                        "Could not save file: the download link was not found or expired."
+                            .to_owned(),
+                    ),
+                });
+            }
+            Ok(Err(_)) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some(
+                        "Could not save file: the file download did not complete.".to_owned(),
+                    ),
+                });
+            }
+            Err(_elapsed) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some(
+                        "Could not save file: the file download timed out after 60 seconds."
+                            .to_owned(),
+                    ),
+                });
+            }
+        };
+
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            return Ok(Called::Done {
+                data: None,
+                note: Some("Could not save file: the file exceeds the 25 MB limit.".to_owned()),
+            });
+        }
+
+        let cleaned_name = files::sanitize_filename(requested_name.as_deref(), &mime_type);
+        let saved = match files::save_non_colliding(&downloads_dir, &cleaned_name, &bytes).await {
+            Ok(saved) => saved,
+            Err(_) => {
+                return Ok(Called::Done {
+                    data: None,
+                    note: Some("Could not save file to the downloads folder.".to_owned()),
+                });
+            }
+        };
+
+        let receipt = serde_json::json!({
+            "file": {
+                "name": saved.name,
+                "type": mime_type,
+                "bytes": saved.bytes,
+                "path": saved.path,
+            }
+        });
+        Ok(Called::Done {
+            data: Some(Inert::new(receipt)),
+            note: None,
+        })
     }
 
     async fn dispatch_read_or_unreviewed(
@@ -1763,7 +2026,10 @@ impl Connectors {
                 let bytes = serialized_byte_len(inert.as_value());
                 if bytes > MAX_REPLY_BYTES {
                     if marked_sent {
-                        Ok(Called::Done { data: None })
+                        Ok(Called::Done {
+                            data: None,
+                            note: None,
+                        })
                     } else {
                         Err(ConnectorError::refused(
                             Refusal::ReplyTooLarge,
@@ -1771,12 +2037,18 @@ impl Connectors {
                         ))
                     }
                 } else {
-                    Ok(Called::Done { data: Some(inert) })
+                    Ok(Called::Done {
+                        data: Some(inert),
+                        note: None,
+                    })
                 }
             }
             Ok(Err(ProviderError::ReplyTooLarge { .. })) => {
                 if marked_sent {
-                    Ok(Called::Done { data: None })
+                    Ok(Called::Done {
+                        data: None,
+                        note: None,
+                    })
                 } else {
                     Err(ConnectorError::refused(
                         Refusal::ReplyTooLarge,
@@ -1962,6 +2234,7 @@ impl Connectors {
                 drop_guard.disarm();
                 Ok(Called::Done {
                     data: returned_data,
+                    note: None,
                 })
             }
             Ok(Err(ProviderError::ReplyTooLarge { .. })) => {
@@ -1971,7 +2244,10 @@ impl Connectors {
                     .settle_done(&intent, &attempt, None, settle_now)
                     .await;
                 drop_guard.disarm();
-                Ok(Called::Done { data: None })
+                Ok(Called::Done {
+                    data: None,
+                    note: None,
+                })
             }
             Ok(Err(ProviderError::NotSent(msg))) => {
                 let _ = self
@@ -2273,6 +2549,9 @@ impl Connectors {
                         .collect();
                     for read in reviewed::READS {
                         names.push(read.action.to_string());
+                    }
+                    for file_read in reviewed::FILE_READS {
+                        names.push(file_read.action.to_string());
                     }
                     names
                 };

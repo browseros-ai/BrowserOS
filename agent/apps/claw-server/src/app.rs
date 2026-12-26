@@ -17,7 +17,8 @@ use crate::{
         connectors::{
             Connectors, Deps as ConnectorDeps, EngineTabs, PlanRules as ConnectorPlanRules,
             ProviderFactory as ConnectorProviderFactory, RULES as CONNECTOR_RULES,
-            Waits as ConnectorWaits, default_provider_factory_from_env,
+            ReadDirsFn as ConnectorReadDirsFn, Waits as ConnectorWaits,
+            default_provider_factory_from_env,
         },
         harness::HarnessService,
         harness_skills::{ManagedSkills, managed_skills},
@@ -90,6 +91,10 @@ pub struct AppState {
     pub billing: Arc<crate::services::billing::Billing>,
     /// Connectors service (accounts, actions, connect requests, private key custody).
     pub connectors: Arc<Connectors>,
+    /// Default Downloads folder derived from the server's configured user home (`<home>/Downloads`),
+    /// passed to `EmbeddedEngine` when `EngineLaunch` does not override it so tests never touch
+    /// the host user's real Downloads directory.
+    default_downloads_dir: PathBuf,
     /// The decisions worker pursue reaches the decision model and the writer through.
     pub decisions: Arc<crate::services::decisions::Decisions>,
     /// Where a release build reads whether ultrafast is on sale; `None` sells without asking.
@@ -191,7 +196,12 @@ fn register_takeovers(
 }
 
 impl AppState {
-    pub async fn start_neo(&self, launch: EngineLaunch) {
+    pub async fn start_neo(&self, mut launch: EngineLaunch) {
+        if launch.downloads_dir().is_none() {
+            let resolved = std::path::absolute(&self.default_downloads_dir)
+                .unwrap_or_else(|_| self.default_downloads_dir.clone());
+            launch = launch.with_downloads_dir(resolved);
+        }
         self.neo
             .start(
                 launch,
@@ -333,6 +343,7 @@ impl AppState {
             plain: skill,
             ultrafast: ultrafast_skill,
         } = managed_skills(config.behavior.tab_grouping)?;
+        let default_downloads_dir = home_dir.join("Downloads");
         let claude_desktop = Arc::new(crate::services::claude_desktop::ClaudeDesktop::new(
             &home_dir,
             config.browserclaw_dir.join("claude-desktop"),
@@ -453,6 +464,22 @@ impl AppState {
             tab_registry.clone(),
             neo.clone(),
         ));
+        let neo_for_dirs = neo.clone();
+        let fallback_downloads = std::path::absolute(&default_downloads_dir)
+            .unwrap_or_else(|_| default_downloads_dir.clone());
+        let read_dirs: ConnectorReadDirsFn = Arc::new(move || {
+            let dirs = neo_for_dirs.read_dirs();
+            if !dirs.is_empty() {
+                return dirs;
+            }
+            if matches!(
+                neo_for_dirs.state(),
+                crate::services::neo::EngineState::Ready
+            ) {
+                return Vec::new();
+            }
+            vec![fallback_downloads.clone()]
+        });
         let connectors = Arc::new(Connectors::new(ConnectorDeps {
             db: database,
             data_dir: config.browserclaw_dir.clone(),
@@ -463,6 +490,7 @@ impl AppState {
             provider_factory: connector_factory,
             cancel: shutdown.child_token(),
             env_key: connector_env_key,
+            read_dirs,
         }));
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
         let takeovers = register_takeovers(&sessions, help.clone(), connectors.clone());
@@ -531,6 +559,7 @@ impl AppState {
             extension_updates: Arc::default(),
             billing,
             connectors,
+            default_downloads_dir,
             decisions,
             plan_offer: None,
             shutdown,
@@ -838,6 +867,7 @@ mod tests {
             provider_factory: synth.factory(),
             cancel: CancellationToken::new(),
             env_key: None,
+            read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
         }));
         connectors
             .set_key(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string()), false)

@@ -191,9 +191,120 @@ impl SavedFixture {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Default)]
+pub(super) struct UploadFixture {
+    pub(super) expected_selector: Option<String>,
+    pub(super) attached: Vec<(String, Vec<u8>)>,
+}
+
+impl UploadFixture {
+    fn reply(
+        &mut self,
+        method: &str,
+        params: &Value,
+        frame_id: &str,
+        tab_url: &str,
+    ) -> Option<Result<Value, String>> {
+        match method {
+            "Page.getFrameTree" => Some(Ok(json!({
+                "frameTree": {
+                    "frame": {
+                        "id": frame_id,
+                        "loaderId": "loader-1",
+                        "url": tab_url,
+                        "securityOrigin": "://",
+                        "mimeType": "text/html",
+                    }
+                }
+            }))),
+            "Runtime.evaluate" if params["expression"] == "globalThis" => Some(Ok(json!({
+                "result": {
+                    "type": "object",
+                    "objectId": "world-global-1",
+                }
+            }))),
+            "Runtime.callFunctionOn" => {
+                let first = &params["arguments"][0]["value"];
+                if let Some(frame_seq) = first.get("frameSeq").and_then(Value::as_u64) {
+                    let reply = json!({
+                        "kind": "described",
+                        "protocol": 53,
+                        "seq": frame_seq,
+                        "url": tab_url,
+                    });
+                    return Some(Ok(json!({
+                        "result": { "type": "string", "value": reply.to_string() }
+                    })));
+                }
+                let op = first["request"]["op"].as_str()?;
+                match op {
+                    "describe" => {
+                        let reply = json!({
+                            "kind": "described",
+                            "protocol": 53,
+                            "seq": 0,
+                            "url": tab_url,
+                        });
+                        Some(Ok(json!({
+                            "result": { "type": "string", "value": reply.to_string() }
+                        })))
+                    }
+                    "read" if first["request"]["read"]["kind"] == "fileInput" => {
+                        if let Some(expected) = &self.expected_selector {
+                            let target_str = first["request"]["target"].to_string();
+                            if !target_str.contains(expected.as_str()) {
+                                return Some(Ok(json!({
+                                    "result": {
+                                        "type": "string",
+                                        "value": json!({ "kind": "none" }).to_string(),
+                                    }
+                                })));
+                            }
+                        }
+                        let reply = json!({
+                            "kind": "read",
+                            "value": { "pin": 1, "target": 1, "takesPaths": true },
+                        });
+                        Some(Ok(json!({
+                            "result": { "type": "string", "value": reply.to_string() }
+                        })))
+                    }
+                    "pinned" => Some(Ok(json!({
+                        "result": {
+                            "type": "object",
+                            "subtype": "node",
+                            "objectId": "file-input-node-1",
+                        }
+                    }))),
+                    _ => None,
+                }
+            }
+            "DOM.setFileInputFiles" => {
+                let files = match params["files"].as_array() {
+                    Some(files) => files,
+                    None => return Some(Err("missing files array".to_owned())),
+                };
+                for item in files {
+                    let Some(path) = item.as_str() else {
+                        return Some(Err("non-string file path".to_owned()));
+                    };
+                    match std::fs::read(path) {
+                        Ok(bytes) => self.attached.push((path.to_owned(), bytes)),
+                        Err(err) => return Some(Err(format!("failed to read {path}: {err}"))),
+                    }
+                }
+                Some(Ok(json!({})))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct World {
     pub(super) saved: Option<SavedFixture>,
     pub(super) screenshot: Option<ScreenshotFixture>,
+    pub(super) upload: Option<UploadFixture>,
     pub(super) evaluation: Option<(String, String)>,
     pub(super) console_history: Vec<Value>,
     profiles: Vec<SyntheticProfile>,
@@ -226,6 +337,7 @@ impl World {
         Self {
             saved: None,
             screenshot: None,
+            upload: None,
             evaluation: None,
             console_history: Vec::new(),
             profiles,
@@ -364,6 +476,18 @@ impl World {
             && let Some(reply) = fixture.reply(method, params)
         {
             return reply.map(|value| (value, Vec::new()));
+        }
+        if self.upload.is_some() {
+            let (frame_id, tab_url) = session_id
+                .and_then(|sid| self.session_tabs.get(sid).copied())
+                .and_then(|tab_id| self.tabs.iter().find(|tab| tab.tab_id == tab_id))
+                .map(|tab| (tab.target_id.clone(), tab.url.clone()))
+                .unwrap_or_else(|| ("frame-main".to_owned(), "about:blank".to_owned()));
+            if let Some(fixture) = &mut self.upload
+                && let Some(reply) = fixture.reply(method, params, &frame_id, &tab_url)
+            {
+                return reply.map(|value| (value, Vec::new()));
+            }
         }
         match method {
             "Browser.getVersion" => Ok((
@@ -1771,6 +1895,11 @@ impl DesktopHarness {
     pub(super) fn run_json(result: &Value) -> Value {
         let raw = result["content"][0]["text"].as_str().unwrap_or_default();
         serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn downloads_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("home").join("Downloads")
     }
 
     pub(super) async fn shutdown(self) {

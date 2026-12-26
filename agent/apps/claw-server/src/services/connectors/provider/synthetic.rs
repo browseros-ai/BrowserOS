@@ -28,6 +28,14 @@ use url::Url;
 pub const DEFAULT_PROJECT: &str = "proj_default";
 pub const DEFAULT_CONSENT_HOST: &str = "connect.composio.dev";
 pub const DEFAULT_FILE_HOST: &str = "files.composio.test";
+const MAX_FILE_REDIRECTS: usize = 5;
+
+/// Scripted response for `Synthetic`'s `Provider::fetch_file`.
+#[derive(Debug, Clone)]
+pub enum SyntheticFile {
+    Bytes(Vec<u8>),
+    Redirect(Url),
+}
 
 /// Scripted outcome for a `Provider::run` call.
 #[derive(Clone)]
@@ -186,8 +194,8 @@ struct World {
     delete_outcomes: VecDeque<Result<(), ProviderError>>,
     /// Optional one-shot gate pausing the next `delete()` call (`started`, `release`).
     delete_gate: Option<(Arc<Notify>, Arc<Notify>)>,
-    /// Scripted file downloads keyed by URL string.
-    files: HashMap<String, Vec<u8>>,
+    /// Scripted file downloads and redirects keyed by URL string.
+    files: HashMap<String, SyntheticFile>,
     /// Most recently created pending account id from `link()`.
     latest_linked_id: Option<ProviderAccountId>,
     requests: Vec<RecordedRequest>,
@@ -278,6 +286,14 @@ impl Synthetic {
 
         for spec in default_actions() {
             synthetic.register_action(spec);
+        }
+        if let Ok(default_file_url) = Url::parse(&format!(
+            "https://{DEFAULT_FILE_HOST}/default/attachment.pdf"
+        )) {
+            synthetic.register_file(
+                &default_file_url,
+                b"%PDF-1.4 synthetic-attachment\n".to_vec(),
+            );
         }
         synthetic
     }
@@ -451,7 +467,15 @@ impl Synthetic {
     }
 
     pub fn register_file(&self, url: &Url, bytes: Vec<u8>) {
-        self.lock_world().files.insert(url.to_string(), bytes);
+        self.lock_world()
+            .files
+            .insert(url.to_string(), SyntheticFile::Bytes(bytes));
+    }
+
+    pub fn register_file_redirect(&self, from: &Url, to: Url) {
+        self.lock_world()
+            .files
+            .insert(from.to_string(), SyntheticFile::Redirect(to));
     }
 
     #[must_use]
@@ -858,34 +882,66 @@ impl Provider for SyntheticProvider {
             link: link.clone(),
             limit,
         });
-        if link.scheme() != "https" {
-            return Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::Permission,
-                message: "file downloads require https".to_string(),
-            });
+
+        let mut current = link.clone();
+        for hop in 0..=MAX_FILE_REDIRECTS {
+            validate_synthetic_file_url(&current, &world.file_hosts)?;
+            let Some(entry) = world.files.get(current.as_str()).cloned() else {
+                return Err(ProviderError::RefusedBeforeRun {
+                    kind: RejectKind::NotFound,
+                    message: "scripted file not found".to_string(),
+                });
+            };
+            match entry {
+                SyntheticFile::Redirect(next) => {
+                    if hop == MAX_FILE_REDIRECTS {
+                        return Err(ProviderError::RefusedBeforeRun {
+                            kind: RejectKind::Permission,
+                            message: "file download exceeded maximum redirects".to_string(),
+                        });
+                    }
+                    validate_synthetic_file_url(&next, &world.file_hosts)?;
+                    current = next;
+                }
+                SyntheticFile::Bytes(bytes) => {
+                    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+                        return Err(ProviderError::ReplyTooLarge { bytes: bytes.len() });
+                    }
+                    return Ok(bytes);
+                }
+            }
         }
-        let host = link.host_str().unwrap_or_default();
-        if !world
-            .file_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
-        {
-            return Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::Permission,
-                message: format!("file host '{host}' is not allowed"),
-            });
-        }
-        let Some(bytes) = world.files.get(link.as_str()).cloned() else {
-            return Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::NotFound,
-                message: "scripted file not found".to_string(),
-            });
-        };
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-            return Err(ProviderError::ReplyTooLarge { bytes: bytes.len() });
-        }
-        Ok(bytes)
+        Err(ProviderError::RefusedBeforeRun {
+            kind: RejectKind::Permission,
+            message: "file download exceeded maximum redirects".to_string(),
+        })
     }
+}
+
+fn validate_synthetic_file_url(url: &Url, allowed_hosts: &[String]) -> Result<(), ProviderError> {
+    if !url.scheme().eq_ignore_ascii_case("https") {
+        return Err(ProviderError::RefusedBeforeRun {
+            kind: RejectKind::Permission,
+            message: "file downloads require https".to_string(),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ProviderError::RefusedBeforeRun {
+            kind: RejectKind::Permission,
+            message: "file URL must not contain credentials".to_string(),
+        });
+    }
+    let host = url.host_str().unwrap_or_default();
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return Err(ProviderError::RefusedBeforeRun {
+            kind: RejectKind::Permission,
+            message: "file host is not on the allow-list".to_string(),
+        });
+    }
+    Ok(())
 }
 
 async fn resolve_outcome(mut outcome: SyntheticOutcome) -> Result<Inert, ProviderError> {
@@ -944,6 +1000,20 @@ fn default_run_reply(
             } else {
                 SyntheticOutcome::Succeed(json!({}))
             }
+        }
+        "GMAIL_GET_ATTACHMENT" => {
+            let name = input
+                .get("file_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("attachment.pdf");
+            SyntheticOutcome::Succeed(json!({
+                "file": {
+                    "name": name,
+                    "mimetype": "application/pdf",
+                    "s3url": format!("https://{DEFAULT_FILE_HOST}/default/attachment.pdf"),
+                }
+            }))
         }
         _ => SyntheticOutcome::Succeed(json!({
             "ok": true,

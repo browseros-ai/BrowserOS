@@ -101,6 +101,7 @@ impl Harness {
             provider_factory: synthetic.factory(),
             cancel: cancel.clone(),
             env_key,
+            read_dirs: Deps::static_read_dirs(vec![data_dir.join("Downloads")]),
         });
         Ok(Self {
             _dir: dir,
@@ -2829,6 +2830,7 @@ async fn untracked_provider_account_is_never_shown_usable_or_deleted_and_rebuild
         provider_factory: synthetic.factory(),
         cancel: CancellationToken::new(),
         env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![h.data_dir.join("Downloads")]),
     });
     assert!(rebuilt.overview(None).await?.request.is_none());
     let fresh = rebuilt

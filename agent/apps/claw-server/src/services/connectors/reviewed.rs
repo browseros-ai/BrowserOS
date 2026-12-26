@@ -1,10 +1,10 @@
-//! Explicit in-repo action policy tables: reviewed reads, held actions, identity reads,
-//! featured connector order, and refused provider meta actions.
+//! Explicit in-repo action policy tables: reviewed reads, file reads, held actions,
+//! identity reads, featured connector order, and refused provider meta actions.
 //!
-//! Provider hints are best effort and cannot widen access. Only an entry in [`READS`]
-//! without any change hint (`createHint`, `updateHint`, `destructiveHint`) makes an action
-//! a reviewed read (`ActionClass::ReviewedRead`). Every entry carries the Context7
-//! documentation URL it was checked against.
+//! Provider hints are best effort and cannot widen access. Only an entry in [`READS`] or
+//! [`FILE_READS`] without any change hint (`createHint`, `updateHint`, `destructiveHint`)
+//! makes an action a reviewed read (`ActionClass::ReviewedRead`). Every entry carries the
+//! Context7 documentation URL it was checked against.
 
 use super::types::{ActionClass, ActionHints};
 
@@ -16,7 +16,25 @@ pub struct ReadEntry {
     pub doc_url: &'static str,
 }
 
-/// One action refused by name until a dedicated handler (such as `FILE_READS`) lands.
+/// One reviewed read that answers with a provider-hosted download link, fetched and saved
+/// into Downloads by the server so the link never reaches a script (design sections 7.2 and 7.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileReadEntry {
+    pub action: &'static str,
+    pub connector: &'static str,
+    /// JSON path segments inside the unwrapped `Provider::run` reply pointing to the download URL.
+    pub link_path: &'static [&'static str],
+    /// JSON path segments inside the unwrapped `Provider::run` reply pointing to the file name.
+    pub name_path: &'static [&'static str],
+    /// JSON path segments inside the unwrapped `Provider::run` reply pointing to the MIME type.
+    pub type_path: &'static [&'static str],
+    /// Optional request-input field holding a caller-requested filename fallback when the
+    /// provider reply omits `name_path` (e.g. `GMAIL_GET_ATTACHMENT`'s `file_name`).
+    pub input_name_field: Option<&'static str>,
+    pub doc_url: &'static str,
+}
+
+/// One action refused by name until a dedicated handler (such as [`FILE_READS`]) lands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldEntry {
     pub action: &'static str,
@@ -305,14 +323,49 @@ pub const READS: &[ReadEntry] = &[
     },
 ];
 
-/// Actions known to return signed download links or sensitive artifacts, refused by name
-/// until moved to `FILE_READS` (design 7.2 and 7.9).
-pub const HELD: &[HeldEntry] = &[HeldEntry {
+/// Reviewed reads that return a provider-hosted download link, fetched and saved server-side
+/// into the Downloads folder so the link never reaches a script (design section 7.9).
+///
+/// Confirmed via Context7 (`/websites/composio_dev` and `/composiohq/composio`):
+/// - `GMAIL_GET_ATTACHMENT`: retrieves a Gmail attachment and returns a downloadable file using
+///   the supplied `file_name` (`https://docs.composio.dev/toolkits/gmail`).
+/// - Composio tool file responses carry `{ name, mimetype, s3url }` under `data.file`
+///   (`https://docs.composio.dev/docs/hooks`,
+///   `https://github.com/composiohq/composio/blob/next/ts/docs/advanced/auto-upload-download.md`),
+///   with presigned URLs hosted at `https://storage.composio.dev/...`
+///   (`https://github.com/composiohq/composio/blob/next/docs/public/openapi.json`).
+pub const FILE_READS: &[FileReadEntry] = &[FileReadEntry {
     action: "GMAIL_GET_ATTACHMENT",
     connector: "gmail",
-    reason: "returns a download link that is held until server-side file saving is enabled",
+    link_path: &["file", "s3url"],
+    name_path: &["file", "name"],
+    type_path: &["file", "mimetype"],
+    input_name_field: Some("file_name"),
     doc_url: "https://docs.composio.dev/toolkits/gmail",
 }];
+
+/// Actions known to return signed download links or downloadable file artifacts, refused by name
+/// until moved to [`FILE_READS`] (design 7.2 and 7.9).
+///
+/// Confirmed via Context7 (`/websites/composio_dev`):
+/// - `GOOGLEDRIVE_DOWNLOAD_FILE`: returns downloadable Drive content in `downloaded_file_content`
+///   (`https://docs.composio.dev/toolkits/googledrive`).
+/// - `GOOGLESUPER_GET_ATTACHMENT`: returns a downloadable Gmail attachment
+///   (`https://docs.composio.dev/toolkits/googlesuper`).
+pub const HELD: &[HeldEntry] = &[
+    HeldEntry {
+        action: "GOOGLEDRIVE_DOWNLOAD_FILE",
+        connector: "googledrive",
+        reason: "returns a downloadable file payload that is held until added to FILE_READS",
+        doc_url: "https://docs.composio.dev/toolkits/googledrive",
+    },
+    HeldEntry {
+        action: "GOOGLESUPER_GET_ATTACHMENT",
+        connector: "googlesuper",
+        reason: "returns a downloadable file payload that is held until added to FILE_READS",
+        doc_url: "https://docs.composio.dev/toolkits/googlesuper",
+    },
+];
 
 /// Per-connector reviewed read used after sign-in to confirm which account signed in
 /// (design 7.5).
@@ -378,6 +431,15 @@ pub fn find_reviewed_read(action: &str) -> Option<&'static ReadEntry> {
         .find(|entry| entry.action.eq_ignore_ascii_case(normalized))
 }
 
+/// Returns the file-read entry for `action`, if listed in [`FILE_READS`].
+#[must_use]
+pub fn find_file_read(action: &str) -> Option<&'static FileReadEntry> {
+    let normalized = action.trim();
+    FILE_READS
+        .iter()
+        .find(|entry| entry.action.eq_ignore_ascii_case(normalized))
+}
+
 /// Returns the held-action entry for `action`, if listed.
 #[must_use]
 pub fn find_held_action(action: &str) -> Option<&'static HeldEntry> {
@@ -433,8 +495,9 @@ pub fn featured_connector_name(connector: &str) -> Option<&'static str> {
 
 /// Classifies an action into one of the three classes of design 7.2:
 ///
-/// - **Reviewed read**: listed in [`READS`] AND no create/update/destructive hint.
-/// - **Unreviewed read**: not on [`READS`], provider hints `readOnlyHint` AND no change hint.
+/// - **Reviewed read**: listed in [`READS`] or [`FILE_READS`] AND no create/update/destructive hint.
+/// - **Unreviewed read**: not on [`READS`] or [`FILE_READS`], provider hints `readOnlyHint` AND no
+///   change hint.
 /// - **Change**: everything else, including missing hints, contradictory hints, or a listed
 ///   read carrying any change hint.
 #[must_use]
@@ -442,7 +505,7 @@ pub fn classify_action(action: &str, hints: &ActionHints) -> ActionClass {
     if hints.has_change_hint() {
         return ActionClass::Change;
     }
-    if find_reviewed_read(action).is_some() {
+    if find_reviewed_read(action).is_some() || find_file_read(action).is_some() {
         return ActionClass::ReviewedRead;
     }
     if hints.read_only {
@@ -451,10 +514,12 @@ pub fn classify_action(action: &str, hints: &ActionHints) -> ActionClass {
     ActionClass::Change
 }
 
-/// Verifies that every entry in `reads`, `held`, and `identity_reads` carries a non-empty
-/// `https://` documentation link and that every identity read is also listed in `reads`.
+/// Verifies that every entry in `reads`, `file_reads`, `held`, and `identity_reads` carries a
+/// non-empty `https://` documentation link, that every `file_reads` entry specifies non-empty
+/// reply paths, and that every identity read is also listed in `reads`.
 pub fn validate_documentation_links(
     reads: &[ReadEntry],
+    file_reads: &[FileReadEntry],
     held: &[HeldEntry],
     identity_reads: &[IdentityRead],
 ) -> Result<(), String> {
@@ -469,6 +534,20 @@ pub fn validate_documentation_links(
         if !is_valid_doc_url(entry.doc_url) {
             return Err(format!(
                 "missing or invalid doc link on READS entry {}",
+                entry.action
+            ));
+        }
+    }
+    for entry in file_reads {
+        if !is_valid_doc_url(entry.doc_url) {
+            return Err(format!(
+                "missing or invalid doc link on FILE_READS entry {}",
+                entry.action
+            ));
+        }
+        if entry.link_path.is_empty() || entry.name_path.is_empty() || entry.type_path.is_empty() {
+            return Err(format!(
+                "missing reply path segments on FILE_READS entry {}",
                 entry.action
             ));
         }
@@ -509,7 +588,7 @@ mod tests {
     #[test]
     fn all_reviewed_and_identity_entries_have_documentation_links() {
         assert_eq!(
-            validate_documentation_links(READS, HELD, IDENTITY_READS),
+            validate_documentation_links(READS, FILE_READS, HELD, IDENTITY_READS),
             Ok(())
         );
 
@@ -521,6 +600,11 @@ mod tests {
                 entry.action
             );
             assert!(
+                find_file_read(entry.action).is_none(),
+                "action {} cannot appear in both READS and FILE_READS",
+                entry.action
+            );
+            assert!(
                 find_held_action(entry.action).is_none(),
                 "action {} cannot appear in both READS and HELD",
                 entry.action
@@ -528,6 +612,25 @@ mod tests {
             assert!(
                 !is_meta_action(entry.action),
                 "meta action {} must never appear in READS",
+                entry.action
+            );
+        }
+
+        let mut seen_files = HashSet::new();
+        for entry in FILE_READS {
+            assert!(
+                seen_files.insert(entry.action.to_ascii_uppercase()),
+                "duplicate FILE_READS entry {}",
+                entry.action
+            );
+            assert!(
+                find_held_action(entry.action).is_none(),
+                "action {} cannot appear in both FILE_READS and HELD",
+                entry.action
+            );
+            assert!(
+                !is_meta_action(entry.action),
+                "meta action {} must never appear in FILE_READS",
                 entry.action
             );
         }
@@ -550,14 +653,36 @@ mod tests {
             connector: "gmail",
             doc_url: "",
         }];
-        assert!(validate_documentation_links(&missing_read, &[], &[]).is_err());
+        assert!(validate_documentation_links(&missing_read, &[], &[], &[]).is_err());
 
         let non_https_read = [ReadEntry {
             action: "GMAIL_FETCH_EMAILS",
             connector: "gmail",
             doc_url: "http://docs.composio.dev/toolkits/gmail",
         }];
-        assert!(validate_documentation_links(&non_https_read, &[], &[]).is_err());
+        assert!(validate_documentation_links(&non_https_read, &[], &[], &[]).is_err());
+
+        let missing_file_read = [FileReadEntry {
+            action: "GMAIL_GET_ATTACHMENT",
+            connector: "gmail",
+            link_path: &["file", "s3url"],
+            name_path: &["file", "name"],
+            type_path: &["file", "mimetype"],
+            input_name_field: Some("file_name"),
+            doc_url: "",
+        }];
+        assert!(validate_documentation_links(READS, &missing_file_read, HELD, &[]).is_err());
+
+        let non_https_file_read = [FileReadEntry {
+            action: "GMAIL_GET_ATTACHMENT",
+            connector: "gmail",
+            link_path: &["file", "s3url"],
+            name_path: &["file", "name"],
+            type_path: &["file", "mimetype"],
+            input_name_field: Some("file_name"),
+            doc_url: "http://docs.composio.dev/toolkits/gmail",
+        }];
+        assert!(validate_documentation_links(READS, &non_https_file_read, HELD, &[]).is_err());
 
         let missing_identity = [IdentityRead {
             connector: "gmail",
@@ -566,7 +691,7 @@ mod tests {
             default_input: r#"{"user_id":"me"}"#,
             doc_url: "",
         }];
-        assert!(validate_documentation_links(READS, HELD, &missing_identity).is_err());
+        assert!(validate_documentation_links(READS, FILE_READS, HELD, &missing_identity).is_err());
     }
 
     #[test]
@@ -633,11 +758,27 @@ mod tests {
             classify_action("SLACK_LIST_MESSAGES", &contradictory),
             ActionClass::Change
         );
+        // FILE_READS entries classify as ReviewedRead unless carrying a change hint.
+        assert_eq!(
+            classify_action("GMAIL_GET_ATTACHMENT", &none),
+            ActionClass::ReviewedRead
+        );
+        assert_eq!(
+            classify_action("GMAIL_GET_ATTACHMENT", &read_only),
+            ActionClass::ReviewedRead
+        );
+        assert_eq!(
+            classify_action("GMAIL_GET_ATTACHMENT", &destructive),
+            ActionClass::Change
+        );
     }
 
     #[test]
     fn meta_and_held_actions_are_recognized() {
-        assert!(find_held_action("GMAIL_GET_ATTACHMENT").is_some());
+        assert!(find_file_read("GMAIL_GET_ATTACHMENT").is_some());
+        assert!(find_held_action("GMAIL_GET_ATTACHMENT").is_none());
+        assert!(find_held_action("GOOGLEDRIVE_DOWNLOAD_FILE").is_some());
+        assert!(find_held_action("GOOGLESUPER_GET_ATTACHMENT").is_some());
         assert!(is_meta_action("COMPOSIO_MULTI_EXECUTE_TOOL"));
         assert!(is_meta_action("COMPOSIO_REMOTE_WORKBENCH"));
         assert!(is_meta_action("COMPOSIO_PROXY_EXECUTE"));

@@ -130,6 +130,7 @@ async fn synthetic_server(
         provider_factory: synthetic.factory(),
         cancel: cancel.clone(),
         env_key,
+        read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
     }));
     state.connectors = connectors.clone();
     let router = build_router(state);

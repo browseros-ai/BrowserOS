@@ -505,6 +505,7 @@ async fn prepare_failure_and_401_stop_before_run() -> anyhow::Result<()> {
         provider_factory: composio_factory(fake.config()),
         cancel: CancellationToken::new(),
         env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
     });
     connectors
         .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
@@ -1232,6 +1233,7 @@ async fn oversize_reply_handled_per_design_7_8_through_connectors_module() -> an
         provider_factory: composio_factory(fake.config()),
         cancel: CancellationToken::new(),
         env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
     });
     connectors
         .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
@@ -1327,7 +1329,13 @@ async fn oversize_reply_handled_per_design_7_8_through_connectors_module() -> an
             || Ok(()),
         )
         .await?;
-    assert_eq!(change_res, Called::Done { data: None });
+    assert_eq!(
+        change_res,
+        Called::Done {
+            data: None,
+            note: None
+        }
+    );
     Ok(())
 }
 
@@ -1571,4 +1579,285 @@ fn default_provider_factory_builds_composio_when_synthetic_is_off() {
     };
     assert_eq!(built.name, COMPOSIO_PROVIDER_NAME);
     assert_eq!(built.consent_hosts, vec![COMPOSIO_CONSENT_HOST.to_string()]);
+}
+
+// =========================================================================
+// 12. End-to-end FILE_READS through Connectors + Composio + FakeComposio
+// =========================================================================
+
+#[tokio::test]
+async fn connectors_with_composio_saves_file_and_handles_redirects_and_25mb_cap()
+-> anyhow::Result<()> {
+    let fake = FakeComposio::start().await?;
+    fake.state().tools.insert(
+        "GMAIL_GET_ATTACHMENT".to_string(),
+        fake_composio::FakeTool {
+            slug: "GMAIL_GET_ATTACHMENT".to_string(),
+            name: "Get attachment".to_string(),
+            description: "Download a Gmail message attachment.".to_string(),
+            toolkit_slug: "gmail".to_string(),
+            input_parameters: json!({
+                "type": "object",
+                "required": ["message_id", "attachment_id", "file_name"],
+                "properties": {
+                    "user_id": { "type": "string" },
+                    "message_id": { "type": "string" },
+                    "attachment_id": { "type": "string" },
+                    "file_name": { "type": "string" }
+                }
+            }),
+            tags: vec!["readOnlyHint".to_string()],
+            search_has_full_schema: true,
+        },
+    );
+
+    let dir = tempfile::tempdir()?;
+    let downloads_dir = dir.path().join("Downloads");
+    let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+    let connectors = Connectors::new(Deps {
+        db,
+        data_dir: dir.path().to_path_buf(),
+        tabs: Arc::new(claw_server::services::connectors::FakePersonTabs::new()),
+        billing: Billing::default(),
+        rules: RULES,
+        waits: Waits {
+            account_list_ttl: Duration::ZERO,
+            ..Waits::default()
+        },
+        provider_factory: composio_factory(fake.config()),
+        cancel: CancellationToken::new(),
+        env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![downloads_dir.clone()]),
+    });
+    connectors
+        .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
+        .await?;
+    let module_uid = connectors.provider_user_id().await;
+    fake.add_account(active_account(
+        &module_uid,
+        "ca_gmail_files",
+        "gmail",
+        "files@example.test",
+    ));
+    connectors
+        .seed_account_for_test(AccountRow {
+            id: "acc_gmail_files".to_string(),
+            connector: "gmail".to_string(),
+            label: "personal".to_string(),
+            address: Some("files@example.test".to_string()),
+            address_confirmed: true,
+            provider_account_id: "ca_gmail_files".to_string(),
+            access: AccountAccess::Read,
+            state: AccountRowState::Active,
+            needs_sign_in: false,
+            created_ms: 1_700_000_000_000,
+        })
+        .await?;
+
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::new("claw_server=trace,info"))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // 1. Valid on-list redirect -> saves bytes, drops signed link, never sends x-api-key.
+    let pdf_bytes = b"%PDF-1.4\nComposio attachment\n%%EOF\n".to_vec();
+    let canary_ok = "CANARY_COMPOSIO_OK_SIG_79";
+    fake.register_file(
+        "/projects/pr_1/final.pdf",
+        FakeFile::Bytes {
+            content_type: "application/pdf",
+            bytes: pdf_bytes.clone(),
+        },
+    );
+    fake.register_file(
+        "/projects/pr_1/start-ok",
+        FakeFile::Redirect {
+            status: StatusCode::FOUND,
+            location: format!(
+                "https://{COMPOSIO_FILE_HOST}/projects/pr_1/final.pdf?sig={canary_ok}"
+            ),
+        },
+    );
+    fake.script_execute(ScriptedReply::Json {
+        status: StatusCode::OK,
+        body: json!({
+            "result_type": "completed",
+            "data": {
+                "file": {
+                    "name": "boarding-pass.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": format!("https://{COMPOSIO_FILE_HOST}/projects/pr_1/start-ok?sig={canary_ok}")
+                }
+            },
+            "error": null,
+            "log_id": "log_file_ok"
+        }),
+    });
+
+    let ok = connectors
+        .call(
+            Call {
+                action: "GMAIL_GET_ATTACHMENT".to_string(),
+                account: "personal".to_string(),
+                input: json!({
+                    "message_id": "m1",
+                    "attachment_id": "a1",
+                    "file_name": "boarding-pass.pdf"
+                }),
+                key: None,
+                after_check: false,
+            },
+            || Ok(()),
+        )
+        .await?;
+    let saved_path = match ok {
+        Called::Done {
+            data: Some(inert),
+            note: None,
+        } => {
+            let val = inert.into_value();
+            assert!(!val.to_string().contains(canary_ok));
+            assert_eq!(val["file"]["name"], json!("boarding-pass.pdf"));
+            assert_eq!(val["file"]["type"], json!("application/pdf"));
+            assert_eq!(val["file"]["bytes"], json!(pdf_bytes.len()));
+            val["file"]["path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing path"))?
+                .to_owned()
+        }
+        other => panic!("expected saved file reply, got {other:?}"),
+    };
+    assert_eq!(std::fs::read(&saved_path)?, pdf_bytes);
+    let file_reqs: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.starts_with("/projects/"))
+        .collect();
+    assert_eq!(file_reqs.len(), 2);
+    assert!(file_reqs.iter().all(|r| r.api_key.is_none()));
+
+    // 2. Off-list redirect -> Done { data: None, note: Some(_) }, no new file written.
+    let canary_redir = "CANARY_COMPOSIO_OFFLIST_79";
+    fake.register_file(
+        "/projects/pr_1/offlist",
+        FakeFile::Redirect {
+            status: StatusCode::FOUND,
+            location: format!("https://evil.example.test/{canary_redir}"),
+        },
+    );
+    fake.script_execute(ScriptedReply::Json {
+        status: StatusCode::OK,
+        body: json!({
+            "result_type": "completed",
+            "data": {
+                "file": {
+                    "name": "bad-redir.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": format!("https://{COMPOSIO_FILE_HOST}/projects/pr_1/offlist?sig={canary_redir}")
+                }
+            },
+            "error": null,
+            "log_id": "log_file_offlist"
+        }),
+    });
+    let offlist = connectors
+        .call(
+            Call {
+                action: "GMAIL_GET_ATTACHMENT".to_string(),
+                account: "personal".to_string(),
+                input: json!({
+                    "message_id": "m2",
+                    "attachment_id": "a2",
+                    "file_name": "bad-redir.pdf"
+                }),
+                key: None,
+                after_check: false,
+            },
+            || Ok(()),
+        )
+        .await?;
+    match offlist {
+        Called::Done {
+            data: None,
+            note: Some(note),
+        } => {
+            assert!(!note.contains(canary_redir));
+            assert!(!note.contains("evil.example.test"));
+        }
+        other => panic!("expected Done with note for off-list redirect, got {other:?}"),
+    }
+
+    // 3. Chunked stream exceeding 25 MB -> Done { data: None, note: Some(_) }, no new file written.
+    let canary_huge = "CANARY_COMPOSIO_HUGE_79";
+    let mut chunks: Vec<Vec<u8>> = (0..25).map(|_| vec![b'x'; 1024 * 1024]).collect();
+    chunks.push(vec![b'!']);
+    fake.register_file(
+        "/projects/pr_1/over-25mb",
+        FakeFile::Chunked {
+            content_type: "application/octet-stream",
+            chunks,
+        },
+    );
+    fake.script_execute(ScriptedReply::Json {
+        status: StatusCode::OK,
+        body: json!({
+            "result_type": "completed",
+            "data": {
+                "file": {
+                    "name": "too-big.bin",
+                    "mimetype": "application/octet-stream",
+                    "s3url": format!("https://{COMPOSIO_FILE_HOST}/projects/pr_1/over-25mb?sig={canary_huge}")
+                }
+            },
+            "error": null,
+            "log_id": "log_file_huge"
+        }),
+    });
+    let huge = connectors
+        .call(
+            Call {
+                action: "GMAIL_GET_ATTACHMENT".to_string(),
+                account: "personal".to_string(),
+                input: json!({
+                    "message_id": "m3",
+                    "attachment_id": "a3",
+                    "file_name": "too-big.bin"
+                }),
+                key: None,
+                after_check: false,
+            },
+            || Ok(()),
+        )
+        .await?;
+    match huge {
+        Called::Done {
+            data: None,
+            note: Some(note),
+        } => {
+            assert!(!note.contains(canary_huge));
+            assert!(
+                note.contains("25 MB"),
+                "note should explain 25 MB limit: {note}"
+            );
+        }
+        other => panic!("expected Done with note for >25 MB stream, got {other:?}"),
+    }
+
+    // Only the single valid file exists in downloads_dir.
+    let entries: Vec<_> = std::fs::read_dir(&downloads_dir)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path(), std::path::PathBuf::from(&saved_path));
+
+    // Zero canary URLs leaked into claw_server tracing logs.
+    let log_text = logs.text();
+    for canary in [canary_ok, canary_redir, canary_huge] {
+        assert!(
+            !log_text.contains(canary),
+            "canary `{canary}` leaked into claw_server logs: {log_text}"
+        );
+    }
+    Ok(())
 }

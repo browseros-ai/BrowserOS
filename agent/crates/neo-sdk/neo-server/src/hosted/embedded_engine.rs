@@ -1,6 +1,7 @@
 //! The SDK's own JavaScript executor for a Rust host.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fmt, mem};
 
@@ -101,6 +102,12 @@ impl EmbeddedEngine {
     #[must_use]
     pub fn tool(&self) -> Tool {
         self.tool.clone()
+    }
+
+    /// Live `files.readDirs` roots enforced by the upload gateway (Downloads by default).
+    #[must_use]
+    pub fn read_dirs(&self) -> Vec<PathBuf> {
+        self.runtime.stack.settings.read_dirs()
     }
 
     fn ensure_running(&self) -> Result<(), HostedError> {

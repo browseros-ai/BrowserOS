@@ -77,6 +77,7 @@ pub struct EngineLaunch {
     config_path: PathBuf,
     cdp_port: u16,
     capabilities: browseros_core::NativeCapabilities,
+    downloads_dir: Option<PathBuf>,
 }
 
 impl EngineLaunch {
@@ -88,7 +89,20 @@ impl EngineLaunch {
             config_path: config_path.to_path_buf(),
             cdp_port: config.cdp_port,
             capabilities: config.native.capabilities,
+            downloads_dir: None,
         }
+    }
+
+    /// Overrides the engine's default Downloads folder (`files.readDirs[0]`).
+    #[must_use]
+    pub fn with_downloads_dir(mut self, downloads_dir: PathBuf) -> Self {
+        self.downloads_dir = Some(downloads_dir);
+        self
+    }
+
+    #[must_use]
+    pub fn downloads_dir(&self) -> Option<&Path> {
+        self.downloads_dir.as_deref()
     }
 }
 
@@ -395,6 +409,15 @@ impl NeoEngine {
         sdk.close_reserved_tab(tab)
             .await
             .map_err(|error| EngineUnavailable::new(error.to_string()))
+    }
+
+    /// Live `files.readDirs` roots from the embedded engine (empty while not started).
+    #[must_use]
+    pub fn read_dirs(&self) -> Vec<PathBuf> {
+        self.inner
+            .sdk
+            .get()
+            .map_or_else(Vec::new, |sdk| sdk.read_dirs())
     }
 
     /// Whether `tab` is currently reserved by the host (directly or via an opener chain).
