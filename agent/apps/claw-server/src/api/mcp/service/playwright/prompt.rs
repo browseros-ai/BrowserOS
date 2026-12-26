@@ -24,6 +24,9 @@ const BROWSER_GUIDANCE: &str = "BrowserOS neo is the browser for agents, with pe
 /// Shown while `neo.pursue` is listed. The method's own line says how to read its reply.
 const PURSUE_GUIDANCE: &str = "Choose by the path. With the address in hand or the page open, use Playwright in run. When reaching the result means clicking through a site (search, filters, pickers, booking, checkout), open the page and give neo.pursue the whole outcome: return await neo.pursue({ page, goal: 'Open the seat map for the 7 pm show' }). Its line in the run description says how to read the reply.";
 
+/// Shown while `Gate::Connectors` is on (a provider key is saved).
+const CONNECTORS_GUIDANCE: &str = "Connectors in run (start with neo.searchConnectors) handle connected apps (mail, calendar, files, chat) and signed-out sites.";
+
 /// The task a script creates after work began does not adopt the tab the run was using, so
 /// the example opens the tab from the task. That holds whenever the task is created.
 const DESKTOP_GUIDANCE: &str = "Name work first: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };\nKeep task.id; use await neo.task(id) after reconnecting or across tasks.\nUnscoped runs use the original Default profile and one window per profile (use tabs). Switch only when asked via neo.selectProfile; never scan other profiles.\nWork in the background; leave tab and window focus and other tabs alone unless asked, and preserve useful pages. Open safe PDF URLs with `const pdf = await context.newPage(); await pdf.goto(url)`. Preserve opener flows.";
@@ -49,12 +52,16 @@ struct Offered {
     human_help: HumanHelp,
     ultrafast: bool,
     pursue: bool,
+    connectors: bool,
 }
 
 fn instructions(offered: Offered, tab_grouping: TabGrouping) -> String {
     let mut paragraphs = vec![BROWSER_GUIDANCE];
     if offered.pursue {
         paragraphs.push(PURSUE_GUIDANCE);
+    }
+    if offered.connectors {
+        paragraphs.push(CONNECTORS_GUIDANCE);
     }
     paragraphs.push(DESKTOP_GUIDANCE);
     if tab_grouping.is_automatic() {
@@ -79,6 +86,7 @@ pub(in crate::api::mcp::service) fn for_host(host: &ClawMcpService) -> String {
             human_help: host.state.agent_settings.human_help(),
             ultrafast: gates.ultrafast,
             pursue: gates.pursue,
+            connectors: gates.connectors,
         },
         host.tab_grouping(),
     )
@@ -215,6 +223,7 @@ mod tests {
         human_help: HumanHelp::On,
         ultrafast: false,
         pursue: false,
+        connectors: false,
     };
 
     #[test]
@@ -222,26 +231,31 @@ mod tests {
         for human_help in [HumanHelp::On, HumanHelp::Off] {
             // Pursue is never offered without Ultrafast.
             for (ultrafast, pursue) in [(false, false), (true, false), (true, true)] {
-                for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
-                    let offered = Offered {
-                        human_help,
-                        ultrafast,
-                        pursue,
-                    };
-                    let text = instructions(offered, grouping);
-                    assert_eq!(removed_tool_reference(&text), None, "{text}");
-                    assert!(text.contains(PICTURE_GUIDANCE));
-                    assert_no_protocol_names(&text);
-                    assert!(text.contains("neo.saveSkill"));
-                    assert!(text.contains("neo.markSkillRun"));
-                    assert!(text.ends_with(PAGE_CONTENT_GUARD));
-                    assert_eq!(text.contains(GROUP_GUIDANCE), grouping.is_automatic());
-                    let help = human_help == HumanHelp::On;
-                    assert_eq!(text.contains("neo.requestHelp"), help);
-                    assert_eq!(text.contains("neo.awaitHelp"), help);
-                    assert_eq!(text.contains("ask in chat"), !help);
-                    assert_eq!(text.contains("neo.pursue"), pursue);
-                    assert_eq!(text.contains("neo.runSkill"), ultrafast);
+                for connectors in [false, true] {
+                    for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
+                        let offered = Offered {
+                            human_help,
+                            ultrafast,
+                            pursue,
+                            connectors,
+                        };
+                        let text = instructions(offered, grouping);
+                        assert_eq!(removed_tool_reference(&text), None, "{text}");
+                        assert!(text.contains(PICTURE_GUIDANCE));
+                        assert_no_protocol_names(&text);
+                        assert!(text.contains("neo.saveSkill"));
+                        assert!(text.contains("neo.markSkillRun"));
+                        assert!(text.ends_with(PAGE_CONTENT_GUARD));
+                        assert_eq!(text.contains(GROUP_GUIDANCE), grouping.is_automatic());
+                        let help = human_help == HumanHelp::On;
+                        assert_eq!(text.contains("neo.requestHelp"), help);
+                        assert_eq!(text.contains("neo.awaitHelp"), help);
+                        assert_eq!(text.contains("ask in chat"), !help);
+                        assert_eq!(text.contains("neo.pursue"), pursue);
+                        assert_eq!(text.contains("neo.runSkill"), ultrafast);
+                        assert_eq!(text.contains(CONNECTORS_GUIDANCE), connectors);
+                        assert_eq!(text.contains("neo.searchConnectors"), connectors);
+                    }
                 }
             }
         }
@@ -250,15 +264,28 @@ mod tests {
     /// The entry point has to work alone: an agent connected by hand has no installed guide.
     #[test]
     fn the_entry_point_teaches_the_smallest_call_and_its_two_references() {
-        let text = instructions(HELP_ON, TabGrouping::Automatic);
-        let first = text.split("\n\n").next().unwrap_or_default();
-        assert!(first.contains("Smallest call: code \"await page.goto("));
-        assert!(first.contains("return await page.ariaSnapshot()"));
-        assert!(first.contains("The run description is the manual"));
-        assert!(first.contains("The browseros-neo skill"));
-        assert!(text.contains("const page = await task.newPage()"));
-        // Every session pays for each line on every turn.
-        assert!(text.len() < 2800, "{} bytes\n{text}", text.len());
+        for connectors in [false, true] {
+            let text = instructions(
+                Offered {
+                    connectors,
+                    ..HELP_ON
+                },
+                TabGrouping::Automatic,
+            );
+            let first = text.split("\n\n").next().unwrap_or_default();
+            assert!(first.contains("Smallest call: code \"await page.goto("));
+            assert!(first.contains("return await page.ariaSnapshot()"));
+            assert!(first.contains("The run description is the manual"));
+            assert!(first.contains("The browseros-neo skill"));
+            assert!(text.contains("const page = await task.newPage()"));
+            assert!(text.ends_with(PAGE_CONTENT_GUARD));
+            // Every session pays for each line on every turn.
+            assert!(
+                text.len() < 2800,
+                "connectors={connectors}: {} bytes\n{text}",
+                text.len()
+            );
+        }
     }
 
     /// A reply an agent can act on names what the agent saw. `run is unavailable` and its
