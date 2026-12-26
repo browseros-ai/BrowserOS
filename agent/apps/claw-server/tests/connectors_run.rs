@@ -19,18 +19,19 @@ use claw_server::{
     services::{
         billing::Secret,
         connectors::{
-            Access, AccountId, Confirm, ProviderAccount, ProviderAccountId, ProviderAccountStatus,
-            ProviderError, RULES as CONNECTOR_RULES, RejectKind, RequestId, SYNTHETIC_DEFAULT_KEY,
-            SetupStatus, Waits as ConnectorWaits,
+            Access, AccountId, Confirm, MAX_FILE_BYTES, ProviderAccount, ProviderAccountId,
+            ProviderAccountStatus, ProviderError, RULES as CONNECTOR_RULES, RejectKind, RequestId,
+            SYNTHETIC_DEFAULT_KEY, SetupStatus, Waits as ConnectorWaits,
             provider::synthetic::{
-                DEFAULT_PROJECT, RecordedRequest, Synthetic, SyntheticLinkOutcome, SyntheticOutcome,
+                DEFAULT_FILE_HOST, DEFAULT_PROJECT, RecordedRequest, Synthetic,
+                SyntheticLinkOutcome, SyntheticOutcome,
             },
         },
         flow::{self, FlowStatus, store},
         skills::{CreateSkill, SkillOrigin},
     },
 };
-use desktop::{DesktopHarness, DesktopOptions, World, normal_window, profile, tab};
+use desktop::{DesktopHarness, DesktopOptions, UploadFixture, World, normal_window, profile, tab};
 use neo_trace::Delivery;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -1175,7 +1176,7 @@ async fn sdk_timeout_dropping_change_in_flight_leaves_unknown_at_once_and_next_c
 }
 
 // =========================================================================
-// 5. Missing `account` and held action (`GMAIL_GET_ATTACHMENT`) record zero provider requests
+// 5. Missing `account` and held action (`GOOGLEDRIVE_DOWNLOAD_FILE`) record zero provider requests
 // =========================================================================
 
 #[tokio::test]
@@ -1234,16 +1235,16 @@ async fn missing_account_and_held_action_throw_expected_errors_with_zero_provide
         synthetic.requests()
     );
 
-    // Held action (GMAIL_GET_ATTACHMENT until ticket 08) -> UNSUPPORTED naming it, 0 requests.
+    // Held action (`GOOGLEDRIVE_DOWNLOAD_FILE`) -> UNSUPPORTED naming it, 0 requests.
     let held = harness
         .run(
             &session,
             r#"
             try {
               await neo.callConnector({
-                action: 'GMAIL_GET_ATTACHMENT',
+                action: 'GOOGLEDRIVE_DOWNLOAD_FILE',
                 account: 'personal',
-                input: { message_id: 'm1', attachment_id: 'a1', file_name: 'ticket.pdf' }
+                input: { fileId: 'drv_1' }
               });
               return { ok: true };
             } catch (e) {
@@ -1259,7 +1260,7 @@ async fn missing_account_and_held_action_throw_expected_errors_with_zero_provide
     assert!(
         held_val["message"]
             .as_str()
-            .is_some_and(|m| m.contains("GMAIL_GET_ATTACHMENT")),
+            .is_some_and(|m| m.contains("GOOGLEDRIVE_DOWNLOAD_FILE")),
         "held action refusal must name the action: {held_val}"
     );
     assert!(
@@ -2326,6 +2327,499 @@ async fn audit_rows_cover_all_design_11_pairs_and_leak_no_canaries_or_16_reply_k
         assert!(
             !captured_logs.contains(canary),
             "canary `{canary}` leaked into tracing logs: {captured_logs}"
+        );
+    }
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+// =========================================================================
+// 12. Ticket 08: File reads through real `run`, canary silence, failure modes,
+//     and later `setInputFiles` on a local test page
+// =========================================================================
+
+#[tokio::test]
+async fn file_read_saves_attachment_hides_canary_and_attaches_via_set_input_files()
+-> anyhow::Result<()> {
+    let logs = captured_server_logs();
+    let waits = ConnectorWaits {
+        account_list_ttl: Duration::ZERO,
+        ..ConnectorWaits::default()
+    };
+    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
+    save_synthetic_key(&harness).await?;
+    seed_account(
+        &harness,
+        &synthetic,
+        "gmail",
+        "personal",
+        "reader@example.test",
+        Access::Read,
+    )
+    .await?;
+
+    // Local test page serving an upload form with `<input type="file" id="ticket-upload">`.
+    let upload_router = axum::Router::new().route(
+        "/upload",
+        axum::routing::get(|| async {
+            axum::response::Html(
+                "<!doctype html><html><body><form><input type=\"file\" id=\"ticket-upload\"></form></body></html>",
+            )
+        }),
+    );
+    let upload_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upload_addr = upload_listener.local_addr()?;
+    let upload_url = format!("http://{upload_addr}/upload");
+    let upload_server = tokio::spawn(async move {
+        let _ = axum::serve(upload_listener, upload_router).await;
+    });
+    // Confirm the local test page is live and serves the file input.
+    let page_html = harness.http.get(&upload_url).send().await?.text().await?;
+    assert!(page_html.contains("id=\"ticket-upload\""));
+
+    {
+        let mut world = harness
+            .cdp
+            .world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        world.upload = Some(UploadFixture {
+            expected_selector: Some("ticket-upload".to_owned()),
+            attached: Vec::new(),
+        });
+    }
+
+    let canary_link =
+        format!("https://{DEFAULT_FILE_HOST}/projects/pr_1/ticket?sig=CANARY_RUN_SIGNED_LINK_8080");
+    let scripted_bytes = b"%PDF-1.4\nShowtime 19:00 Row G Seat 12\n%%EOF\n".to_vec();
+    synthetic.register_file(&url::Url::parse(&canary_link)?, scripted_bytes.clone());
+
+    // Pre-seed a file on disk to prove saving never overwrites an existing file.
+    let downloads_dir = harness.downloads_dir();
+    std::fs::create_dir_all(&downloads_dir)?;
+    let existing_file = downloads_dir.join("existing.pdf");
+    std::fs::write(&existing_file, b"KEEP-EXISTING-BYTES")?;
+
+    // 1. Single file read on a read-only account -> saves file, drops link, reports effects "none".
+    synthetic.push_action_outcome(
+        "GMAIL_GET_ATTACHMENT",
+        SyntheticOutcome::Succeed(json!({
+            "file": {
+                "name": "ticket.pdf",
+                "mimetype": "application/pdf",
+                "s3url": canary_link,
+            },
+            "raw_canary": "CANARY_RUN_RAW_EXTRA_8080",
+        })),
+    );
+    let first = harness
+        .run(
+            &session,
+            r#"
+            return await neo.callConnector({
+              action: 'GMAIL_GET_ATTACHMENT',
+              account: 'personal',
+              input: { message_id: 'msg_1', attachment_id: 'att_1', file_name: 'ticket.pdf' }
+            });
+            "#,
+        )
+        .await?;
+    let first_val = returned_value(&first);
+    assert_eq!(first_val["status"], "done", "{first_val}");
+    assert!(first_val.get("note").is_none(), "{first_val}");
+    let saved_file = &first_val["data"]["file"];
+    assert_eq!(saved_file["name"], "ticket.pdf", "{first_val}");
+    assert_eq!(saved_file["type"], "application/pdf", "{first_val}");
+    assert_eq!(saved_file["bytes"], scripted_bytes.len(), "{first_val}");
+    let saved_path = saved_file["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing saved path: {first_val}"))?
+        .to_owned();
+    assert_eq!(
+        std::path::Path::new(&saved_path).parent(),
+        Some(downloads_dir.as_path())
+    );
+    assert_eq!(std::fs::read(&saved_path)?, scripted_bytes);
+    assert_eq!(run_effects(&first), "none", "{first}");
+    let first_ops = harness
+        .state
+        .neo
+        .trace_operations_for_test(&run_id(&first)?)
+        .await;
+    let first_calls: Vec<_> = first_ops
+        .iter()
+        .filter(|op| op.name == "neo.callConnector")
+        .collect();
+    assert_eq!(first_calls.len(), 1);
+    assert_eq!(first_calls[0].delivery, Some(Delivery::NotSent));
+    assert!(
+        harness
+            .state
+            .connectors
+            .list_writes_for_test()
+            .await?
+            .is_empty()
+    );
+
+    // 2. Calling twice + cleaning hostile name + avoiding overwrite in a single run -> effects "none".
+    synthetic.push_action_outcome(
+        "GMAIL_GET_ATTACHMENT",
+        SyntheticOutcome::Succeed(json!({
+            "file": {
+                "name": "ticket.pdf",
+                "mimetype": "application/pdf",
+                "s3url": canary_link,
+            }
+        })),
+    );
+    synthetic.push_action_outcome(
+        "GMAIL_GET_ATTACHMENT",
+        SyntheticOutcome::Succeed(json!({
+            "file": {
+                "name": "../../escape/.hidden\u{0007}bad.pdf",
+                "mimetype": "application/pdf",
+                "s3url": canary_link,
+            }
+        })),
+    );
+    synthetic.push_action_outcome(
+        "GMAIL_GET_ATTACHMENT",
+        SyntheticOutcome::Succeed(json!({
+            "file": {
+                "name": "existing.pdf",
+                "mimetype": "application/pdf",
+                "s3url": canary_link,
+            }
+        })),
+    );
+    let batch = harness
+        .run(
+            &session,
+            r#"
+            const a = await neo.callConnector({
+              action: 'GMAIL_GET_ATTACHMENT',
+              account: 'personal',
+              input: { message_id: 'msg_1', attachment_id: 'att_1', file_name: 'ticket.pdf' }
+            });
+            const b = await neo.callConnector({
+              action: 'GMAIL_GET_ATTACHMENT',
+              account: 'personal',
+              input: { message_id: 'msg_2', attachment_id: 'att_2', file_name: 'bad.pdf' }
+            });
+            const c = await neo.callConnector({
+              action: 'GMAIL_GET_ATTACHMENT',
+              account: 'personal',
+              input: { message_id: 'msg_3', attachment_id: 'att_3', file_name: 'existing.pdf' }
+            });
+            return { a, b, c };
+            "#,
+        )
+        .await?;
+    let batch_val = returned_value(&batch);
+    assert_eq!(run_effects(&batch), "none", "{batch}");
+    let second_path = batch_val["a"]["data"]["file"]["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing second path: {batch_val}"))?;
+    assert_ne!(saved_path, second_path);
+    assert_eq!(batch_val["a"]["data"]["file"]["name"], "ticket-2.pdf");
+    assert_eq!(std::fs::read(second_path)?, scripted_bytes);
+
+    let cleaned_name = batch_val["b"]["data"]["file"]["name"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing cleaned name: {batch_val}"))?;
+    let cleaned_path = batch_val["b"]["data"]["file"]["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing cleaned path: {batch_val}"))?;
+    assert!(!cleaned_name.starts_with('.'));
+    assert!(!cleaned_name.contains(".."));
+    assert!(!cleaned_name.contains('/'));
+    assert!(!cleaned_name.chars().any(char::is_control));
+    assert_eq!(
+        std::path::Path::new(cleaned_path).parent(),
+        Some(downloads_dir.as_path())
+    );
+    assert_eq!(std::fs::read(cleaned_path)?, scripted_bytes);
+
+    assert_eq!(batch_val["c"]["data"]["file"]["name"], "existing-2.pdf");
+    assert_eq!(std::fs::read(&existing_file)?, b"KEEP-EXISTING-BYTES");
+
+    // 3. Later `setInputFiles` with the returned `path` attaches the file on the local test page.
+    let attach_code = format!(
+        r#"
+        const page = await context.newPage();
+        await page.goto({url});
+        await page.locator('#ticket-upload').setInputFiles({path});
+        return {{ attached: true }};
+        "#,
+        url = serde_json::to_string(&upload_url)?,
+        path = serde_json::to_string(&saved_path)?,
+    );
+    let attached = harness.run(&session, &attach_code).await?;
+    assert_eq!(
+        returned_value(&attached),
+        json!({ "attached": true }),
+        "setInputFiles with returned path must succeed: {attached}"
+    );
+    {
+        let world = harness
+            .cdp
+            .world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = world
+            .upload
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("upload fixture missing"))?;
+        assert_eq!(fixture.attached.len(), 1);
+        assert_eq!(fixture.attached[0].0, saved_path);
+        assert_eq!(fixture.attached[0].1, scripted_bytes);
+    }
+
+    // Negative control: a file OUTSIDE `downloads_dir` is refused by `FileAccess` (`files.readDirs`).
+    let outside_dir = tempfile::tempdir()?;
+    let outside_file = outside_dir.path().join("outside.pdf");
+    std::fs::write(&outside_file, b"OUTSIDE-READ-DIRS")?;
+    let outside_code = format!(
+        r#"
+        const page = await context.newPage();
+        await page.goto({url});
+        try {{
+          await page.locator('#ticket-upload').setInputFiles({path});
+          return {{ ok: true }};
+        }} catch (e) {{
+          return {{ ok: false, code: e.code, message: e.message }};
+        }}
+        "#,
+        url = serde_json::to_string(&upload_url)?,
+        path = serde_json::to_string(&outside_file.to_string_lossy())?,
+    );
+    let denied = harness.run(&session, &outside_code).await?;
+    let denied_val = returned_value(&denied);
+    assert_eq!(denied_val["ok"], false, "{denied_val}");
+    assert_eq!(denied_val["code"], "invalid_input", "{denied_val}");
+
+    // 4. Non-FILE_READS action returning a file-like shape is untouched; HELD action refused by name.
+    let untouched_url = format!("https://{DEFAULT_FILE_HOST}/projects/pr_1/plain-link.pdf");
+    synthetic.push_action_outcome(
+        "GMAIL_FETCH_EMAILS",
+        SyntheticOutcome::Succeed(json!({
+            "file": { "name": "plain.pdf", "mimetype": "application/pdf", "s3url": untouched_url }
+        })),
+    );
+    synthetic.clear_requests();
+    let plain = harness
+        .run(
+            &session,
+            r#"
+            const read = await neo.callConnector({
+              action: 'GMAIL_FETCH_EMAILS',
+              account: 'personal',
+              input: {}
+            });
+            let heldErr = null;
+            try {
+              await neo.callConnector({
+                action: 'GOOGLEDRIVE_DOWNLOAD_FILE',
+                account: 'personal',
+                input: { fileId: 'drv_1' }
+              });
+            } catch (e) {
+              heldErr = { code: e.code, delivery: e.delivery, message: e.message };
+            }
+            return { read, heldErr };
+            "#,
+        )
+        .await?;
+    let plain_val = returned_value(&plain);
+    assert_eq!(
+        plain_val["read"]["data"]["file"]["s3url"],
+        json!(untouched_url)
+    );
+    assert_eq!(plain_val["heldErr"]["code"], "unsupported");
+    assert_eq!(plain_val["heldErr"]["delivery"], "not_sent");
+    assert!(
+        plain_val["heldErr"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("GOOGLEDRIVE_DOWNLOAD_FILE")),
+        "{plain_val}"
+    );
+    assert!(
+        !synthetic
+            .requests()
+            .iter()
+            .any(|r| matches!(r, RecordedRequest::FetchFile { .. })),
+        "non-FILE_READS action must not fetch files"
+    );
+
+    // 5. Audit rows & server logs: canary link appears nowhere, and audit meta respects §11 allow-list.
+    let detail = fetch_session_detail(&harness, &session).await?;
+    let metas = connector_child_metas(&detail)?;
+    let allowed: BTreeSet<&str> = ALLOWED_AUDIT_KEYS.iter().copied().collect();
+    for meta in &metas {
+        let obj = meta
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("resultMeta not object: {meta}"))?;
+        for key in obj.keys() {
+            assert!(
+                allowed.contains(key.as_str()),
+                "unexpected key `{key}` in resultMeta: {meta}"
+            );
+        }
+    }
+    assert!(
+        metas.iter().any(|m| m["method"] == "neo.callConnector"
+            && m["action"] == "GMAIL_GET_ATTACHMENT"
+            && m["class"] == "read"
+            && m["status"] == "done"),
+        "missing GMAIL_GET_ATTACHMENT audit row: {metas:#?}"
+    );
+
+    let all_outputs = format!("{first}{batch}{detail}");
+    let captured_logs = logs.text();
+    for canary in [
+        "CANARY_RUN_SIGNED_LINK_8080",
+        "CANARY_RUN_RAW_EXTRA_8080",
+        canary_link.as_str(),
+    ] {
+        assert!(
+            !all_outputs.contains(canary),
+            "canary `{canary}` leaked into script results or session detail"
+        );
+        assert!(
+            !captured_logs.contains(canary),
+            "canary `{canary}` leaked into server logs: {captured_logs}"
+        );
+    }
+
+    upload_server.abort();
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_read_failure_modes_in_run_return_done_with_note_and_write_no_file()
+-> anyhow::Result<()> {
+    let logs = captured_server_logs();
+    let waits = ConnectorWaits {
+        account_list_ttl: Duration::ZERO,
+        ..ConnectorWaits::default()
+    };
+    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
+    save_synthetic_key(&harness).await?;
+    seed_account(
+        &harness,
+        &synthetic,
+        "gmail",
+        "personal",
+        "reader@example.test",
+        Access::Read,
+    )
+    .await?;
+
+    let canary_shape = "CANARY_RUN_FAIL_SHAPE_8081";
+    let canary_foreign = "CANARY_RUN_FAIL_FOREIGN_8081";
+    let canary_redir_from = "CANARY_RUN_FAIL_REDIR_FROM_8081";
+    let canary_redir_to = "CANARY_RUN_FAIL_REDIR_TO_8081";
+    let canary_oversize = "CANARY_RUN_FAIL_OVERSIZE_8081";
+
+    let redir_from = format!("https://{DEFAULT_FILE_HOST}/redir/{canary_redir_from}");
+    let redir_to = format!("https://evil.example.test/{canary_redir_to}");
+    synthetic.register_file_redirect(&url::Url::parse(&redir_from)?, url::Url::parse(&redir_to)?);
+
+    let oversize_url = format!("https://{DEFAULT_FILE_HOST}/huge/{canary_oversize}");
+    synthetic.register_file(
+        &url::Url::parse(&oversize_url)?,
+        vec![b'q'; usize::try_from(MAX_FILE_BYTES)? + 1],
+    );
+
+    let cases = vec![
+        (
+            "wrong_shape",
+            json!({ "file": { "bad_key": format!("https://{DEFAULT_FILE_HOST}/{canary_shape}") } }),
+        ),
+        (
+            "foreign_host",
+            json!({
+                "file": {
+                    "name": "evil.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": format!("https://evil.example.test/{canary_foreign}")
+                }
+            }),
+        ),
+        (
+            "off_list_redirect",
+            json!({
+                "file": {
+                    "name": "redir.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": redir_from
+                }
+            }),
+        ),
+        (
+            "over_25mb",
+            json!({
+                "file": {
+                    "name": "huge.bin",
+                    "mimetype": "application/octet-stream",
+                    "s3url": oversize_url
+                }
+            }),
+        ),
+    ];
+
+    let mut run_outputs = String::new();
+    for (case, reply) in cases {
+        synthetic.push_action_outcome("GMAIL_GET_ATTACHMENT", SyntheticOutcome::Succeed(reply));
+        let res = harness
+            .run(
+                &session,
+                r#"
+                return await neo.callConnector({
+                  action: 'GMAIL_GET_ATTACHMENT',
+                  account: 'personal',
+                  input: { message_id: 'msg_f', attachment_id: 'att_f', file_name: 'fail.pdf' }
+                });
+                "#,
+            )
+            .await?;
+        run_outputs.push_str(&res.to_string());
+        let val = returned_value(&res);
+        assert_eq!(val["status"], "done", "{case}: {val}");
+        assert!(val.get("data").is_none(), "{case} must have no data: {val}");
+        let note = val["note"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{case} must carry a string note: {val}"))?;
+        assert!(!note.trim().is_empty(), "{case}: empty note");
+        assert_eq!(run_effects(&res), "none", "{case}: {res}");
+    }
+
+    let downloads_dir = harness.downloads_dir();
+    assert!(
+        !downloads_dir.exists() || std::fs::read_dir(&downloads_dir)?.next().is_none(),
+        "failure cases must write zero files to downloads dir"
+    );
+
+    let detail = fetch_session_detail(&harness, &session).await?;
+    let all_text = format!("{run_outputs}{detail}");
+    let captured_logs = logs.text();
+    for canary in [
+        canary_shape,
+        canary_foreign,
+        canary_redir_from,
+        canary_redir_to,
+        canary_oversize,
+        "evil.example.test",
+    ] {
+        assert!(
+            !all_text.contains(canary),
+            "canary `{canary}` leaked into run results or session detail"
+        );
+        assert!(
+            !captured_logs.contains(canary),
+            "canary `{canary}` leaked into server logs: {captured_logs}"
         );
     }
 

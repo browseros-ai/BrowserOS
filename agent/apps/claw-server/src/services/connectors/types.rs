@@ -312,8 +312,12 @@ pub enum NeedsAccountReason {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Called {
     /// Action ran now. `data` is `None` when an unreviewed read or change returned > 1 MB
-    /// (design 7.8) or when a file action had an unexpected reply shape (design 7.9).
-    Done { data: Option<Inert> },
+    /// (design 7.8) or when a listed file action's reply could not be downloaded or saved
+    /// (design 7.9, carrying a link-free `note`).
+    Done {
+        data: Option<Inert>,
+        note: Option<String>,
+    },
     /// Change was already completed within the last 24 hours; nothing was sent now.
     AlreadyDone { data: Option<Inert>, at_ms: i64 },
     /// Account missing, expired, or read-only for a change; nothing ran.

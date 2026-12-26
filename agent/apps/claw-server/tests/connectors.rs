@@ -19,10 +19,10 @@ use claw_server::{
         connectors::{
             Access, AccountId, AccountStatus, ActionClass, ActionEffect, ActionHints, ActionSpec,
             Call, Called, ConnectorError, Connectors, Deps, FakePersonTabs, KeySource,
-            MAX_STORED_RESULT_BYTES, NeedsAccountReason, PlanAsk, PlanRefusal, PlanRules,
-            ProviderAccount, ProviderAccountId, ProviderAccountStatus, ProviderError, RULES,
-            Refusal, RejectKind, SYNTHETIC_DEFAULT_KEY, Search, SendRefused, SetupStatus, Tier,
-            Waits, default_provider_factory,
+            MAX_FILE_BYTES, MAX_STORED_RESULT_BYTES, NeedsAccountReason, PlanAsk, PlanRefusal,
+            PlanRules, ProviderAccount, ProviderAccountId, ProviderAccountStatus, ProviderError,
+            RULES, Refusal, RejectKind, SYNTHETIC_DEFAULT_KEY, Search, SendRefused, SetupStatus,
+            Tier, Waits, default_provider_factory,
             provider::synthetic::{
                 DEFAULT_FILE_HOST, DEFAULT_PROJECT, RecordedRequest, Synthetic,
                 SyntheticLinkOutcome, SyntheticOutcome,
@@ -52,6 +52,7 @@ const DEFAULT_KEY: &str = SYNTHETIC_DEFAULT_KEY;
 struct Harness {
     _dir: TempDir,
     data_dir: std::path::PathBuf,
+    downloads_dir: std::path::PathBuf,
     db: Database,
     synthetic: Synthetic,
     connectors: Connectors,
@@ -70,6 +71,7 @@ impl Harness {
     ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let data_dir = dir.path().to_path_buf();
+        let downloads_dir = dir.path().join("Downloads");
         let db = Database::open(data_dir.join("browserclaw.sqlite")).await?;
         let synthetic = Synthetic::with_default_fixture();
         let connectors = Connectors::new(Deps {
@@ -82,10 +84,12 @@ impl Harness {
             provider_factory: synthetic.factory(),
             cancel: CancellationToken::new(),
             env_key,
+            read_dirs: Deps::static_read_dirs(vec![downloads_dir.clone()]),
         });
         Ok(Self {
             _dir: dir,
             data_dir,
+            downloads_dir,
             db,
             synthetic,
             connectors,
@@ -255,6 +259,7 @@ async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes
             provider_factory: default_provider_factory(synthetic_enabled),
             cancel: CancellationToken::new(),
             env_key: None,
+            read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
         });
 
         assert!(
@@ -322,6 +327,7 @@ async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes
         provider_factory: default_provider_factory(true),
         cancel: CancellationToken::new(),
         env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
     });
     assert!(!connectors.configured());
     connectors
@@ -366,7 +372,7 @@ async fn account_choice_covers_every_row_of_design_7_1() -> anyhow::Result<()> {
             || Ok(()),
         )
         .await?;
-    assert!(matches!(res, Called::Done { data: Some(_) }));
+    assert!(matches!(res, Called::Done { data: Some(_), .. }));
 
     // Adding a second account does not change the result of a call naming "work".
     let (_personal_id, _personal_prov_id) = h
@@ -386,7 +392,7 @@ async fn account_choice_covers_every_row_of_design_7_1() -> anyhow::Result<()> {
             || Ok(()),
         )
         .await?;
-    assert!(matches!(res2, Called::Done { data: Some(_) }));
+    assert!(matches!(res2, Called::Done { data: Some(_), .. }));
     let run_req = h.synthetic.requests().into_iter().find_map(|r| match r {
         RecordedRequest::Run { account, .. } => Some(account),
         _ => None,
@@ -581,7 +587,7 @@ async fn account_choice_covers_every_row_of_design_7_1() -> anyhow::Result<()> {
             || Ok(()),
         )
         .await?;
-    assert!(matches!(allowed, Called::Done { data: Some(_) }));
+    assert!(matches!(allowed, Called::Done { data: Some(_), .. }));
 
     // Row 6: `account` left out -> INVALID_INPUT listing labels.
     let omitted = h
@@ -728,7 +734,7 @@ async fn action_classes_and_held_and_meta_refusals_match_design_7_2() -> anyhow:
                 no_refuse_counter(&before_send_calls),
             )
             .await?;
-        assert!(matches!(r, Called::Done { data: Some(_) }));
+        assert!(matches!(r, Called::Done { data: Some(_), .. }));
     }
     assert_eq!(before_send_calls.load(Ordering::SeqCst), 0);
     assert_eq!(h.synthetic.run_count(), 2);
@@ -776,7 +782,7 @@ async fn action_classes_and_held_and_meta_refusals_match_design_7_2() -> anyhow:
                 no_refuse_counter(&before_send_calls),
             )
             .await?;
-        assert!(matches!(r, Called::Done { data: Some(_) }));
+        assert!(matches!(r, Called::Done { data: Some(_), .. }));
     }
     assert_eq!(before_send_calls.load(Ordering::SeqCst), 2);
     assert_eq!(h.synthetic.run_count(), 2);
@@ -922,15 +928,15 @@ async fn action_classes_and_held_and_meta_refusals_match_design_7_2() -> anyhow:
         );
     }
 
-    // Held action (`GMAIL_GET_ATTACHMENT`) refused by name with UNSUPPORTED and 0 provider requests.
+    // Held action (`GOOGLEDRIVE_DOWNLOAD_FILE`) refused by name with UNSUPPORTED and 0 provider requests.
     h.synthetic.clear_requests();
     let held = h
         .connectors
         .call(
             Call {
-                action: "GMAIL_GET_ATTACHMENT".to_string(),
+                action: "GOOGLEDRIVE_DOWNLOAD_FILE".to_string(),
                 account: "personal".to_string(),
-                input: json!({ "message_id": "m1", "attachment_id": "a1", "file_name": "t.pdf" }),
+                input: json!({ "fileId": "drv_1" }),
                 key: None,
                 after_check: false,
             },
@@ -1023,7 +1029,7 @@ async fn duplicate_guard_covers_every_row_of_design_7_3() -> anyhow::Result<()> 
             no_refuse_counter(&marks),
         )
         .await?;
-    assert!(matches!(first, Called::Done { data: Some(_) }));
+    assert!(matches!(first, Called::Done { data: Some(_), .. }));
     assert_eq!(marks.load(Ordering::SeqCst), 1);
 
     let repeat = h
@@ -1272,7 +1278,7 @@ async fn duplicate_guard_covers_every_row_of_design_7_3() -> anyhow::Result<()> 
             || Ok(()),
         )
         .await?;
-    assert!(matches!(big_first, Called::Done { data: Some(_) }));
+    assert!(matches!(big_first, Called::Done { data: Some(_), .. }));
 
     let big_repeat = h
         .connectors
@@ -2151,7 +2157,13 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
             || Ok(()),
         )
         .await?;
-    assert_eq!(over_unrev, Called::Done { data: None });
+    assert_eq!(
+        over_unrev,
+        Called::Done {
+            data: None,
+            note: None
+        }
+    );
 
     h.synthetic
         .push_run_outcome(SyntheticOutcome::OversizeReply);
@@ -2168,7 +2180,13 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
             || Ok(()),
         )
         .await?;
-    assert_eq!(over_chg, Called::Done { data: None });
+    assert_eq!(
+        over_chg,
+        Called::Done {
+            data: None,
+            note: None
+        }
+    );
     let over_chg_repeat = h
         .connectors
         .call(
@@ -2504,6 +2522,7 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
         provider_factory: h.synthetic.factory(),
         cancel: CancellationToken::new(),
         env_key: None,
+        read_dirs: Deps::static_read_dirs(vec![h.downloads_dir.clone()]),
     });
     assert!(rebuilt.configured());
     assert_eq!(rebuilt.provider_user_id().await, first_user_id);
@@ -2533,6 +2552,7 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
         provider_factory: h.synthetic.factory(),
         cancel: CancellationToken::new(),
         env_key: Some(Secret::new("env-override-key".to_string())),
+        read_dirs: Deps::static_read_dirs(vec![h.downloads_dir.clone()]),
     });
     assert!(with_env.configured());
     assert_eq!(with_env.key_source().await, KeySource::Environment);
@@ -3068,7 +3088,9 @@ async fn neo_sentinel_stripped_at_three_depths_on_done_and_already_done() -> any
         )
         .await?;
     let first_val = match first {
-        Called::Done { data: Some(inert) } => inert.into_value(),
+        Called::Done {
+            data: Some(inert), ..
+        } => inert.into_value(),
         other => panic!("expected Done with sanitized data, got {other:?}"),
     };
     assert!(!contains_neo_key(&first_val));
@@ -3206,5 +3228,645 @@ async fn synthetic_scripts_all_link_outcomes() -> anyhow::Result<()> {
         )
         .await?;
     assert!(empty_profile.as_value().get("emailAddress").is_none());
+    Ok(())
+}
+
+// =========================================================================
+// 20. Ticket 08: File reads (`FILE_READS`, Design §7.9)
+// =========================================================================
+
+#[tokio::test]
+async fn file_read_saves_attachment_sanitizes_names_never_overwrites_and_drops_canary_link()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data_dir = dir.path().to_path_buf();
+    let downloads_primary = dir.path().join("DownloadsPrimary");
+    let downloads_secondary = dir.path().join("DownloadsSecondary");
+    let db = Database::open(data_dir.join("browserclaw.sqlite")).await?;
+    let synthetic = Synthetic::with_default_fixture();
+    let connectors = Connectors::new(Deps {
+        db: db.clone(),
+        data_dir: data_dir.clone(),
+        tabs: Arc::new(FakePersonTabs::new()),
+        billing: Billing::default(),
+        rules: RULES,
+        waits: zero_cache_waits(),
+        provider_factory: synthetic.factory(),
+        cancel: CancellationToken::new(),
+        env_key: None,
+        // Multiple `files.readDirs` entries: files must always land in the FIRST directory.
+        read_dirs: Deps::static_read_dirs(vec![
+            downloads_primary.clone(),
+            downloads_secondary.clone(),
+        ]),
+    });
+
+    connectors
+        .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
+        .await?;
+    let user_id = connectors.provider_user_id().await;
+    let local_id = AccountId::generate();
+    let provider_id = ProviderAccountId::generate();
+    synthetic.add_account(
+        DEFAULT_PROJECT,
+        user_id,
+        ProviderAccount {
+            id: provider_id.clone(),
+            connector: "gmail".to_string(),
+            status: ProviderAccountStatus::Active,
+            disabled: false,
+            display: Some("reader@example.test".to_string()),
+        },
+        Some("reader@example.test".to_string()),
+    );
+    // Read-only account (`Access::Read`): file reads must work without change access.
+    connectors
+        .seed_account_for_test(AccountRow {
+            id: local_id.as_str().to_string(),
+            connector: "gmail".to_string(),
+            label: "personal".to_string(),
+            address: Some("reader@example.test".to_string()),
+            address_confirmed: true,
+            provider_account_id: provider_id.as_str().to_string(),
+            access: AccountAccess::Read,
+            state: AccountRowState::Active,
+            needs_sign_in: false,
+            created_ms: 1_700_000_000_000,
+        })
+        .await?;
+
+    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(BufferWriter(log_buf.clone()))
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let canary_link =
+        format!("https://{DEFAULT_FILE_HOST}/projects/pr_1/att-79?sig=CANARY_SIGNED_URL_79");
+    let pdf_bytes = b"%PDF-1.4\nTicket #42 for cinema\n%%EOF\n".to_vec();
+    synthetic.register_file(&Url::parse(&canary_link)?, pdf_bytes.clone());
+
+    let before_send_calls = Arc::new(AtomicUsize::new(0));
+    let call_attachment = |file_name: &str| {
+        synthetic.push_action_outcome(
+            "GMAIL_GET_ATTACHMENT",
+            SyntheticOutcome::Succeed(json!({
+                "file": {
+                    "name": file_name,
+                    "mimetype": "application/pdf",
+                    "s3url": canary_link,
+                },
+                "extra_provider_field": "must_be_dropped",
+            })),
+        );
+        Call {
+            action: "GMAIL_GET_ATTACHMENT".to_string(),
+            account: "personal".to_string(),
+            input: json!({
+                "message_id": "msg_1",
+                "attachment_id": "att_1",
+                "file_name": file_name,
+            }),
+            key: None,
+            after_check: false,
+        }
+    };
+
+    // First call: saves into the first `files.readDirs` entry with exact shape and bytes.
+    let first = connectors
+        .call(
+            call_attachment("ticket.pdf"),
+            no_refuse_counter(&before_send_calls),
+        )
+        .await?;
+    let first_val = match first {
+        Called::Done {
+            data: Some(inert),
+            note: None,
+        } => inert.into_value(),
+        other => panic!("expected Done with file summary and no note, got {other:?}"),
+    };
+    let first_obj = first_val
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("expected object"))?;
+    assert_eq!(first_obj.len(), 1, "reply must only contain `file` key");
+    let first_file = &first_val["file"];
+    assert_eq!(first_file["name"], json!("ticket.pdf"));
+    assert_eq!(first_file["type"], json!("application/pdf"));
+    assert_eq!(first_file["bytes"], json!(pdf_bytes.len()));
+    let first_path = first_file["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing path"))?;
+    let first_path_buf = std::path::PathBuf::from(first_path);
+    assert_eq!(first_path_buf.parent(), Some(downloads_primary.as_path()));
+    assert_eq!(std::fs::read(&first_path_buf)?, pdf_bytes);
+    assert!(
+        !downloads_secondary.exists(),
+        "must not touch secondary readDirs entry"
+    );
+    assert_eq!(
+        before_send_calls.load(Ordering::SeqCst),
+        0,
+        "FILE_READS must not mark sent"
+    );
+    assert!(
+        connectors.list_writes_for_test().await?.is_empty(),
+        "FILE_READS must not touch the duplicate-guard ledger"
+    );
+
+    // Second identical call: repeats cleanly (not deduplicated) and saves a second file without overwriting.
+    let second = connectors
+        .call(
+            call_attachment("ticket.pdf"),
+            no_refuse_counter(&before_send_calls),
+        )
+        .await?;
+    let second_val = match second {
+        Called::Done {
+            data: Some(inert),
+            note: None,
+        } => inert.into_value(),
+        other => panic!("expected second Done with new filename, got {other:?}"),
+    };
+    assert_eq!(second_val["file"]["name"], json!("ticket-2.pdf"));
+    let second_path = second_val["file"]["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing second path"))?;
+    assert_ne!(first_path, second_path);
+    assert_eq!(std::fs::read(second_path)?, pdf_bytes);
+    assert_eq!(std::fs::read(&first_path_buf)?, pdf_bytes);
+    assert_eq!(before_send_calls.load(Ordering::SeqCst), 0);
+
+    // Pre-existing file on disk must NEVER be overwritten.
+    let preexisting = downloads_primary.join("receipt.pdf");
+    std::fs::write(&preexisting, b"ORIGINAL-RECEIPT-DO-NOT-OVERWRITE")?;
+    let third = connectors
+        .call(
+            call_attachment("receipt.pdf"),
+            no_refuse_counter(&before_send_calls),
+        )
+        .await?;
+    let third_val = match third {
+        Called::Done {
+            data: Some(inert),
+            note: None,
+        } => inert.into_value(),
+        other => panic!("expected Done with non-colliding name, got {other:?}"),
+    };
+    assert_eq!(third_val["file"]["name"], json!("receipt-2.pdf"));
+    assert_eq!(
+        std::fs::read(&preexisting)?,
+        b"ORIGINAL-RECEIPT-DO-NOT-OVERWRITE"
+    );
+
+    // Hostile / traversal / hidden / control-character filenames are cleaned and stay inside downloads_primary.
+    for hostile in [
+        "../../escape/ticket.pdf",
+        "..\\..\\windows\\evil.pdf",
+        ".hidden.pdf",
+        "..bad\0\r\n\x1bname.pdf",
+        "..",
+        "CON.pdf",
+    ] {
+        let saved = connectors.call(call_attachment(hostile), || Ok(())).await?;
+        let val = match saved {
+            Called::Done {
+                data: Some(inert),
+                note: None,
+            } => inert.into_value(),
+            other => panic!("expected cleaned save for {hostile:?}, got {other:?}"),
+        };
+        let clean_name = val["file"]["name"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing cleaned name"))?;
+        let clean_path = std::path::PathBuf::from(
+            val["file"]["path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing cleaned path"))?,
+        );
+        assert!(
+            !clean_name.starts_with('.'),
+            "hidden filename not stripped for {hostile:?}: {clean_name:?}"
+        );
+        assert!(
+            !clean_name.contains("..")
+                && !clean_name.contains('/')
+                && !clean_name.contains('\\')
+                && !clean_name.chars().any(char::is_control),
+            "unsafe filename survived sanitization for {hostile:?}: {clean_name:?}"
+        );
+        assert_eq!(
+            clean_path.parent(),
+            Some(downloads_primary.as_path()),
+            "file escaped downloads dir for {hostile:?}: {clean_path:?}"
+        );
+        assert_eq!(std::fs::read(&clean_path)?, pdf_bytes);
+    }
+
+    // Planted canary link must appear in NO returned value and in NO log line.
+    let captured_logs = String::from_utf8_lossy(
+        &log_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+    .into_owned();
+    assert!(!first_val.to_string().contains("CANARY_SIGNED_URL_79"));
+    assert!(!second_val.to_string().contains("CANARY_SIGNED_URL_79"));
+    assert!(!captured_logs.contains("CANARY_SIGNED_URL_79"));
+    assert!(!captured_logs.contains(&canary_link));
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_read_failure_modes_return_done_with_note_and_write_no_file() -> anyhow::Result<()> {
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
+    h.save_default_key().await?;
+    h.seed_connected_account("gmail", "personal", "reader@example.test", Access::Read)
+        .await?;
+
+    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(BufferWriter(log_buf.clone()))
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let canary_shape = "CANARY_WRONG_SHAPE_URL_79";
+    let canary_foreign = "CANARY_FOREIGN_HOST_79";
+    let canary_http = "CANARY_PLAIN_HTTP_79";
+    let canary_redir_from = "CANARY_REDIR_FROM_79";
+    let canary_redir_to = "CANARY_REDIR_TO_79";
+    let canary_oversize = "CANARY_OVERSIZE_URL_79";
+
+    let redir_from = format!("https://{DEFAULT_FILE_HOST}/redir/{canary_redir_from}");
+    let redir_to = format!("https://evil.example.test/{canary_redir_to}");
+    h.synthetic
+        .register_file_redirect(&Url::parse(&redir_from)?, Url::parse(&redir_to)?);
+
+    let oversize_url = format!("https://{DEFAULT_FILE_HOST}/huge/{canary_oversize}");
+    let oversize_bytes = vec![b'z'; usize::try_from(MAX_FILE_BYTES)? + 1];
+    h.synthetic
+        .register_file(&Url::parse(&oversize_url)?, oversize_bytes);
+
+    let failure_replies = vec![
+        ("empty object", json!({})),
+        (
+            "wrong link field name",
+            json!({ "file": { "url": format!("https://{DEFAULT_FILE_HOST}/{canary_shape}") } }),
+        ),
+        (
+            "non-string s3url",
+            json!({ "file": { "s3url": 42, "name": "x.pdf" } }),
+        ),
+        (
+            "non-string name",
+            json!({
+                "file": {
+                    "name": ["bad"],
+                    "s3url": format!("https://{DEFAULT_FILE_HOST}/{canary_shape}")
+                }
+            }),
+        ),
+        (
+            "foreign host",
+            json!({
+                "file": {
+                    "name": "evil.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": format!("https://evil.example.test/{canary_foreign}")
+                }
+            }),
+        ),
+        (
+            "plain http",
+            json!({
+                "file": {
+                    "name": "insecure.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": format!("http://{DEFAULT_FILE_HOST}/{canary_http}")
+                }
+            }),
+        ),
+        (
+            "redirect off allow-list",
+            json!({
+                "file": {
+                    "name": "redirected.pdf",
+                    "mimetype": "application/pdf",
+                    "s3url": redir_from
+                }
+            }),
+        ),
+        (
+            "body over 25 MB",
+            json!({
+                "file": {
+                    "name": "huge.bin",
+                    "mimetype": "application/octet-stream",
+                    "s3url": oversize_url
+                }
+            }),
+        ),
+    ];
+
+    let before_send_calls = Arc::new(AtomicUsize::new(0));
+    for (case, reply) in failure_replies {
+        h.synthetic
+            .push_action_outcome("GMAIL_GET_ATTACHMENT", SyntheticOutcome::Succeed(reply));
+        let outcome = h
+            .connectors
+            .call(
+                Call {
+                    action: "GMAIL_GET_ATTACHMENT".to_string(),
+                    account: "personal".to_string(),
+                    input: json!({
+                        "message_id": "msg_fail",
+                        "attachment_id": "att_fail",
+                        "file_name": "fallback.pdf",
+                    }),
+                    key: None,
+                    after_check: false,
+                },
+                no_refuse_counter(&before_send_calls),
+            )
+            .await?;
+
+        match outcome {
+            Called::Done {
+                data: None,
+                note: Some(note),
+            } => {
+                assert!(
+                    !note.trim().is_empty(),
+                    "case `{case}` must include a non-empty note"
+                );
+                for canary in [
+                    canary_shape,
+                    canary_foreign,
+                    canary_http,
+                    canary_redir_from,
+                    canary_redir_to,
+                    canary_oversize,
+                    "evil.example.test",
+                    DEFAULT_FILE_HOST,
+                ] {
+                    assert!(
+                        !note.contains(canary),
+                        "case `{case}` leaked `{canary}` into note: {note}"
+                    );
+                }
+            }
+            other => panic!(
+                "case `{case}` must return Done {{ data: None, note: Some(_) }}, got {other:?}"
+            ),
+        }
+    }
+
+    assert_eq!(before_send_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !h.downloads_dir.exists() || std::fs::read_dir(&h.downloads_dir)?.next().is_none(),
+        "no file may be written on any failure mode"
+    );
+
+    let captured = String::from_utf8_lossy(
+        &log_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+    .into_owned();
+    for canary in [
+        canary_shape,
+        canary_foreign,
+        canary_http,
+        canary_redir_from,
+        canary_redir_to,
+        canary_oversize,
+    ] {
+        assert!(
+            !captured.contains(canary),
+            "canary `{canary}` leaked into tracing logs: {captured}"
+        );
+    }
+
+    // Empty `files.readDirs` also gives `Done { data: None, note: Some(_) }` and writes no file.
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+    let synthetic = Synthetic::with_default_fixture();
+    let no_dir_connectors = Connectors::new(Deps {
+        db,
+        data_dir: dir.path().to_path_buf(),
+        tabs: Arc::new(FakePersonTabs::new()),
+        billing: Billing::default(),
+        rules: RULES,
+        waits: zero_cache_waits(),
+        provider_factory: synthetic.factory(),
+        cancel: CancellationToken::new(),
+        env_key: None,
+        read_dirs: Deps::static_read_dirs(Vec::new()),
+    });
+    no_dir_connectors
+        .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
+        .await?;
+    let uid = no_dir_connectors.provider_user_id().await;
+    let pid = ProviderAccountId::generate();
+    synthetic.add_account(
+        DEFAULT_PROJECT,
+        uid,
+        ProviderAccount {
+            id: pid.clone(),
+            connector: "gmail".to_string(),
+            status: ProviderAccountStatus::Active,
+            disabled: false,
+            display: Some("empty@example.test".to_string()),
+        },
+        Some("empty@example.test".to_string()),
+    );
+    no_dir_connectors
+        .seed_account_for_test(AccountRow {
+            id: AccountId::generate().as_str().to_string(),
+            connector: "gmail".to_string(),
+            label: "personal".to_string(),
+            address: Some("empty@example.test".to_string()),
+            address_confirmed: true,
+            provider_account_id: pid.as_str().to_string(),
+            access: AccountAccess::Read,
+            state: AccountRowState::Active,
+            needs_sign_in: false,
+            created_ms: 1_700_000_000_000,
+        })
+        .await?;
+    let res = no_dir_connectors
+        .call(
+            Call {
+                action: "GMAIL_GET_ATTACHMENT".to_string(),
+                account: "personal".to_string(),
+                input: json!({
+                    "message_id": "msg_1",
+                    "attachment_id": "att_1",
+                    "file_name": "ticket.pdf",
+                }),
+                key: None,
+                after_check: false,
+            },
+            || Ok(()),
+        )
+        .await?;
+    assert!(matches!(
+        res,
+        Called::Done {
+            data: None,
+            note: Some(_)
+        }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_file_read_action_untouched_held_refused_and_file_read_with_change_hint_refused()
+-> anyhow::Result<()> {
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
+    h.save_default_key().await?;
+    h.seed_connected_account("gmail", "personal", "reader@example.test", Access::Read)
+        .await?;
+
+    // 1. Action NOT on `FILE_READS` returning a file-like shape is left untouched.
+    let untouched_url = format!("https://{DEFAULT_FILE_HOST}/projects/pr_1/untouched.pdf");
+    h.synthetic.push_action_outcome(
+        "GMAIL_FETCH_EMAILS",
+        SyntheticOutcome::Succeed(json!({
+            "file": {
+                "name": "untouched.pdf",
+                "mimetype": "application/pdf",
+                "s3url": untouched_url,
+            }
+        })),
+    );
+    h.synthetic.clear_requests();
+    let plain = h
+        .connectors
+        .call(
+            Call {
+                action: "GMAIL_FETCH_EMAILS".to_string(),
+                account: "personal".to_string(),
+                input: json!({ "query": "attachments" }),
+                key: None,
+                after_check: false,
+            },
+            || Ok(()),
+        )
+        .await?;
+    match plain {
+        Called::Done {
+            data: Some(inert),
+            note: None,
+        } => {
+            assert_eq!(inert.as_value()["file"]["s3url"], json!(untouched_url));
+        }
+        other => panic!("non-FILE_READS action must be returned untouched, got {other:?}"),
+    }
+    assert!(
+        !h.synthetic
+            .requests()
+            .iter()
+            .any(|r| matches!(r, RecordedRequest::FetchFile { .. })),
+        "non-FILE_READS action must never invoke fetch_file"
+    );
+    assert!(!h.downloads_dir.exists());
+
+    // 2. Actions still on `HELD` are refused by name with zero provider requests.
+    for held_action in ["GOOGLEDRIVE_DOWNLOAD_FILE", "GOOGLESUPER_GET_ATTACHMENT"] {
+        h.synthetic.clear_requests();
+        let err = h
+            .connectors
+            .call(
+                Call {
+                    action: held_action.to_string(),
+                    account: "personal".to_string(),
+                    input: json!({}),
+                    key: None,
+                    after_check: false,
+                },
+                || Ok(()),
+            )
+            .await;
+        match err {
+            Err(ConnectorError::Refused {
+                kind: Refusal::UnsupportedAction,
+                message,
+            }) => {
+                assert!(
+                    message.contains(held_action),
+                    "refusal must name held action `{held_action}`: {message}"
+                );
+            }
+            other => {
+                panic!("expected UnsupportedAction refusal for `{held_action}`, got {other:?}")
+            }
+        }
+        assert!(
+            h.synthetic.requests().is_empty(),
+            "held action `{held_action}` must send zero provider requests"
+        );
+    }
+
+    // 3. `FILE_READS` entry carrying an unexpected change hint is refused rather than leaking a link.
+    let h_destr =
+        Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
+    h_destr.save_default_key().await?;
+    h_destr
+        .seed_connected_account(
+            "gmail",
+            "personal",
+            "reader@example.test",
+            Access::ReadAndChange,
+        )
+        .await?;
+    h_destr.synthetic.register_action(ActionSpec {
+        action: "GMAIL_GET_ATTACHMENT".to_string(),
+        connector: "gmail".to_string(),
+        title: "Get attachment".to_string(),
+        summary: "Unexpected destructive hint.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["message_id", "attachment_id", "file_name"],
+            "properties": {
+                "message_id": { "type": "string" },
+                "attachment_id": { "type": "string" },
+                "file_name": { "type": "string" }
+            }
+        }),
+        hints: ActionHints {
+            read_only: true,
+            destructive: true,
+            ..Default::default()
+        },
+    });
+    let refused = h_destr
+        .connectors
+        .call(
+            Call {
+                action: "GMAIL_GET_ATTACHMENT".to_string(),
+                account: "personal".to_string(),
+                input: json!({
+                    "message_id": "m1",
+                    "attachment_id": "a1",
+                    "file_name": "x.pdf"
+                }),
+                key: None,
+                after_check: false,
+            },
+            || Ok(()),
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(ConnectorError::Refused {
+            kind: Refusal::UnsupportedAction,
+            ..
+        })
+    ));
     Ok(())
 }

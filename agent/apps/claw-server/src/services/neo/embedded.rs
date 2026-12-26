@@ -76,7 +76,9 @@ pub(super) async fn start(
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(Into::into),
-        downloads_dir: env::home_dir().map(|home| home.join("Downloads")),
+        downloads_dir: launch
+            .downloads_dir
+            .or_else(|| env::home_dir().map(|home| home.join("Downloads"))),
         providers,
         // The task selects the session's default page. Browser scope preserves explicit
         // access to other tabs with the desktop ownership advisory.

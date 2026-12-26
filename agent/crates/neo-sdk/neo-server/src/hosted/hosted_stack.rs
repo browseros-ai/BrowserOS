@@ -58,7 +58,7 @@ pub(super) struct HostedStack {
     pub(super) store: TraceStore,
     pub(super) pictures: ReplayPictures,
     holders: Option<Arc<HolderFeed>>,
-    settings: Settings,
+    pub(super) settings: Settings,
     pub(super) shutdown: CancellationToken,
     completions: Mutex<Vec<Completion>>,
     /// Off: the embedding has no host API to scrape and no startup environment to configure
