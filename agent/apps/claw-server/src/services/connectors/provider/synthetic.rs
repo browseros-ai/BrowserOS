@@ -27,6 +27,9 @@ use url::Url;
 
 pub const DEFAULT_PROJECT: &str = "proj_default";
 pub const DEFAULT_CONSENT_HOST: &str = "connect.composio.dev";
+/// RFC 2606 `.test` consent host used by interactive `CLAW_CONNECTORS_SYNTHETIC=1` mode so
+/// running the cockpit against the synthetic provider never contacts any external domain.
+pub const SYNTHETIC_INTERACTIVE_CONSENT_HOST: &str = "synthetic-consent.example.test";
 pub const DEFAULT_FILE_HOST: &str = "files.composio.test";
 const MAX_FILE_REDIRECTS: usize = 5;
 
@@ -160,6 +163,8 @@ struct StoredAccount {
     /// Optional address returned when an identity-read action runs for this account.
     confirmed_address: Option<String>,
     pending_transition: Option<SyntheticLinkOutcome>,
+    /// Interactive `CLAW_CONNECTORS_SYNTHETIC=1` countdown before a pending link transitions.
+    polls_until_transition: u8,
 }
 
 struct World {
@@ -188,6 +193,14 @@ struct World {
     run_outcomes: VecDeque<SyntheticOutcome>,
     /// Queued scripted link outcomes.
     link_outcomes: VecDeque<SyntheticLinkOutcome>,
+    /// Optional automatic link completion for interactive `CLAW_CONNECTORS_SYNTHETIC=1` mode:
+    /// number of `accounts()` polls before an unscripted pending link finishes with a synthetic
+    /// `*@example.test` address. Left `None` by `with_default_fixture()` so tests keep full
+    /// explicit control over link timing.
+    auto_finish_after_polls: Option<u8>,
+    /// Per-connector counter for synthetic interactive addresses (`personal@example.test`,
+    /// `work@example.test`, etc.).
+    auto_finish_counts: HashMap<String, usize>,
     /// Optional override for the next `link` redirect URL (tests non-https / foreign host).
     link_urls: VecDeque<Url>,
     /// Queued errors for `delete()`.
@@ -245,6 +258,8 @@ impl Synthetic {
                 action_outcomes: HashMap::new(),
                 run_outcomes: VecDeque::new(),
                 link_outcomes: VecDeque::new(),
+                auto_finish_after_polls: None,
+                auto_finish_counts: HashMap::new(),
                 link_urls: VecDeque::new(),
                 delete_outcomes: VecDeque::new(),
                 delete_gate: None,
@@ -294,6 +309,22 @@ impl Synthetic {
                 &default_file_url,
                 b"%PDF-1.4 synthetic-attachment\n".to_vec(),
             );
+        }
+        synthetic
+    }
+
+    /// Creates a synthetic world for interactive `CLAW_CONNECTORS_SYNTHETIC=1` sessions:
+    /// uses an RFC 2606 `.test` consent host (zero outbound network) and automatically
+    /// completes unscripted sign-in links after two `accounts()` polls so the cockpit shows
+    /// "Waiting for you to finish signing in" briefly before finishing with a confirmed
+    /// `*@example.test` address.
+    #[must_use]
+    pub fn with_interactive_fixture() -> Self {
+        let synthetic = Self::with_default_fixture();
+        {
+            let mut world = synthetic.lock_world();
+            world.consent_hosts = vec![SYNTHETIC_INTERACTIVE_CONSENT_HOST.to_string()];
+            world.auto_finish_after_polls = Some(2);
         }
         synthetic
     }
@@ -396,6 +427,7 @@ impl Synthetic {
             account,
             confirmed_address,
             pending_transition: None,
+            polls_until_transition: 0,
         });
     }
 
@@ -657,6 +689,12 @@ impl Provider for SyntheticProvider {
             if entry.project_id != project_id || entry.user_id != self.user_id {
                 continue;
             }
+            if entry.polls_until_transition > 0 {
+                entry.polls_until_transition -= 1;
+                if entry.polls_until_transition > 0 {
+                    continue;
+                }
+            }
             if let Some(transition) = entry.pending_transition.take() {
                 match transition {
                     SyntheticLinkOutcome::Finish {
@@ -718,27 +756,53 @@ impl Provider for SyntheticProvider {
             });
         }
         let pending_id = ProviderAccountId::generate();
-        let transition = world.link_outcomes.pop_front();
+        let connector_lc = connector.to_ascii_lowercase();
+        let (transition, polls_until_transition) = match world.link_outcomes.pop_front() {
+            Some(outcome) => (Some(outcome), 0),
+            None => match world.auto_finish_after_polls {
+                Some(polls) => {
+                    let count = world
+                        .auto_finish_counts
+                        .entry(connector_lc.clone())
+                        .or_insert(0);
+                    *count += 1;
+                    let addr = synthetic_interactive_address(&connector_lc, *count);
+                    (
+                        Some(SyntheticLinkOutcome::Finish {
+                            display: Some(addr.clone()),
+                            confirmed_address: Some(addr),
+                        }),
+                        polls,
+                    )
+                }
+                None => (None, 0),
+            },
+        };
         let redirect_url = match world.link_urls.pop_front() {
             Some(url) => url,
-            None => Url::parse(&format!(
-                "https://{DEFAULT_CONSENT_HOST}/link/{}",
-                Ulid::new()
-            ))
-            .map_err(|err| ProviderError::Unclear(err.to_string()))?,
+            None => {
+                let consent_host = world
+                    .consent_hosts
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or(DEFAULT_CONSENT_HOST);
+                Url::parse(&format!("https://{consent_host}/link/{}", Ulid::new()))
+                    .map_err(|err| ProviderError::Unclear(err.to_string()))?
+            }
         };
         world.accounts.push(StoredAccount {
             project_id,
             user_id: self.user_id.clone(),
             account: ProviderAccount {
                 id: pending_id.clone(),
-                connector: connector.to_ascii_lowercase(),
+                connector: connector_lc,
                 status: ProviderAccountStatus::Initiated,
                 disabled: false,
                 display: None,
             },
             confirmed_address: None,
             pending_transition: transition,
+            polls_until_transition,
         });
         world.latest_linked_id = Some(pending_id.clone());
         Ok(Link {
@@ -978,6 +1042,17 @@ async fn resolve_outcome(mut outcome: SyntheticOutcome) -> Result<Inert, Provide
                 outcome = *then;
             }
         }
+    }
+}
+
+fn synthetic_interactive_address(connector: &str, sequence: usize) -> String {
+    match (connector, sequence) {
+        ("gmail", 1) => "personal@example.test".to_string(),
+        ("gmail", 2) => "work@example.test".to_string(),
+        ("googlecalendar", 1) => "work@example.test".to_string(),
+        ("googlecalendar", 2) => "personal@example.test".to_string(),
+        ("slack", 1) => "work@example.test".to_string(),
+        _ => format!("{connector}-{sequence}@example.test"),
     }
 }
 

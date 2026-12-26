@@ -301,10 +301,240 @@ impl UploadFixture {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct LoadedBookingDoc {
+    pub(super) book_action: Option<String>,
+    pub(super) booking_ref: Option<String>,
+    pub(super) showtime: Option<String>,
+}
+
+/// Parses the local booking/order test HTML served by the axum booking site so
+/// Playwright `click`, `innerText`, and `getAttribute` reflect real HTTP responses.
+#[allow(dead_code)]
+pub(super) fn parse_booking_html(html: &str) -> LoadedBookingDoc {
+    let book_action = if html.contains(">Book</button>") {
+        extract_attr_after(html, "<form", "action=\"")
+    } else {
+        None
+    };
+    let booking_ref = extract_inner_text(html, "data-testid=\"booking-ref\"");
+    let showtime = extract_attr_after(html, "data-testid=\"showtime\"", "datetime=\"");
+    LoadedBookingDoc {
+        book_action,
+        booking_ref,
+        showtime,
+    }
+}
+
+fn extract_attr_after(html: &str, marker: &str, attr_prefix: &str) -> Option<String> {
+    let start = html.find(marker)?;
+    let tail = &html[start..];
+    let tag_end = tail.find('>')?;
+    let tag = &tail[..tag_end];
+    let attr_start = tag.find(attr_prefix)? + attr_prefix.len();
+    let rest = &tag[attr_start..];
+    let attr_end = rest.find('"')?;
+    Some(rest[..attr_end].to_owned())
+}
+
+fn extract_inner_text(html: &str, marker: &str) -> Option<String> {
+    let start = html.find(marker)?;
+    let tail = &html[start..];
+    let open_end = tail.find('>')? + 1;
+    let content = &tail[open_end..];
+    let close = content.find('<')?;
+    Some(content[..close].trim().to_owned())
+}
+
+/// Synthetic CDP responder wired to a real local HTTP booking & order server:
+/// `Page.navigate` fetches the real HTML page, clicking the `Book` button sends a real
+/// HTTP POST that increments the server's submit counter and loads the confirmation HTML,
+/// and `booking-ref` / `showtime` reads answer strictly from the fetched HTML.
+#[allow(dead_code)]
+pub(super) struct BookingFixture {
+    pub(super) origin: String,
+    pub(super) docs: std::collections::HashMap<i64, LoadedBookingDoc>,
+    pub(super) armed_book_tabs: std::collections::HashSet<i64>,
+    pub(super) moves: u64,
+}
+
+#[allow(dead_code)]
+impl BookingFixture {
+    pub(super) fn new(origin: impl Into<String>) -> Self {
+        Self {
+            origin: origin.into(),
+            docs: std::collections::HashMap::new(),
+            armed_book_tabs: std::collections::HashSet::new(),
+            moves: 0,
+        }
+    }
+
+    fn reply(
+        &mut self,
+        tab_id: Option<i64>,
+        method: &str,
+        params: &Value,
+        frame_id: &str,
+        tab_url: &str,
+    ) -> Option<Result<Value, String>> {
+        // Only answer booking/order pages on the configured local origin (never cockpit tabs).
+        if !tab_url.starts_with(self.origin.as_str()) {
+            return None;
+        }
+        match method {
+            "Page.getFrameTree" => Some(Ok(json!({
+                "frameTree": {
+                    "frame": {
+                        "id": frame_id,
+                        "loaderId": "loader-booking",
+                        "url": tab_url,
+                        "securityOrigin": self.origin,
+                        "mimeType": "text/html",
+                    }
+                }
+            }))),
+            "Page.getLayoutMetrics" => Some(Ok(json!({
+                "cssLayoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800 },
+                "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800, "scale": 1.0, "zoom": 1.0 },
+                "cssContentSize": { "x": 0, "y": 0, "width": 1280, "height": 800 },
+            }))),
+            "DOM.getContentQuads" => Some(Ok(json!({
+                "quads": [[10.0, 10.0, 90.0, 10.0, 90.0, 42.0, 10.0, 42.0]],
+            }))),
+            "Runtime.evaluate" if params["expression"] == "globalThis" => Some(Ok(json!({
+                "result": {
+                    "type": "object",
+                    "objectId": "world-global-booking",
+                }
+            }))),
+            "Input.dispatchMouseEvent" => {
+                if params["type"] == "mouseMoved" {
+                    self.moves += 1;
+                }
+                Some(Ok(json!({})))
+            }
+            "Runtime.callFunctionOn" => {
+                let first = &params["arguments"][0]["value"];
+                if let Some(frame_seq) = first.get("frameSeq").and_then(Value::as_u64) {
+                    let reply = json!({
+                        "kind": "described",
+                        "protocol": 53,
+                        "seq": frame_seq,
+                        "url": tab_url,
+                    });
+                    return Some(Ok(json!({
+                        "result": { "type": "string", "value": reply.to_string() }
+                    })));
+                }
+                let op = first["request"]["op"].as_str()?;
+                let doc = tab_id.and_then(|id| self.docs.get(&id));
+                match op {
+                    "describe" => {
+                        let reply = json!({
+                            "kind": "described",
+                            "protocol": 53,
+                            "seq": 0,
+                            "url": tab_url,
+                        });
+                        Some(Ok(json!({
+                            "result": { "type": "string", "value": reply.to_string() }
+                        })))
+                    }
+                    "moves" => Some(Ok(json!({
+                        "result": {
+                            "type": "string",
+                            "value": json!({ "kind": "moves", "moves": self.moves }).to_string()
+                        }
+                    }))),
+                    "act" => {
+                        let target = &first["request"]["target"];
+                        let is_pinned = target.get("pin").is_some();
+                        let target_str = target.to_string();
+                        let has_book = doc.and_then(|d| d.book_action.as_ref()).is_some();
+                        if !has_book || (!is_pinned && !target_str.contains("Book")) {
+                            return Some(Ok(json!({
+                                "result": {
+                                    "type": "string",
+                                    "value": json!({ "kind": "none" }).to_string()
+                                }
+                            })));
+                        }
+                        let rect = json!({ "x": 10.0, "y": 10.0, "width": 80.0, "height": 32.0 });
+                        let point = json!({ "x": 50.0, "y": 26.0 });
+                        let reply = if first["request"]["arm"].is_object() {
+                            if let Some(id) = tab_id {
+                                self.armed_book_tabs.insert(id);
+                            }
+                            json!({
+                                "kind": "armed",
+                                "rect": rect,
+                                "point": point,
+                                "token": first["request"]["arm"]["token"],
+                            })
+                        } else {
+                            json!({
+                                "kind": "measured",
+                                "pin": 1,
+                                "rect": rect,
+                                "point": point,
+                                "inView": true,
+                                "transformed": false,
+                            })
+                        };
+                        Some(Ok(json!({
+                            "result": { "type": "string", "value": reply.to_string() }
+                        })))
+                    }
+                    "verdict" | "disarm" => Some(Ok(json!({
+                        "result": {
+                            "type": "string",
+                            "value": json!({ "kind": "verdict", "hit": "done" }).to_string()
+                        }
+                    }))),
+                    "pinned" => Some(Ok(json!({
+                        "result": {
+                            "type": "object",
+                            "subtype": "node",
+                            "objectId": "book-button-node-1",
+                        }
+                    }))),
+                    "read" => {
+                        let target_str = first["request"]["target"].to_string();
+                        let read_kind = first["request"]["read"]["kind"].as_str();
+                        let value = match read_kind {
+                            Some("innerText") if target_str.contains("booking-ref") => {
+                                doc.and_then(|d| d.booking_ref.as_deref())
+                            }
+                            Some("attribute")
+                                if first["request"]["read"]["name"] == "datetime"
+                                    && target_str.contains("showtime") =>
+                            {
+                                doc.and_then(|d| d.showtime.as_deref())
+                            }
+                            _ => None,
+                        };
+                        let reply = match value {
+                            Some(text) => json!({ "kind": "read", "value": text }),
+                            None => json!({ "kind": "none" }),
+                        };
+                        Some(Ok(json!({
+                            "result": { "type": "string", "value": reply.to_string() }
+                        })))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct World {
     pub(super) saved: Option<SavedFixture>,
     pub(super) screenshot: Option<ScreenshotFixture>,
     pub(super) upload: Option<UploadFixture>,
+    pub(super) booking: Option<BookingFixture>,
     pub(super) evaluation: Option<(String, String)>,
     pub(super) console_history: Vec<Value>,
     profiles: Vec<SyntheticProfile>,
@@ -338,6 +568,7 @@ impl World {
             saved: None,
             screenshot: None,
             upload: None,
+            booking: None,
             evaluation: None,
             console_history: Vec::new(),
             profiles,
@@ -485,6 +716,18 @@ impl World {
                 .unwrap_or_else(|| ("frame-main".to_owned(), "about:blank".to_owned()));
             if let Some(fixture) = &mut self.upload
                 && let Some(reply) = fixture.reply(method, params, &frame_id, &tab_url)
+            {
+                return reply.map(|value| (value, Vec::new()));
+            }
+        }
+        if self.booking.is_some() {
+            let tab_id = session_id.and_then(|sid| self.session_tabs.get(sid).copied());
+            let (frame_id, tab_url) = tab_id
+                .and_then(|id| self.tabs.iter().find(|tab| tab.tab_id == id))
+                .map(|tab| (tab.target_id.clone(), tab.url.clone()))
+                .unwrap_or_else(|| ("frame-main".to_owned(), "about:blank".to_owned()));
+            if let Some(fixture) = &mut self.booking
+                && let Some(reply) = fixture.reply(tab_id, method, params, &frame_id, &tab_url)
             {
                 return reply.map(|value| (value, Vec::new()));
             }
@@ -1571,6 +1814,58 @@ async fn serve_ws(socket: WebSocket, world: Arc<Mutex<World>>, events: broadcast
         let method = request["method"].as_str().unwrap_or_default().to_owned();
         let session_id = request["sessionId"].as_str().map(str::to_owned);
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        // When `BookingFixture` is active, resolve real HTTP GET/POST calls against the local
+        // booking server outside the mutex lock before answering the CDP message.
+        let booking_http_action: Option<(i64, bool, String)> = {
+            let mut guard = world.lock().unwrap_or_else(|poison| poison.into_inner());
+            let tab_id = session_id
+                .as_deref()
+                .and_then(|sid| guard.session_tabs.get(sid).copied());
+            match (tab_id, guard.booking.as_mut()) {
+                (Some(tab_id), Some(booking)) if method == "Page.navigate" => {
+                    let url = params["url"].as_str().unwrap_or_default();
+                    if url.starts_with(booking.origin.as_str()) {
+                        booking.armed_book_tabs.remove(&tab_id);
+                        Some((tab_id, false, url.to_owned()))
+                    } else {
+                        None
+                    }
+                }
+                (Some(tab_id), Some(booking))
+                    if method == "Input.dispatchMouseEvent"
+                        && params["type"] == "mouseReleased" =>
+                {
+                    if booking.armed_book_tabs.remove(&tab_id) {
+                        booking
+                            .docs
+                            .get(&tab_id)
+                            .and_then(|doc| doc.book_action.as_ref())
+                            .map(|action| (tab_id, true, format!("{}{action}", booking.origin)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((tab_id, is_post, url)) = booking_http_action {
+            let client = reqwest::Client::new();
+            let req = if is_post {
+                client.post(&url)
+            } else {
+                client.get(&url)
+            };
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(html) = resp.text().await
+            {
+                let doc = parse_booking_html(&html);
+                let mut guard = world.lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Some(booking) = guard.booking.as_mut() {
+                    booking.docs.insert(tab_id, doc);
+                }
+            }
+        }
         let (delay, hold, outcome) = {
             let mut guard = world.lock().unwrap_or_else(|poison| poison.into_inner());
             // Chromium replays stored console events on the requesting session before

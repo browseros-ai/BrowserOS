@@ -154,7 +154,7 @@ pub const SYNTHETIC_DEFAULT_KEY: &str = "synthetic";
 #[must_use]
 pub fn default_provider_factory(synthetic_enabled: bool) -> ProviderFactory {
     if cfg!(debug_assertions) && synthetic_enabled {
-        let world = synthetic::Synthetic::with_default_fixture();
+        let world = synthetic::Synthetic::with_interactive_fixture();
         return world.factory();
     }
     match composio::ComposioConfig::production() {

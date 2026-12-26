@@ -375,4 +375,62 @@ describe('how a connector step is shown', () => {
     ])
     expect(hiddenCount).toBe(1)
   })
+
+  it('renders a full mixed-flow run naming personal and work per Design section 11', () => {
+    const run: ToolDispatchRow = {
+      ...row({ sdkRunId: 'run-mixed-14', taskName: 'movie night' }),
+      toolName: 'run',
+      dispatchKey: 'run-mixed-14',
+    }
+    const child = (meta: Record<string, unknown>): ToolDispatchRow => ({
+      ...row(meta),
+      parentDispatchId: 'run-mixed-14',
+    })
+    const dispatches: ToolDispatchRow[] = [
+      run,
+      child({ method: 'neo.searchConnectors', status: 'done', durationMs: 12 }),
+      child({ ...ASK, status: 'waiting', durationMs: 80 }),
+      child({ ...ASK, status: 'connected', durationMs: 25 }),
+      child({
+        method: 'neo.callConnector',
+        ...GMAIL,
+        status: 'done',
+        durationMs: 30,
+      }),
+      child({
+        method: 'neo.callConnector',
+        connector: 'gmail',
+        connectorName: 'Gmail',
+        action: 'GMAIL_GET_ATTACHMENT',
+        actionTitle: 'Get attachment',
+        label: 'personal',
+        class: 'read',
+        status: 'done',
+        durationMs: 45,
+      }),
+      child({
+        method: 'neo.callConnector',
+        ...CALENDAR,
+        status: 'done',
+        durationMs: 55,
+      }),
+      child({
+        method: 'neo.callConnector',
+        ...CALENDAR,
+        status: 'already_done',
+        durationMs: 4,
+      }),
+    ]
+    const { steps, hiddenCount } = describeSteps(dispatches)
+    expect(hiddenCount).toBe(1)
+    expect(steps.map((step) => step.sentence)).toEqual([
+      'Looked up app actions',
+      'Asked you to connect Google Calendar as work',
+      'Connected Google Calendar as work',
+      'Read Gmail as personal',
+      'Read Gmail as personal',
+      'Changed Google Calendar as work: Create event',
+      'Already done in Google Calendar as work',
+    ])
+  })
 })

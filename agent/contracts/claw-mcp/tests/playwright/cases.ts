@@ -42,6 +42,7 @@ import { runParityCases } from '../cases-write-parity'
 import { backgroundCases } from './cases-background'
 import { browserCases } from './cases-browser'
 import { browserTakeover } from './cases-browser-takeover'
+import { connectorCases } from './cases-connectors'
 import { coverageCases } from './cases-coverage'
 import { desktopCases } from './cases-desktop'
 import { embeddedCases } from './cases-embedded'
@@ -61,6 +62,7 @@ export const contractCases: ContractCase[] = [
   ...browserCases,
   ...transportCases,
   ...helpCases,
+  ...connectorCases,
   ...journalCases,
   ...skillCases,
   ...resaveCases,
