@@ -164,6 +164,8 @@ many in `openedTabsNoted`, and `openedTabsTruncated` is `true` when more opened 
 Then the list is not every tab the owner opened, so treat any tab it does not list as unknown
 (for example, mark every tab no task holds): unknown never reads as absent.
 
+## SDK checks
+
 From `agent`, run the existing SDK gate with private build state:
 
 ```sh
@@ -205,9 +207,40 @@ commands, logs, and per-suite outcomes. CI reports its measured compile cost in 
 A failed row, launcher failure, timeout, empty selection, or precondition return fails the
 command. An early `Ok(())` return is reported separately, not as an exercised pass.
 
-The separate `Neo SDK live / linux-x64` GitHub check runs the same command for SDK
-pull requests. It installs the checksum-pinned browser and the SDK image's fonts,
-and uploads the report and browser cleanup receipts. `check.sh` remains browser-free.
+`Neo SDK live / linux-x64` runs this command on matching pushes to `main` and on demand.
+It installs the checksum-pinned browser and the SDK image's fonts, checks the running
+browser version and uploads the report and cleanup receipts as `neo-sdk-live-report-<attempt>`.
+`check.sh` remains browser-free.
+
+### Validate a trusted branch
+
+Neither live nor the [Playwright spec suite](neo-playwright-tests/README.md#ci) runs
+automatically on a pull request. Both run on `main` for changes under `agent/crates/`,
+the workspace Cargo manifest or lockfile, `agent/package.json`, the browser launchers
+or their respective workflow files. A change confined to `neo-captcha/testbed/` triggers
+live and skips spec. Fork authors can use the Linux command above and the
+[local spec commands](neo-playwright-tests/README.md#running).
+
+Before merging a risky change, maintainers can run either workflow on a trusted branch
+already pushed to `browseros-ai/BrowserOS`. From a clean checkout of that branch, use
+the GitHub CLI with write access to the repository. Set `workflow=neo-spec.yml` for
+the corpus.
+
+```sh
+branch=$(git branch --show-current)
+workflow=neo-sdk-live.yml
+gh workflow run "$workflow" --repo browseros-ai/BrowserOS --ref "$branch"
+gh run list --repo browseros-ai/BrowserOS --workflow "$workflow" --event workflow_dispatch \
+  --branch "$branch" --commit "$(git rev-parse HEAD)" --json createdAt,headSha,status,conclusion,url
+```
+
+Check the new run's `headSha` against the intended commit. A dispatch tests the selected
+remote ref as it stood at dispatch time. It never merges in `main`. To test with current
+`main`, update and push the trusted branch first. Dispatch again after further changes.
+After merge, look for a `push` run at the actual `main` SHA, which can differ from the
+branch SHA.
+
+## Release and protocol identities
 
 Release and protocol identities remain `claw-sdk`, `browseros-claw-sdk`, the existing version
 marker, MCP name and `CLAW_*` environment variables. The package rename changes tracing

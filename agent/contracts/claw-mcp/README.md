@@ -16,7 +16,9 @@ bun run test:claw-mcp-contract
 bun run test:claw-mcp-smoke
 ```
 
-Pull-request CI runs the desktop suite whenever the MCP contracts are selected.
+The Tests workflow defers `claw-mcp` on pull requests. It runs the desktop suite
+on pushes to `main` that change `agent/**` or `.github/workflows/test.yml`, and
+on [manual runs](../../../CONTRIBUTING.md#validate-risky-changes-before-merge).
 Cases named `parity:` check delayed and rejected writes against the synthetic
 shop's cart, order list and write requests.
 

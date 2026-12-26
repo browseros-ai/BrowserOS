@@ -73,6 +73,81 @@ I have read the CLA Document and I hereby sign the CLA
 
 The bot records it once and will not ask again.
 
+## CI on pull requests and main
+
+A PR changing only `browser/BROWSEROS_VERSION` runs Build System Tests (including Windows Git bootstrap), Public source and the CLA workflow. It doesn't trigger Tests. Title validation runs on open and edit.
+
+| Change | PR into `main` | Matching push to `main` |
+|---|---|---|
+| `agent/**` | Code Quality and affected [Tests](.github/workflows/test.yml) for JavaScript, build, release, Rust formatting and Clippy | All four deferred suites below |
+| Claw server, `agent/crates/**` or workspace Cargo files | No Windows server smoke test | [Claw server on Windows](.github/workflows/claw-server-windows.yml) builds and smoke-tests the server |
+| SDK image inputs, including crates | [Neo SDK image](.github/workflows/neo-sdk-image.yml) preflight and script tests only | Native image builds, acceptance tests and slimviewer encoder checks on both amd64 and arm64 |
+| Crates or browser test tools | No live or spec run | [Neo SDK live suites](.github/workflows/neo-sdk-live.yml) and [Neo spec suite](.github/workflows/neo-spec.yml) |
+
+An SDK crate change normally matches all four rows. Image and spec exclude the CAPTCHA testbed. See each workflow for exact path filters.
+
+A green **Tests / gate** means discovery succeeded and every selected suite passed. Check the run summary, as discovery may select zero fast suites. PRs defer `claw-server`, `claw-sdk-quality`, `claw-mcp` and `sdk-desktop-fixtures`. Edits to `test.yml` also run all four on `main`.
+
+### What can hold up a merge?
+
+The base branch's rules determine which checks GitHub requires. The path-specific Tests gate and an app review like Graphify can both be optional. A merge client may still wait for every check. If the branch requires resolved conversations, address and resolve open threads, including those from apps.
+
+For a PR into `main`, replace the example number and inspect the current requirements with GitHub CLI.
+
+```bash
+repo=browseros-ai/BrowserOS
+pr=4132
+gh pr checks "$pr" -R "$repo" --required
+gh api "repos/$repo/branches/main" --jq .protection.required_status_checks
+gh api "repos/$repo/rules/branches/main" --paginate
+```
+
+`no required checks reported` (exit 1) means none of the reported checks are required. Check classic protection and active rulesets for requirements that haven't reported yet. An empty list covers just that source. Query errors or limited access leave requirements unknown.
+
+### Time a PR update
+
+We aim for **under 300 seconds** from the earliest PR run's `createdAt` to the last repository job's `completedAt` or final commit status, whichever comes later. Include queue time, dependencies, gate and summary. Track app waits and retries separately. Use the same `repo` and `pr` as above and match results to one head SHA.
+
+```bash
+head=$(gh pr view "$pr" -R "$repo" --json headRefOid --jq .headRefOid) &&
+  gh run list -R "$repo" --commit "$head" --event pull_request --json createdAt,workflowName,databaseId
+gh pr view "$pr" -R "$repo" --json headRefOid,statusCheckRollup
+```
+
+### Validate risky changes before merge
+
+For forks, [set up the agent](agent/CONTRIBUTING.md#setup) and run the relevant checks from `agent/`. For MCP, [set `BROWSEROS_BINARY`](agent/contracts/claw-mcp/README.md#run-the-tests) before `bun run test:claw-mcp-contract`. The suite skips when the variable is unset. For Rust or spec changes, run `cargo test --workspace --locked` or [`bun run test:neo-spec --ci`](agent/crates/neo-sdk/neo-playwright-tests/README.md#ci). Share results on the PR.
+
+Authorized maintainers can choose the relevant command below. Replace the example branch with a **trusted branch in this repository**. Never dispatch untrusted fork code. A manual `test.yml` run covers every suite. Image validation keeps the defaults (`publish=false`, empty `confirm`).
+
+```bash
+repo=browseros-ai/BrowserOS
+branch=your-trusted-branch
+gh workflow run test.yml -R "$repo" --ref "$branch"                  # MCP or Rust
+gh workflow run claw-server-windows.yml -R "$repo" --ref "$branch"   # Windows
+gh workflow run neo-sdk-live.yml -R "$repo" --ref "$branch"          # Live SDK
+gh workflow run neo-spec.yml -R "$repo" --ref "$branch"              # Spec expectations
+gh workflow run neo-sdk-image.yml -R "$repo" --ref "$branch" -f publish=false
+```
+
+A dispatch tests the branch tip without merging in `main`. Take `RUN_ID` from the Actions run URL. Verify that `gh run view RUN_ID -R "$repo" --json headSha` matches the PR's current `headRefOid`. Revalidate if the head changes. A manual check on that SHA can delay clients that wait for all checks.
+
+### Verify the squash merge
+
+The merging maintainer checks the **squash commit** on `main`. Replace the PR number, then use the matching run's `databaseId` for `RUN_ID`.
+
+```bash
+repo=browseros-ai/BrowserOS
+pr=4116
+sha=$(gh pr view "$pr" -R "$repo" --json mergeCommit --jq '.mergeCommit.oid // empty') &&
+  test -n "$sha" &&
+  gh run list -R "$repo" --branch main --event push --commit "$sha" --json workflowName,databaseId,status,conclusion
+gh run view RUN_ID -R "$repo" --log-failed
+gh run download RUN_ID -R "$repo" --dir artifacts-RUN_ID
+```
+
+Verify each expected job ran. Missing or cancelled runs leave coverage unknown. Check path filters and the push event, report the gap and arrange trusted validation at that SHA. On failure, link the logs and available artifacts on the PR and follow through to a fix or revert.
+
 ## Other ways to help
 
 You do not need to write code to be useful here.

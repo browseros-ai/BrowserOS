@@ -3,8 +3,8 @@ name: Turbo Cache Warm
 # Populates the Turbo and Rust caches on `main` so PR branches inherit warm
 # cache. GitHub Actions caches restore only from the same branch or the
 # base/default branch, so without a run on `main` every PR would start cold.
-# Neither the Tests nor Code Quality workflows run on `main`, so this is that
-# run.
+# Tests restores the shared Rust cache on main. Only warm-rust saves it there
+# so a partial build cannot claim the key before the full workspace is warm.
 on:
   push:
     branches: [main]

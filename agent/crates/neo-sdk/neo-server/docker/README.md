@@ -64,14 +64,31 @@ that kept tabs remain open. After release it checks that tabs stay open for a fr
 and polls for their eventual closure. These deadlines allow delayed sweeps while still failing
 when cleanup never happens.
 An image for another architecture than the Docker engine's gets the `identity` and `slimviewer-assets`
-checks. CI runs both scripts natively on amd64 and arm64
-(`.github/workflows/neo-sdk-image.yml`) on every pull request and push that changes the image's inputs,
-with the supervisor's and the scripts' own tests; the accept logs and `provenance.json` are its artifacts.
+checks.
+
+### Validate in CI
+
+On pull requests, `neo-sdk-image.yml` runs only preflight, the supervisor and script tests, and Ruff.
+It checks changes to image inputs (including viewer and Docker files) and the workflow itself.
+Changes confined to the CAPTCHA testbed are excluded.
+
+Matching pushes to `main` and `feat/claw-sdk` also run `build.sh` and `accept.sh` natively on
+amd64 and arm64. Each job uploads its logs and `provenance.json`. Pushes to `main` also lint and
+test the slimviewer encoder configurations on both architectures.
+
+To run all of these checks before merging, dispatch the workflow on a trusted repository branch.
+Replace `main` with the branch to validate.
+
+```sh
+gh workflow run neo-sdk-image.yml --ref main -f publish=false
+```
+
+Check the run's commit SHA in Actions. The dispatch tests the selected branch tip without
+merging it with `main`. Pushes and validation dispatches build keyless images and never publish.
 
 ## Publish
 
 Only `neo-sdk-image.yml` publishes this image, and only to `ghcr.io/browseros-ai/neo-sdk`.
-Pull requests and pushes, including pushes to `main`, build and test keyless images without publishing.
 When you run the workflow manually from `main` with publishing enabled, it pushes the two images
 that passed `accept.sh` without rebuilding them.
 
@@ -106,7 +123,7 @@ viewer and a trace UI over the host API, and `dev.sh run` to send scripts. `smok
 | `CLAW_HOST_TCP` | unset | Development only: also serves the host API on this TCP address, token only. |
 | `NEO_MCP_REMOTE` | `false` | `false`: the browser's MCP ports refuse every peer but loopback. `true` is needed to publish 9010, and admits every peer that can route to the container. |
 | `NEO_SLIMVIEWER` | `true` | Starts the phone viewer when installed. Set to `0` to disable it. |
-| `BROWSEROS_CAPSOLVER_API_KEY_FILE`, `BROWSEROS_2CAPTCHA_API_KEY_FILE` | `/home/neo/.config/browseros/captcha/capsolver-api-key`, `…/2captcha-api-key` | CAPTCHA provider keys, read if the files exist. The published image carries both; a local or pull request build none ([CAPTCHA keys](#captcha-keys)). |
+| `BROWSEROS_CAPSOLVER_API_KEY_FILE`, `BROWSEROS_2CAPTCHA_API_KEY_FILE` | `/home/neo/.config/browseros/captcha/capsolver-api-key`, `…/2captcha-api-key` | CAPTCHA provider keys, read if the files exist. The published image carries both. CI validation builds carry neither ([CAPTCHA keys](#captcha-keys)). |
 | `NEO_SCREEN` | `1600x1000` | Initial Xvnc screen size in pixels (`WIDTHxHEIGHT`). |
 | `NEO_SANDBOX` | `false` | The browser starts with `--no-sandbox`. Setting this to `true` omits that flag and requires the [host to allow user namespaces](#the-host-must). |
 | `NEO_SOFTWARE_GRAPHICS` | `true` | Adds `--ignore-gpu-blocklist` for WebGL on llvmpipe and `--disable-gpu-compositing` for software compositing. Set to `false` to leave both flags out. |
@@ -304,14 +321,14 @@ detects the page's CAPTCHA, tries its free paths first, and then has a paid prov
 (CapSolver, then 2Captcha), at most `BROWSEROS_CAPTCHA_PAID_TASK_LIMIT` paid tasks (100) per server
 start. No file door a script has reads or overwrites a key file, even with `/` listed.
 
-`neo.solveCaptcha` is offered to scripts once a key file is readable by Neo's uid when Neo starts;
-without one, the method is unlisted and the server logs `neo.solveCaptcha is off`. Each variable says,
-per provider:
+`neo.solveCaptcha` is offered to scripts once a key file is readable by Neo's uid when Neo starts.
+Without one, the method is unlisted and the server logs `neo.solveCaptcha is off`. Each provider's
+variable controls which key Neo reads.
 
-- **unset**: the image's own key (none in a local or pull request build);
-- **empty** (`-e BROWSEROS_CAPSOLVER_API_KEY_FILE=`): that provider is off, whatever the image carries;
-  both empty turn solving off;
-- **a path**: the host's own key file, in place of the image's.
+- **Unset** uses the image's own key (absent in CI validation and default local builds).
+- **Empty** (`-e BROWSEROS_CAPSOLVER_API_KEY_FILE=`) disables that provider, whatever the image carries.
+  Set both variables to empty to turn solving off.
+- **A path** selects the host's own key file in place of the image's.
 
 When you point a provider at another server (`BROWSEROS_CAPSOLVER_API_URL`, `BROWSEROS_2CAPTCHA_API_URL`),
 pass your own key file or an empty variable for it too: otherwise the image's key goes to that server.
