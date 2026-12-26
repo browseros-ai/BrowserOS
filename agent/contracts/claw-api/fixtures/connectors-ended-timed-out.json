@@ -1,0 +1,25 @@
+{
+  "setup": "ready",
+  "keySource": "page",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "summary": "Check availability and manage events.",
+      "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
+      "category": "Calendar",
+      "addAccount": "allowed",
+      "accounts": []
+    }
+  ],
+  "request": null,
+  "ended": {
+    "id": "req_ended_timed_out",
+    "connector": "googlecalendar",
+    "label": "work",
+    "askedBy": "Claude Code",
+    "status": "timed_out"
+  }
+}

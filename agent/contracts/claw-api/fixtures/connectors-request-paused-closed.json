@@ -1,0 +1,29 @@
+{
+  "setup": "ready",
+  "keySource": "page",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "summary": "Check availability and manage events.",
+      "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
+      "category": "Calendar",
+      "addAccount": "allowed",
+      "accounts": []
+    }
+  ],
+  "request": {
+    "id": "req_paused_closed_1",
+    "connector": "googlecalendar",
+    "label": "work",
+    "access": "read_and_change",
+    "askedBy": "Claude Code",
+    "reason": "Block the showtime on your work calendar",
+    "askedAt": "2026-12-26T09:01:00Z",
+    "status": "asked",
+    "pausedBy": "sign_in_closed"
+  },
+  "ended": null
+}
