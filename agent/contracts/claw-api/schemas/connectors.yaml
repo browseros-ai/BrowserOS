@@ -1,0 +1,426 @@
+ConnectorsSetupState:
+  type: string
+  enum: [ready, not_set_up, key_rejected, unreachable]
+  description: >-
+    Whether connectors are ready on this computer. not_set_up: no provider key is saved.
+    key_rejected: the saved key was rejected by the provider. unreachable: the provider
+    could not be reached when building the overview.
+ConnectorsKeySource:
+  type: string
+  enum: [page, environment, none]
+  description: >-
+    Where the active provider project key comes from. page: saved from the Connectors page.
+    environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
+ConnectorAccess:
+  type: string
+  enum: [read, read_and_change]
+  description: >-
+    What agents may do with an account. read: reviewed read actions only.
+    read_and_change: reads and changes.
+ConnectorAccountStatus:
+  type: string
+  enum: [connected, expired, removing]
+  description: >-
+    Current sign-in state of a local account. connected: usable by agents. expired: needs
+    reconnecting. removing: disconnect is in progress and agents cannot use it.
+ConnectorAddAccountPolicy:
+  type: string
+  enum: [allowed, limit_reached, plan_required]
+  description: >-
+    Whether another account can be added for this connector. limit_reached: at accountLimit.
+    plan_required: extra accounts need the Ultrafast plan.
+ConnectorRequestStatus:
+  type: string
+  enum: [asked, authorizing, confirm_identity]
+  description: >-
+    Phase of an open connect request. asked: waiting for the person to press Continue.
+    authorizing: sign-in page is open in a reserved tab. confirm_identity: a reconnect
+    finished and awaits the person confirming which account it is and its access.
+ConnectorRequestPauseReason:
+  type: string
+  enum: [sign_in_closed, no_window]
+  description: >-
+    Why an authorizing request returned to asked. sign_in_closed: the sign-in tab was
+    closed before finishing. no_window: no normal browser window remained in the starting
+    profile.
+ConnectorIdentityQuestion:
+  type: string
+  enum: [different_account, same_account]
+  description: >-
+    Question shown in confirm_identity after a reconnect. different_account: the app
+    confirmed a different address than before. same_account: either the old or new address
+    could not be confirmed.
+ConnectorEndedRequestStatus:
+  type: string
+  enum: [cancelled, timed_out, failed]
+  description: >-
+    How the last connect request ended without connecting. cancelled: Not now or Cancel in
+    Neo. timed_out: a request clock or provider link expired. failed: the sign-in did not
+    finish (no cause is carried).
+ConnectorErrorCode:
+  type: string
+  enum:
+    - label_taken
+    - request_open
+    - limit_reached
+    - invalid_label
+    - not_entitled
+    - not_set_up
+    - key_rejected
+    - different_project
+    - provider_unreachable
+  description: Machine-readable error codes returned by connector routes in ApiError.code.
+ConnectorAccountAddress:
+  type: object
+  additionalProperties: false
+  required: [confirmed]
+  description: >-
+    Address snapshot shown during confirm_identity for the previous or newly signed-in
+    account.
+  properties:
+    address:
+      type: string
+      minLength: 1
+      description: Address when known; absent when unavailable.
+    confirmed:
+      type: boolean
+      description: True only when the address was read directly from the app itself.
+ConnectorAccount:
+  type: object
+  additionalProperties: false
+  required: [id, label, addressConfirmed, status, access, connectedAt]
+  description: >-
+    One connected, expired, or removing account for a connector. Carries only the local
+    opaque account id, never a provider account id.
+  properties:
+    id:
+      type: string
+      minLength: 1
+      description: Local opaque account id; survives rename and same-account reconnect.
+    label:
+      type: string
+      minLength: 1
+      maxLength: 24
+      pattern: '^[a-z][a-z0-9-]{0,23}$'
+      description: Person-chosen short name unique per connector among active accounts.
+    address:
+      type: string
+      minLength: 1
+      description: Account address when known; absent when unavailable.
+    addressConfirmed:
+      type: boolean
+      description: >-
+        True when the address was read from the app itself; false when unconfirmed from the
+        provider display string or unavailable.
+    status:
+      $ref: '#/ConnectorAccountStatus'
+    access:
+      $ref: '#/ConnectorAccess'
+    connectedAt:
+      type: string
+      minLength: 1
+      description: When the account was connected, as an ISO 8601 UTC timestamp.
+Connector:
+  type: object
+  additionalProperties: false
+  required: [id, name, summary, addAccount, accounts]
+  description: One app that can be connected, together with its local accounts.
+  properties:
+    id:
+      type: string
+      minLength: 1
+      description: Stable connector slug, such as "gmail" or "googlecalendar".
+    name:
+      type: string
+      minLength: 1
+      description: Display name for the app, such as "Gmail".
+    summary:
+      type: string
+      description: Short one-line description of what the connector does.
+    logoUrl:
+      type: string
+      format: uri
+      description: Optional app icon URL for the connector row.
+    category:
+      type: string
+      description: Optional category label, such as "Email" or "Calendar".
+    addAccount:
+      $ref: '#/ConnectorAddAccountPolicy'
+    accounts:
+      type: array
+      items:
+        $ref: '#/ConnectorAccount'
+ConnectorConnectRequest:
+  type: object
+  additionalProperties: false
+  required: [id, connector, label, askedAt, status]
+  description: >-
+    The single open connect or reconnect request waiting on the person. Never carries a
+    consent link or provider account id.
+  properties:
+    id:
+      type: string
+      minLength: 1
+      description: Local opaque connect request id.
+    connector:
+      type: string
+      minLength: 1
+      description: Target connector slug.
+    label:
+      type: string
+      minLength: 1
+      maxLength: 24
+      pattern: '^[a-z][a-z0-9-]{0,23}$'
+      description: Target account label.
+    accountId:
+      type: string
+      minLength: 1
+      description: Local account id being reconnected; absent for a new account.
+    access:
+      $ref: '#/ConnectorAccess'
+    askedBy:
+      type: string
+      minLength: 1
+      description: Name of the agent that raised the request; absent when started by the person.
+    reason:
+      type: string
+      minLength: 1
+      description: Short reason provided by the agent when asking to connect.
+    askedAt:
+      type: string
+      minLength: 1
+      description: When the request was opened, as an ISO 8601 UTC timestamp.
+    status:
+      $ref: '#/ConnectorRequestStatus'
+    pausedBy:
+      $ref: '#/ConnectorRequestPauseReason'
+    question:
+      $ref: '#/ConnectorIdentityQuestion'
+    previous:
+      $ref: '#/ConnectorAccountAddress'
+    signedIn:
+      $ref: '#/ConnectorAccountAddress'
+    firstConnectedAt:
+      type: string
+      minLength: 1
+      description: >-
+        When the account being reconnected was originally connected, as an ISO 8601 UTC
+        timestamp. Present in confirm_identity.
+    recentChanges:
+      type: integer
+      format: int32
+      minimum: 0
+      description: >-
+        Number of connector changes recorded for this account in the last 24 hours. Present
+        in confirm_identity when known; informs wording only.
+ConnectorEndedRequest:
+  type: object
+  additionalProperties: false
+  required: [id, connector, label, status]
+  description: >-
+    Last connect request that ended without connecting, kept for ten minutes so the person
+    can continue or dismiss it. Carries no failure cause.
+  properties:
+    id:
+      type: string
+      minLength: 1
+      description: Local opaque connect request id.
+    connector:
+      type: string
+      minLength: 1
+      description: Target connector slug.
+    label:
+      type: string
+      minLength: 1
+      maxLength: 24
+      pattern: '^[a-z][a-z0-9-]{0,23}$'
+      description: Target account label.
+    askedBy:
+      type: string
+      minLength: 1
+      description: Name of the agent that asked; absent when started by the person.
+    status:
+      $ref: '#/ConnectorEndedRequestStatus'
+ConnectorsOverview:
+  type: object
+  additionalProperties: false
+  required:
+    - setup
+    - keySource
+    - providerName
+    - accountLimit
+    - connectors
+    - request
+    - ended
+  description: >-
+    Canonical state rendered by the Connectors page and returned by every connector route.
+    Never carries the provider key, a consent link, or a provider account id.
+  properties:
+    setup:
+      $ref: '#/ConnectorsSetupState'
+    keySource:
+      $ref: '#/ConnectorsKeySource'
+    providerName:
+      type: string
+      minLength: 1
+      description: Display name of the configured provider, such as "Composio".
+    accountLimit:
+      type: integer
+      format: int32
+      minimum: 1
+      description: Maximum active accounts allowed per connector.
+    connectors:
+      type: array
+      description: >-
+        Without query: connectors with accounts first, then featured connectors. With query:
+        matching catalog connectors.
+      items:
+        $ref: '#/Connector'
+    request:
+      allOf:
+        - $ref: '#/ConnectorConnectRequest'
+      nullable: true
+      description: The currently open connect request, or null when none is open.
+    ended:
+      allOf:
+        - $ref: '#/ConnectorEndedRequest'
+      nullable: true
+      description: >-
+        The most recent request that ended without connecting (remembered for ten minutes),
+        or null.
+SaveConnectorsSetupRequest:
+  type: object
+  additionalProperties: false
+  required: [key]
+  description: Save or replace the provider project key from the Connectors page.
+  properties:
+    key:
+      type: string
+      minLength: 1
+      maxLength: 256
+      description: >-
+        The provider project key. Write only. Verified with the provider, stored in an
+        owner-only file, and never returned, logged or audited.
+    replaceProject:
+      type: boolean
+      description: >-
+        Set to true only after the person confirms replacing the key with one belonging to a
+        different provider project.
+StartConnectorAccountRequest:
+  type: object
+  additionalProperties: false
+  required: [connector, label, access, tabId]
+  description: Start connecting a new account from the Connectors page.
+  properties:
+    connector:
+      type: string
+      minLength: 1
+      description: Target connector slug.
+    label:
+      type: string
+      minLength: 1
+      maxLength: 24
+      pattern: '^[a-z][a-z0-9-]{0,23}$'
+      description: Person-chosen label unique per connector among active accounts.
+    access:
+      $ref: '#/ConnectorAccess'
+    tabId:
+      type: integer
+      format: int64
+      minimum: 1
+      description: The cockpit page's own browser tab id so sign-in opens in this window.
+ReconnectConnectorAccountRequest:
+  type: object
+  additionalProperties: false
+  required: [accountId, access, tabId]
+  description: Start reconnecting an existing local account from the Connectors page.
+  properties:
+    accountId:
+      type: string
+      minLength: 1
+      description: Local opaque id of the account to reconnect.
+    access:
+      $ref: '#/ConnectorAccess'
+    tabId:
+      type: integer
+      format: int64
+      minimum: 1
+      description: The cockpit page's own browser tab id so sign-in opens in this window.
+CreateConnectorRequest:
+  description: >-
+    Start either a new account connection ({ connector, label, access, tabId }) or a
+    reconnect of an existing account ({ accountId, access, tabId }).
+  oneOf:
+    - $ref: '#/StartConnectorAccountRequest'
+    - $ref: '#/ReconnectConnectorAccountRequest'
+ContinueConnectorRequest:
+  type: object
+  additionalProperties: false
+  required: [access, tabId]
+  description: >-
+    Continue an open connect request: answer an agent's ask, reopen a paused sign-in, or
+    start a fresh sign-in link from authorizing or confirm_identity.
+  properties:
+    access:
+      $ref: '#/ConnectorAccess'
+    tabId:
+      type: integer
+      format: int64
+      minimum: 1
+      description: The cockpit page's own browser tab id so sign-in opens in this window.
+ConfirmConnectorIdentityRequest:
+  type: object
+  additionalProperties: false
+  required: [sameAccount, access]
+  description: >-
+    Answer a confirm_identity prompt after reconnect. Both sameAccount and access are
+    required; access is never carried over implicitly.
+  properties:
+    sameAccount:
+      type: boolean
+      description: >-
+        True when the newly signed-in account is the same account as before (keeps the local
+        id); false to create a new local account under the label and remove the old one.
+    access:
+      $ref: '#/ConnectorAccess'
+ConfirmConnectorRequest:
+  description: >-
+    Confirm an open connect request: either Continue ({ access, tabId }) or an identity
+    confirmation answer ({ sameAccount, access }).
+  oneOf:
+    - $ref: '#/ContinueConnectorRequest'
+    - $ref: '#/ConfirmConnectorIdentityRequest'
+UpdateConnectorAccountRequest:
+  type: object
+  additionalProperties: false
+  minProperties: 1
+  description: Rename an account, change its access level, or both.
+  properties:
+    label:
+      type: string
+      minLength: 1
+      maxLength: 24
+      pattern: '^[a-z][a-z0-9-]{0,23}$'
+      description: New label unique per connector among active accounts.
+    access:
+      $ref: '#/ConnectorAccess'
+ConnectorsSetupConflictError:
+  type: object
+  additionalProperties: false
+  required: [code, message]
+  description: >-
+    A conflict from saving a provider key. different_project carries accountCount (the
+    number of accounts belonging to the previous project) so the page can confirm
+    replacement with replaceProject: true. request_open carries no accountCount.
+  properties:
+    code:
+      type: string
+    message:
+      type: string
+    requestId:
+      type: string
+    accountCount:
+      type: integer
+      format: int32
+      minimum: 0
+      description: Present only when code is different_project.

@@ -1,5 +1,11 @@
 import { describe, expect, it, mock } from 'bun:test'
-import { Harness, type Plan } from '@browseros/claw-api'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  type ConnectorsOverview,
+  Harness,
+  type Plan,
+} from '@browseros/claw-api'
 import {
   ApiResponseError,
   buildSessionPreviewUrl,
@@ -9,6 +15,14 @@ import {
 
 const baseUrl = 'http://127.0.0.1:9511'
 const documentId = '33D25F3CF060E81B14070BC356FF1871'
+const fixturesDir = join(
+  import.meta.dir,
+  '../../../contracts/claw-api/fixtures',
+)
+
+function loadFixture<T>(name: string): T {
+  return JSON.parse(readFileSync(join(fixturesDir, name), 'utf8')) as T
+}
 const cockpitStats = {
   hasMeasuredStats: true,
   allTime: {
@@ -539,6 +553,201 @@ describe('ClawApiClient', () => {
 
     expect(methods).toHaveLength(20)
     for (const method of methods) expect(client[method]).toBeFunction()
+  })
+
+  it('calls all nine connector routes against contract fixtures, including both confirm bodies', async () => {
+    const accountsFixture = loadFixture<ConnectorsOverview>(
+      'connectors-accounts.json',
+    )
+    const readyEmptyFixture = loadFixture<ConnectorsOverview>(
+      'connectors-ready-empty.json',
+    )
+    const notSetUpFixture = loadFixture<ConnectorsOverview>(
+      'connectors-not-set-up.json',
+    )
+    const authorizingFixture = loadFixture<ConnectorsOverview>(
+      'connectors-request-authorizing.json',
+    )
+    const endedCancelledFixture = loadFixture<ConnectorsOverview>(
+      'connectors-ended-cancelled.json',
+    )
+    const addressesFixture = loadFixture<ConnectorsOverview>(
+      'connectors-addresses.json',
+    )
+    const removingFixture = loadFixture<ConnectorsOverview>(
+      'connectors-removing.json',
+    )
+
+    const recorded: Array<{ method: string; url: string; body: string }> = []
+    const responses: ConnectorsOverview[] = [
+      accountsFixture,
+      accountsFixture,
+      readyEmptyFixture,
+      notSetUpFixture,
+      authorizingFixture,
+      authorizingFixture,
+      authorizingFixture,
+      accountsFixture,
+      endedCancelledFixture,
+      accountsFixture,
+      addressesFixture,
+      removingFixture,
+    ]
+
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        recorded.push({
+          method: request.method,
+          url: request.url,
+          body: await request.clone().text(),
+        })
+        const next = responses.shift()
+        if (!next) throw new Error('unexpected extra connector request')
+        return Response.json(next)
+      },
+    })
+
+    await expect(client.getConnectors()).resolves.toEqual(accountsFixture)
+    await expect(client.getConnectors({ query: 'gmail' })).resolves.toEqual(
+      accountsFixture,
+    )
+    await expect(
+      client.saveConnectorsSetup({
+        key: 'test-project-secret',
+        replaceProject: true,
+      }),
+    ).resolves.toEqual(readyEmptyFixture)
+    await expect(client.removeConnectorsSetup()).resolves.toEqual(
+      notSetUpFixture,
+    )
+    await expect(
+      client.createConnectorRequest({
+        connector: 'gmail',
+        label: 'work',
+        access: 'read_and_change',
+        tabId: 42,
+      }),
+    ).resolves.toEqual(authorizingFixture)
+    await expect(
+      client.createConnectorRequest({
+        accountId: 'acc_gmail_personal',
+        access: 'read',
+        tabId: 42,
+      }),
+    ).resolves.toEqual(authorizingFixture)
+    await expect(
+      client.confirmConnectorRequest({
+        id: 'req_asked_1',
+        body: { access: 'read_and_change', tabId: 42 },
+      }),
+    ).resolves.toEqual(authorizingFixture)
+    await expect(
+      client.confirmConnectorRequest({
+        id: 'req_confirm_diff_1',
+        body: { sameAccount: false, access: 'read' },
+      }),
+    ).resolves.toEqual(accountsFixture)
+    await expect(
+      client.cancelConnectorRequest({ id: 'req_asked_1' }),
+    ).resolves.toEqual(endedCancelledFixture)
+    await expect(
+      client.updateConnectorAccount({
+        id: 'acc_gmail_work',
+        body: { label: 'office', access: 'read' },
+      }),
+    ).resolves.toEqual(accountsFixture)
+    await expect(
+      client.checkConnectorAccountAddress({ id: 'acc_gmail_unconfirmed' }),
+    ).resolves.toEqual(addressesFixture)
+    await expect(
+      client.disconnectConnectorAccount({ id: 'acc_gmail_old' }),
+    ).resolves.toEqual(removingFixture)
+
+    expect(
+      recorded.map((entry) => [
+        entry.method,
+        new URL(entry.url).pathname + new URL(entry.url).search,
+        entry.body,
+      ]),
+    ).toEqual([
+      ['GET', '/api/v1/connectors', ''],
+      ['GET', '/api/v1/connectors?query=gmail', ''],
+      [
+        'PUT',
+        '/api/v1/connectors/setup',
+        '{"key":"test-project-secret","replaceProject":true}',
+      ],
+      ['DELETE', '/api/v1/connectors/setup', ''],
+      [
+        'POST',
+        '/api/v1/connectors/requests',
+        '{"connector":"gmail","label":"work","access":"read_and_change","tabId":42}',
+      ],
+      [
+        'POST',
+        '/api/v1/connectors/requests',
+        '{"accountId":"acc_gmail_personal","access":"read","tabId":42}',
+      ],
+      [
+        'POST',
+        '/api/v1/connectors/requests/req_asked_1/confirm',
+        '{"access":"read_and_change","tabId":42}',
+      ],
+      [
+        'POST',
+        '/api/v1/connectors/requests/req_confirm_diff_1/confirm',
+        '{"sameAccount":false,"access":"read"}',
+      ],
+      ['POST', '/api/v1/connectors/requests/req_asked_1/cancel', ''],
+      [
+        'PATCH',
+        '/api/v1/connectors/accounts/acc_gmail_work',
+        '{"label":"office","access":"read"}',
+      ],
+      ['POST', '/api/v1/connectors/accounts/acc_gmail_unconfirmed/address', ''],
+      ['DELETE', '/api/v1/connectors/accounts/acc_gmail_old', ''],
+    ])
+  })
+
+  it('surfaces connector error fixtures via ApiResponseError', async () => {
+    const conflictBody = loadFixture<Record<string, unknown>>(
+      'connectors-error-different-project.json',
+    )
+    const notSetUpBody = loadFixture<Record<string, unknown>>(
+      'connectors-error-not-set-up.json',
+    )
+
+    const conflictClient = new ClawApiClient(baseUrl, {
+      fetch: async () => Response.json(conflictBody, { status: 409 }),
+    })
+    const conflictError = await conflictClient
+      .saveConnectorsSetup({ key: 'other-project-secret' })
+      .catch((caught: unknown) => caught)
+
+    expect(conflictError).toBeInstanceOf(ApiResponseError)
+    const conflictApi = conflictError as ApiResponseError
+    expect(conflictApi.response.status).toBe(409)
+    expect(conflictApi.code).toBe('different_project')
+    expect(conflictApi.details).toEqual({ accountCount: 3 })
+
+    const notSetUpClient = new ClawApiClient(baseUrl, {
+      fetch: async () => Response.json(notSetUpBody, { status: 503 }),
+    })
+    const notSetUpError = await notSetUpClient
+      .createConnectorRequest({
+        connector: 'gmail',
+        label: 'work',
+        access: 'read',
+        tabId: 1,
+      })
+      .catch((caught: unknown) => caught)
+
+    expect(notSetUpError).toBeInstanceOf(ApiResponseError)
+    const notSetUpApi = notSetUpError as ApiResponseError
+    expect(notSetUpApi.response.status).toBe(503)
+    expect(notSetUpApi.code).toBe('not_set_up')
   })
 })
 

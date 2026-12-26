@@ -12,6 +12,12 @@
 import type { SessionBrowserTab } from '@browseros/claw-api'
 import type { ToolDispatchRow } from '@/modules/api/audit.hooks'
 import type { ReplayVerb } from '@/modules/api/replay.hooks'
+import {
+  connectorStepFailed,
+  connectorStepOf,
+  connectorStepVerb,
+  describeConnectorStep,
+} from './connector-sentences'
 
 export const TOOL_TO_VERB: Record<string, ReplayVerb> = {
   tabs: 'navigate',
@@ -206,6 +212,17 @@ function parseMeta(resultMeta: string | undefined | null): Args {
   return parseArgs(resultMeta)
 }
 
+/**
+ * Whether a call failed, from its recorded result. A connector row says so in
+ * its `status`, because its fields are an allow-list without `isError`.
+ */
+export function isFailedCall(meta: Record<string, unknown> | null): boolean {
+  if (!meta) return false
+  if (meta.isError === true) return true
+  const connector = connectorStepOf(meta)
+  return connector !== undefined && connectorStepFailed(connector)
+}
+
 /** The audit writer leaves this key present even if the engine returned no run ID. */
 export function isSdkRun(dispatch: ToolDispatchRow): boolean {
   return (
@@ -299,6 +316,8 @@ export function isBehindTheScenes(dispatch: RecordedCall): boolean {
 
 /** The icon family for one call, matching what its sentence says it did. */
 export function verbForCall(dispatch: RecordedCall): ReplayVerb {
+  const connector = connectorStepOf(parseMeta(dispatch.resultMeta))
+  if (connector) return connectorStepVerb(connector)
   const { tool, args } = normalizeCall(dispatch)
   if (BROWSER_CHANGES.has(tool)) return 'navigate'
   if (tool === 'act') {
@@ -381,6 +400,9 @@ export function describeStep(dispatch: ToolDispatchRow): string {
     return 'You stopped the task'
   }
   if (meta.cancelled === true) return 'The step was cancelled'
+  // Before the error line below, which would hide the app and the account.
+  const connector = connectorStepOf(meta)
+  if (connector) return describeConnectorStep(connector)
   if (meta.isError === true) {
     const where = hostOf(dispatch.url) ?? page
     return where ? `Something went wrong on ${where}` : 'Something went wrong'
@@ -629,7 +651,7 @@ export function describeSteps(
   const trackRun = runTracker()
   for (const [index, dispatch] of dispatches.entries()) {
     const meta = parseMeta(dispatch.resultMeta)
-    const isError = meta.isError === true
+    const isError = isFailedCall(meta)
     const cancelled =
       meta.cancelled === true ||
       meta.cancellationKind === 'cockpit.operator-cancelled'

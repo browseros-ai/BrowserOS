@@ -1,0 +1,9 @@
+{
+  "setup": "not_set_up",
+  "keySource": "none",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [],
+  "request": null,
+  "ended": null
+}

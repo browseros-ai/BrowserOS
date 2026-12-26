@@ -71,3 +71,19 @@ InstallId:
   schema:
     type: string
     minLength: 1
+ConnectorRequestId:
+  name: id
+  in: path
+  required: true
+  description: Local opaque connect request id.
+  schema:
+    type: string
+    minLength: 1
+ConnectorAccountId:
+  name: id
+  in: path
+  required: true
+  description: Local opaque connector account id.
+  schema:
+    type: string
+    minLength: 1

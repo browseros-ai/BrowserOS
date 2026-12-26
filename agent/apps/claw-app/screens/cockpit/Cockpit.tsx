@@ -14,6 +14,7 @@ import { useSessions } from '@/modules/api/audit.hooks'
 import { useCockpitStats } from '@/modules/api/cockpit.hooks'
 import { useConnections } from '@/modules/api/connections.hooks'
 import { usePlan, usePlanSavings } from '@/modules/api/plan.hooks'
+import { useWaitingConnectAsk } from '@/modules/attention/attention.hooks'
 import { hasUltrafast } from '@/modules/plan/plan.helpers'
 import { useCockpitData } from './cockpit.data'
 import { homeLede, partOfDay } from './cockpit.helpers'
@@ -25,6 +26,8 @@ const ONBOARDING_PROBE_LIMIT = 1
 export function Cockpit() {
   const { sessions } = useCockpitData()
   const takeover = useHelpTakeover(sessions)
+  // Home already follows help while its tab is hidden, which keeps the tab title true.
+  const connectAsk = useWaitingConnectAsk({ inBackground: true })
   const hour = useCurrentHour()
   const promo = usePromoSlot()
 
@@ -97,7 +100,11 @@ export function Cockpit() {
         <PromoSlot {...promo} />
         <PageHeader
           title={`Good ${partOfDay(hour)}`}
-          lede={homeLede(sessions, takeover.inControlSession)}
+          lede={homeLede(
+            sessions,
+            takeover.inControlSession,
+            connectAsk?.agent,
+          )}
         />
         {ultrafast ? (
           <UltrafastSummary savings={savings} />
@@ -107,6 +114,7 @@ export function Cockpit() {
         ) : null}
         <NeedsYouBanner
           sessions={sessions}
+          connectAsk={connectAsk}
           onTakeOver={takeover.takeOver}
           onStop={takeover.stop}
           pendingTakeOverSessionId={takeover.pendingTakeOverSessionId}

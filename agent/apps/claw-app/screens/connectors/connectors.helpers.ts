@@ -1,0 +1,127 @@
+/**
+ * @license
+ * Copyright 2026 BrowserOS
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * The words and small decisions of the Connectors page, kept apart from its
+ * markup so each can be tested on its own.
+ */
+
+import type {
+  Connector,
+  ConnectorAccess,
+  ConnectorAccount,
+} from '@browseros/claw-api'
+import { ApiResponseError } from '@browseros/claw-api-client'
+
+export const ACCESS_LABEL: Record<ConnectorAccess, string> = {
+  read_and_change: 'Can read and change',
+  read: 'Can read only',
+}
+
+/** Connectors with an account, whatever its state, and the rest, in the server's order. */
+export function splitConnectors(connectors: Connector[]): {
+  yours: Connector[]
+  more: Connector[]
+} {
+  return {
+    yours: connectors.filter((connector) => connector.accounts.length > 0),
+    more: connectors.filter((connector) => connector.accounts.length === 0),
+  }
+}
+
+/** "2 connected", or "1 connected, 1 needs sign-in". */
+export function accountCountLine(accounts: ConnectorAccount[]): string {
+  const count = (status: ConnectorAccount['status']) =>
+    accounts.filter((account) => account.status === status).length
+  const connected = count('connected')
+  const expired = count('expired')
+  const removing = count('removing')
+  return [
+    connected > 0 ? `${connected} connected` : null,
+    expired > 0
+      ? `${expired} ${expired === 1 ? 'needs' : 'need'} sign-in`
+      : null,
+    removing > 0 ? `${removing} being removed` : null,
+  ]
+    .filter((part) => part !== null)
+    .join(', ')
+}
+
+/**
+ * The labels of the other accounts that are the same sign-in. Only confirmed
+ * addresses count: an unconfirmed one is what the provider reports, which is
+ * no proof of who the account belongs to.
+ */
+export function sameAccountLabels(
+  account: ConnectorAccount,
+  accounts: ConnectorAccount[],
+): string[] {
+  const address = confirmedAddress(account)
+  if (!address) return []
+  return accounts
+    .filter(
+      (other) => other.id !== account.id && confirmedAddress(other) === address,
+    )
+    .map((other) => other.label)
+}
+
+function confirmedAddress(account: ConnectorAccount): string | null {
+  // An account on its way out no longer competes with the ones that stay.
+  if (!account.addressConfirmed || account.status === 'removing') return null
+  return account.address?.toLowerCase() ?? null
+}
+
+/** "Dec 3", with the year when it isn't this one, in the reader's own locale. */
+export function connectedOn(connectedAt: string, now = new Date()): string {
+  const date = new Date(connectedAt)
+  return date.toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  })
+}
+
+/** A login key is the usual wrong paste, and its prefix gives it away before anything is sent. */
+export function isLoginKey(key: string): boolean {
+  return key.toLowerCase().startsWith('uak_')
+}
+
+/** The code of a refused request, as the connector routes name it. */
+export function connectorErrorCode(error: unknown): string | undefined {
+  return error instanceof ApiResponseError ? error.code : undefined
+}
+
+/**
+ * Why a key wasn't saved. Always this page's own words, never the server's
+ * message, so nothing a reply carries can end up on screen.
+ */
+export function saveKeyFailure(error: unknown, providerName: string): string {
+  switch (connectorErrorCode(error)) {
+    case 'key_rejected':
+      return keyRefused(providerName)
+    case 'provider_unreachable':
+      return `Couldn’t reach ${providerName}, so the key wasn’t saved. Try again.`
+    case 'request_open':
+      return 'Finish or cancel the open sign-in first, then save the key.'
+    default:
+      return 'Couldn’t save the key. Check that BrowserOS is running, then try again.'
+  }
+}
+
+export function keyRefused(providerName: string): string {
+  return `${providerName} didn’t accept that key. Copy it again and paste it here.`
+}
+
+/** What keeping a key from another project would cost, from the `different_project` reply. */
+export function differentProjectLine(error: unknown): string {
+  const count =
+    error instanceof ApiResponseError ? error.details?.accountCount : undefined
+  const accounts =
+    typeof count !== 'number'
+      ? 'accounts'
+      : count === 1
+        ? '1 account'
+        : `${count} accounts`
+  return `This key belongs to a different project. Your ${accounts} would need to be connected again.`
+}

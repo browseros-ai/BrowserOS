@@ -1,0 +1,382 @@
+//! Public domain types for the connectors module.
+//!
+//! Uses the settled vocabulary throughout: connector, account, label, address, action,
+//! access, connect request, and provider. Provider-specific identifiers (`ProviderAccountId`)
+//! never appear in script-facing types (`Search`, `Found`, `Call`, `Called`).
+
+use super::{inert::Inert, plan::PlanRefusal};
+use crate::db::connectors::AccountAccess;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use ulid::Ulid;
+
+macro_rules! opaque_id {
+    ($name:ident, $prefix:literal) => {
+        #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            #[must_use]
+            pub fn generate() -> Self {
+                Self(format!("{}_{}", $prefix, Ulid::new()))
+            }
+
+            #[must_use]
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            #[must_use]
+            pub fn into_inner(self) -> String {
+                self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self {
+                Self(value)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self {
+                Self(value.to_string())
+            }
+        }
+    };
+}
+
+opaque_id!(AccountId, "acc");
+opaque_id!(ProviderAccountId, "ca");
+opaque_id!(RequestId, "req");
+
+/// What the person allows an account to be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Read,
+    ReadAndChange,
+}
+
+impl From<AccountAccess> for Access {
+    fn from(value: AccountAccess) -> Self {
+        match value {
+            AccountAccess::Read => Self::Read,
+            AccountAccess::ReadAndChange => Self::ReadAndChange,
+        }
+    }
+}
+
+impl From<Access> for AccountAccess {
+    fn from(value: Access) -> Self {
+        match value {
+            Access::Read => Self::Read,
+            Access::ReadAndChange => Self::ReadAndChange,
+        }
+    }
+}
+
+/// Effective status of a local account as seen by callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    Connected,
+    Expired,
+    Removing,
+}
+
+/// Script-facing action effect (`read` for reviewed reads, `change` for everything else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionEffect {
+    Read,
+    Change,
+}
+
+/// Internal three-way classification of an action (design 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionClass {
+    /// On `READS` in `reviewed.rs` and carries no create, update, or destructive hint.
+    ReviewedRead,
+    /// Not on `READS`; provider hints read-only with no change hint. Needs change access and
+    /// marks sent, but is sent fresh every time rather than replayed from the ledger.
+    UnreviewedRead,
+    /// Everything else, including missing hints and contradictory hints.
+    Change,
+}
+
+impl ActionClass {
+    #[must_use]
+    pub const fn effect(self) -> ActionEffect {
+        match self {
+            Self::ReviewedRead => ActionEffect::Read,
+            Self::UnreviewedRead | Self::Change => ActionEffect::Change,
+        }
+    }
+
+    #[must_use]
+    pub const fn marks_sent(self) -> bool {
+        !matches!(self, Self::ReviewedRead)
+    }
+
+    #[must_use]
+    pub const fn uses_duplicate_guard(self) -> bool {
+        matches!(self, Self::Change)
+    }
+}
+
+/// Best-effort action hints reported by the provider.
+///
+/// Hints can never widen access or make an unreviewed call retryable; a change hint
+/// (`create`, `update`, `destructive`) always overrides a read-only hint or a `READS` entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionHints {
+    pub read_only: bool,
+    pub create: bool,
+    pub update: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+}
+
+impl ActionHints {
+    #[must_use]
+    pub fn from_tags(tags: &[String]) -> Self {
+        let mut hints = Self::default();
+        for tag in tags {
+            match tag.as_str() {
+                "readOnlyHint" => hints.read_only = true,
+                "createHint" => hints.create = true,
+                "updateHint" => hints.update = true,
+                "destructiveHint" => hints.destructive = true,
+                "idempotentHint" => hints.idempotent = true,
+                "openWorldHint" => hints.open_world = true,
+                _ => {}
+            }
+        }
+        hints
+    }
+
+    #[must_use]
+    pub const fn has_change_hint(self) -> bool {
+        self.create || self.update || self.destructive
+    }
+}
+
+/// Request for `Connectors::search` (`neo.searchConnectors`).
+#[derive(Debug, Clone, Default)]
+pub struct Search {
+    pub query: Option<String>,
+    pub connector: Option<String>,
+    pub limit: u8,
+}
+
+/// Response from `Connectors::search`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub actions: Vec<ActionSummary>,
+    pub accounts: Vec<AccountSummary>,
+}
+
+/// One action returned to a script by `search`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSummary {
+    pub action: String,
+    pub connector: String,
+    pub title: String,
+    pub summary: String,
+    pub effect: ActionEffect,
+    pub input: Value,
+}
+
+/// One account summary visible to a script (no provider ids, no `removing` rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSummary {
+    pub connector: String,
+    pub label: String,
+    pub address: Option<String>,
+    pub status: AccountStatus,
+    pub access: Access,
+}
+
+/// Request for `Connectors::call` (`neo.callConnector`).
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub action: String,
+    /// Local label of the account to run as. Always required.
+    pub account: String,
+    pub input: Value,
+    /// Optional explicit idempotency key for change intents.
+    pub key: Option<String>,
+    /// Set true only after reading the app to confirm an unresolved change is missing.
+    pub after_check: bool,
+}
+
+/// Why a call stopped before running because of account state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedsAccountReason {
+    NotConnected,
+    Expired,
+    ChangesOff,
+}
+
+/// Non-error outcome of `Connectors::call`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Called {
+    /// Action ran now. `data` is `None` when an unreviewed read or change returned > 1 MB
+    /// (design 7.8) or when a file action had an unexpected reply shape (design 7.9).
+    Done { data: Option<Inert> },
+    /// Change was already completed within the last 24 hours; nothing was sent now.
+    AlreadyDone { data: Option<Inert>, at_ms: i64 },
+    /// Account missing, expired, or read-only for a change; nothing ran.
+    NeedsAccount {
+        reason: NeedsAccountReason,
+        connector: String,
+        accounts: Vec<AccountSummary>,
+    },
+    /// Earlier attempt for this change intent has no certain outcome; nothing was sent now.
+    WriteUnresolved { sent_at_ms: i64 },
+}
+
+/// Error returned by the caller's `before_send` hook to prevent dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct SendRefused(pub String);
+
+/// Provider setup status reported by the module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStatus {
+    Ready,
+    NotSetUp,
+    KeyRejected,
+    Unreachable,
+}
+
+/// Where the active provider key came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    Page,
+    Environment,
+    None,
+}
+
+/// Definite provider refusal classes issued before running an action (design 7.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectKind {
+    /// HTTP 400: bad input or parameter mismatch.
+    BadInput,
+    /// HTTP 402: provider usage/wallet limit.
+    UsageLimit,
+    /// HTTP 403: provider permission refusal.
+    Permission,
+    /// HTTP 404: missing tool or account.
+    NotFound,
+    /// HTTP 410: retired/deprecated tool.
+    Retired,
+    /// HTTP 413: request payload too large.
+    TooLarge,
+    /// HTTP 422: connected account state refused (maps to `needs_account: expired`).
+    AccountState,
+    /// HTTP 429: provider rate limit.
+    RateLimit,
+    /// Provider held the call for approval with documented proof it did not run.
+    HeldForApproval,
+    /// Provider dropped the session; adapter forgets it and next `prepare` recreates it.
+    SessionGone,
+    /// Account was outside the last `prepare` pin set.
+    NotPrepared,
+    /// Connector has no provider-managed sign-in flow.
+    NoManagedAuth,
+}
+
+/// Classified local or definite provider refusals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Bad input shape, missing account, unknown action, schema mismatch, or reused key with
+    /// different input. Maps to `INVALID_INPUT` (`not_sent`).
+    InvalidInput,
+    /// No provider key is saved. Maps to `UNSUPPORTED` (`not_sent`).
+    NotConfigured,
+    /// Project key rejected (401 on project-level accounts list). Maps to `UNSUPPORTED`.
+    KeyRejected,
+    /// Feature gated to a higher plan tier. Maps to `UNSUPPORTED` / HTTP 403 `not_entitled`.
+    PlanRequired(PlanRefusal),
+    /// Held action (until handled by `FILE_READS`) or provider meta action. Maps to `UNSUPPORTED`.
+    UnsupportedAction,
+    /// Same change is already in flight (< 90 s). Maps to retryable `HOST_ERROR` (`not_sent`).
+    InFlight,
+    /// Preparing the call (schema, account list, session/pins) failed before `before_send`.
+    /// Maps to retryable `HOST_ERROR` (`not_sent`).
+    PrepareFailed,
+    /// Caller's `before_send` callback refused the send. Nothing was sent.
+    SendRefused,
+    /// The single request failed to leave this computer. When `marked_sent` is true, the SDK
+    /// send mark was already set so delivery is `done` (definite); when false (reviewed read),
+    /// it is retryable `not_sent`.
+    NotLeftComputer { marked_sent: bool },
+    /// Provider refused before running. Definite failure (`done` when `marked_sent`, retryable
+    /// for a reviewed read).
+    ProviderRefused { kind: RejectKind, marked_sent: bool },
+    /// Reviewed read failed with an unclear provider error (retryable `HOST_ERROR`, not marked sent).
+    ProviderUnclear,
+    /// Reviewed read reply exceeded 1 MB (`HOST_ERROR`: narrow the input).
+    ReplyTooLarge,
+    /// Working key belongs to a different project while local accounts exist (HTTP 409).
+    DifferentProject { account_count: usize },
+    /// Provider could not be reached when verifying a key (HTTP 503).
+    ProviderUnreachable,
+    /// A connect request is currently open, blocking key changes or label conflicts (HTTP 409).
+    RequestOpen,
+    /// Local account id does not exist or is not owned by this user (HTTP 404).
+    AccountNotFound,
+    /// Active label already exists for this connector (HTTP 409).
+    LabelTaken,
+    /// Label violates `[a-z][a-z0-9-]{0,23}` (HTTP 422).
+    InvalidLabel,
+}
+
+/// Errors returned by `Connectors` methods.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectorError {
+    /// Action did not run, or failed definitely as classified by `kind`.
+    #[error("{message}")]
+    Refused { kind: Refusal, message: String },
+    /// A change or unreviewed read was sent and what happened is not certain.
+    /// Maps to `HOST_ERROR` ambiguous / delivery `unknown`.
+    #[error("{message}")]
+    Unanswered { message: String },
+}
+
+impl ConnectorError {
+    #[must_use]
+    pub fn refused(kind: Refusal, message: impl Into<String>) -> Self {
+        Self::Refused {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn unanswered(message: impl Into<String>) -> Self {
+        Self::Unanswered {
+            message: message.into(),
+        }
+    }
+}

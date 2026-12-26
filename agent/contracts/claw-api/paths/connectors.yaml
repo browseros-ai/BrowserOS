@@ -1,0 +1,324 @@
+overview:
+  get:
+    operationId: getConnectors
+    summary: Connectors setup state, catalog, accounts, and open or ended connect request.
+    description: >-
+      Joins the trusted-origin group beside the plan paths. Returns setup: not_set_up when
+      no provider key is configured.
+    parameters:
+      - name: query
+        in: query
+        required: false
+        description: Optional search text to filter available connectors from the catalog.
+        schema:
+          type: string
+    responses:
+      '200':
+        description: The current connectors overview.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '500':
+        $ref: ../responses.yaml#/InternalError
+setup:
+  put:
+    operationId: saveConnectorsSetup
+    summary: Verify and save or replace the provider project key.
+    description: >-
+      Requires the exact cockpit extension Origin. The key is verified with one provider
+      request, kept in an owner-only file, and never returned. Works without an existing key
+      once the connectors service is wired.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../schemas/connectors.yaml#/SaveConnectorsSetupRequest
+    responses:
+      '200':
+        description: The fresh overview after saving the key.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '400':
+        $ref: ../responses.yaml#/BadRequest
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '409':
+        description: >-
+          different_project (carrying accountCount) when replacing the key with one from
+          another project while accounts exist, or request_open while a connect request is
+          open.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsSetupConflictError
+      '422':
+        description: key_rejected when the provider did not accept the key.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '503':
+        description: >-
+          provider_unreachable when the provider could not be reached to verify the key, or
+          not_set_up while placeholder handlers are active.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '500':
+        $ref: ../responses.yaml#/InternalError
+  delete:
+    operationId: removeConnectorsSetup
+    summary: Forget the saved provider project key.
+    description: >-
+      Requires the exact cockpit extension Origin. Refused while a connect request is open.
+    responses:
+      '200':
+        description: The fresh overview after removing the saved key.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '409':
+        description: request_open while a connect request is open.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '503':
+        $ref: ../responses.yaml#/ConnectorsNotSetUp
+      '500':
+        $ref: ../responses.yaml#/InternalError
+requests:
+  post:
+    operationId: createConnectorRequest
+    summary: Start connecting a new account or reconnecting an existing account.
+    description: >-
+      Requires the exact cockpit extension Origin. Opens the sign-in page in the window of
+      tabId and returns the fresh overview.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../schemas/connectors.yaml#/CreateConnectorRequest
+    responses:
+      '200':
+        description: The fresh overview with the opened connect request.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '400':
+        $ref: ../responses.yaml#/BadRequest
+      '403':
+        description: >-
+          forbidden when Origin is not the cockpit extension origin, or not_entitled when
+          the plan refuses connecting this account.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '404':
+        $ref: ../responses.yaml#/NotFound
+      '409':
+        description: >-
+          label_taken when an active account or open request already uses this label for the
+          connector, or request_open when another connect request is already open.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '422':
+        description: >-
+          limit_reached when the connector already has accountLimit accounts, or
+          invalid_label when the label breaks the label rule.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '503':
+        description: not_set_up when no key is configured, or provider_unreachable.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '500':
+        $ref: ../responses.yaml#/InternalError
+confirmRequest:
+  post:
+    operationId: confirmConnectorRequest
+    summary: Continue an open connect request or confirm account identity after reconnect.
+    description: >-
+      Requires the exact cockpit extension Origin. Accepts either { access, tabId } to
+      continue or restart sign-in, or { sameAccount, access } to answer confirm_identity
+      (both fields required).
+    parameters:
+      - $ref: ../parameters.yaml#/ConnectorRequestId
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../schemas/connectors.yaml#/ConfirmConnectorRequest
+    responses:
+      '200':
+        description: The fresh overview after handling the confirmation.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '400':
+        $ref: ../responses.yaml#/BadRequest
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '404':
+        $ref: ../responses.yaml#/NotFound
+      '422':
+        description: >-
+          Validation error, including a confirm_identity answer that omits access.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '503':
+        description: not_set_up when no key is configured, or provider_unreachable.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '500':
+        $ref: ../responses.yaml#/InternalError
+cancelRequest:
+  post:
+    operationId: cancelConnectorRequest
+    summary: Decline or cancel an open connect request, or dismiss an ended request card.
+    description: Requires the exact cockpit extension Origin.
+    parameters:
+      - $ref: ../parameters.yaml#/ConnectorRequestId
+    responses:
+      '200':
+        description: The fresh overview after cancelling or dismissing the request.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '404':
+        $ref: ../responses.yaml#/NotFound
+      '503':
+        $ref: ../responses.yaml#/ConnectorsNotSetUp
+      '500':
+        $ref: ../responses.yaml#/InternalError
+account:
+  patch:
+    operationId: updateConnectorAccount
+    summary: Rename a connected account or change its access level.
+    description: Requires the exact cockpit extension Origin. Rename is local only.
+    parameters:
+      - $ref: ../parameters.yaml#/ConnectorAccountId
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../schemas/connectors.yaml#/UpdateConnectorAccountRequest
+    responses:
+      '200':
+        description: The fresh overview after updating the account.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '400':
+        $ref: ../responses.yaml#/BadRequest
+      '403':
+        description: >-
+          forbidden when Origin is not the cockpit extension origin, or not_entitled when
+          the plan refuses granting change access.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '404':
+        $ref: ../responses.yaml#/NotFound
+      '409':
+        description: >-
+          label_taken when another active account or open request for this connector already
+          uses the label.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '422':
+        description: invalid_label when the label breaks the label rule.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '503':
+        $ref: ../responses.yaml#/ConnectorsNotSetUp
+      '500':
+        $ref: ../responses.yaml#/InternalError
+  delete:
+    operationId: disconnectConnectorAccount
+    summary: Disconnect a local account and remove it from the provider.
+    description: >-
+      Requires the exact cockpit extension Origin. Marks the account removing immediately
+      and never refuses on plan.
+    parameters:
+      - $ref: ../parameters.yaml#/ConnectorAccountId
+    responses:
+      '200':
+        description: The fresh overview after disconnecting or marking the account removing.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '404':
+        $ref: ../responses.yaml#/NotFound
+      '503':
+        description: not_set_up when no key is configured, or provider_unreachable.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '500':
+        $ref: ../responses.yaml#/InternalError
+accountAddress:
+  post:
+    operationId: checkConnectorAccountAddress
+    summary: Perform one identity read against the app to confirm an account's address.
+    description: Requires the exact cockpit extension Origin.
+    parameters:
+      - $ref: ../parameters.yaml#/ConnectorAccountId
+    responses:
+      '200':
+        description: The fresh overview after checking the account address.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '404':
+        $ref: ../responses.yaml#/NotFound
+      '503':
+        description: not_set_up when no key is configured, or provider_unreachable.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '500':
+        $ref: ../responses.yaml#/InternalError

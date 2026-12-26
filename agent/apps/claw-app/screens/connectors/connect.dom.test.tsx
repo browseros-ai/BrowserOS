@@ -1,0 +1,1254 @@
+/**
+ * @license
+ * Copyright 2026 BrowserOS
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Connecting an account and changing one, with the real dialogs over a client
+ * that records what the page sends. Accounts are synthetic; nothing signs in.
+ */
+
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  mock,
+} from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type {
+  Connector,
+  ConnectorConnectRequest,
+  ConnectorEndedRequest,
+  ConnectorsOverview,
+} from '@browseros/claw-api'
+import { ApiResponseError } from '@browseros/claw-api-client'
+import {
+  environmentManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
+import { parseHTML } from 'linkedom'
+import { MotionGlobalConfig } from 'motion/react'
+import { act, type ReactNode } from 'react'
+import type { Root } from 'react-dom/client'
+import { MemoryRouter, useLocation } from 'react-router'
+
+const FIXTURES = join(
+  import.meta.dir,
+  '../../../../contracts/claw-api/fixtures',
+)
+
+function fixture(name: string): ConnectorsOverview {
+  return JSON.parse(
+    readFileSync(join(FIXTURES, `connectors-${name}.json`), 'utf8'),
+  ) as ConnectorsOverview
+}
+
+/** The tab this page is in. Every click that may open a sign-in sends it. */
+const TAB_ID = 4207
+
+const api = await import('@/modules/api/client')
+const posthog = await import('@/modules/analytics/posthog')
+
+type Reply = ConnectorsOverview | Error | Promise<ConnectorsOverview>
+
+/** What the server would answer to a plain read. */
+let overview: ConnectorsOverview
+/** The answer to the next change, or the same overview when there is none. */
+let reply: Reply | undefined
+let sent: [call: string, ...details: unknown[]][]
+let reads: number
+let toasts: { title?: ReactNode; description?: ReactNode }[]
+let opened: unknown[]
+let captured: unknown[]
+let address: string
+
+/** Records a change, then makes its answer what later reads return too. */
+async function change(...call: [string, ...unknown[]]) {
+  sent.push(call)
+  const next = await (reply ?? overview)
+  reply = undefined
+  if (next instanceof Error) throw next
+  overview = next
+  return next
+}
+
+mock.module('@/modules/api/client', () => ({
+  ...api,
+  apiClient: async () => ({
+    getConnectors: async ({ query }: { query?: string } = {}) => {
+      if (!query) {
+        reads += 1
+        return overview
+      }
+      const everything = [...overview.connectors, NOTION]
+      const connectors = everything.filter(
+        ({ id, name }) =>
+          id.includes(query) || name.toLowerCase().includes(query),
+      )
+      return { ...overview, connectors }
+    },
+    createConnectorRequest: (body: unknown) => change('create', body),
+    confirmConnectorRequest: ({ id, body }: { id: string; body: unknown }) =>
+      change('confirm', id, body),
+    cancelConnectorRequest: ({ id }: { id: string }) => change('cancel', id),
+    updateConnectorAccount: ({ id, body }: { id: string; body: unknown }) =>
+      change('update', id, body),
+    checkConnectorAccountAddress: ({ id }: { id: string }) =>
+      change('check', id),
+    disconnectConnectorAccount: ({ id }: { id: string }) =>
+      change('disconnect', id),
+  }),
+}))
+mock.module('@/modules/analytics/posthog', () => ({
+  ...posthog,
+  isCapturing: () => true,
+  capture: (...event: unknown[]) => captured.push(event),
+}))
+
+const { connectToastHost } = await import('@/modules/toast/toast')
+const { Connectors } = await import('./Connectors')
+
+/** An app only a search knows: no account, and not featured. */
+const NOTION: Connector = {
+  id: 'notion',
+  name: 'Notion',
+  summary: 'Read and edit pages.',
+  addAccount: 'allowed',
+  accounts: [],
+}
+
+// There is no window yet when the query library loads, so it would take this
+// for a server and never poll.
+const isServer = environmentManager.isServer()
+const animates = MotionGlobalConfig.skipAnimations
+afterAll(() => {
+  environmentManager.setIsServer(() => isServer)
+  MotionGlobalConfig.skipAnimations = animates
+  mock.restore()
+})
+
+let root: Root
+let container: HTMLElement
+let client: QueryClient
+let disconnectToasts: () => void
+let restoreGlobals: () => void
+
+beforeEach(async () => {
+  environmentManager.setIsServer(() => false)
+  MotionGlobalConfig.skipAnimations = true
+  overview = fixture('accounts')
+  reply = undefined
+  sent = []
+  reads = 0
+  toasts = []
+  opened = []
+  captured = []
+  disconnectToasts = connectToastHost({
+    show: (input) => {
+      toasts.push(typeof input === 'string' ? { title: input } : input)
+      return 'toast'
+    },
+    update: () => undefined,
+  })
+  restoreGlobals = installBrowser()
+  container = document.getElementById('root') as HTMLElement
+  const { createRoot } = await import('react-dom/client')
+  root = createRoot(container)
+})
+
+afterEach(async () => {
+  // Whatever a test did, the page never had a consent link or opened a tab:
+  // the server does that, out of this page's sight.
+  expect(opened).toEqual([])
+  expect(document.querySelectorAll('[role="dialog"] a, iframe')).toHaveLength(0)
+  expect(captured).toEqual([])
+
+  await act(async () => root.unmount())
+  client.clear()
+  disconnectToasts()
+  restoreGlobals()
+})
+
+/** linkedom, plus the parts of a browser that focus and overlays rest on. */
+function installBrowser(): () => void {
+  const { window, document } = parseHTML(
+    '<!doctype html><html><body><div id="root"></div></body></html>',
+  )
+  const proto = window.HTMLElement.prototype
+  const tabIndex = Object.getOwnPropertyDescriptor(proto, 'tabIndex')
+  const focus = Object.getOwnPropertyDescriptor(proto, 'focus')
+  let active: Element = document.body
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    // A browser drops focus from what leaves the page or turns inert.
+    get: () =>
+      active.isConnected && !active.closest('[inert]') ? active : document.body,
+  })
+  Object.defineProperty(proto, 'focus', {
+    configurable: true,
+    value(this: Element) {
+      if (!this.closest('[inert]')) active = this
+    },
+  })
+  // linkedom calls a plain button or field unreachable; browsers don't.
+  Object.defineProperty(proto, 'tabIndex', {
+    configurable: true,
+    get(this: Element) {
+      return Number(this.getAttribute('tabindex') ?? 0)
+    },
+  })
+
+  // React checks for oninput once, when react-dom loads; without it, typing in
+  // a controlled field would go unheard.
+  Object.defineProperty(document, 'oninput', {
+    configurable: true,
+    value: null,
+  })
+
+  const open = (...args: unknown[]) => opened.push(args)
+  Object.assign(window, { open, innerWidth: 1280, innerHeight: 800 })
+  const globals: Record<string, unknown> = {
+    window,
+    document,
+    navigator: { userAgent: 'test' },
+    HTMLElement: window.HTMLElement,
+    Element: window.Element,
+    Node: window.Node,
+    Event: window.Event,
+    requestAnimationFrame: (run: FrameRequestCallback) =>
+      setTimeout(() => run(performance.now()), 0),
+    cancelAnimationFrame: clearTimeout,
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    getComputedStyle: () => ({ direction: 'ltr', getPropertyValue: () => '' }),
+    IS_REACT_ACT_ENVIRONMENT: true,
+    chrome: {
+      tabs: { getCurrent: async () => ({ id: TAB_ID }), create: open },
+      windows: { create: open },
+    },
+  }
+  const before = Object.keys(globals).map(
+    (name) =>
+      [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  )
+  for (const [name, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      writable: true,
+      value,
+    })
+  }
+  return () => {
+    if (tabIndex) Object.defineProperty(proto, 'tabIndex', tabIndex)
+    if (focus) Object.defineProperty(proto, 'focus', focus)
+    for (const [name, descriptor] of before) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor)
+      else Reflect.deleteProperty(globalThis, name)
+    }
+  }
+}
+
+async function settle(ms = 0) {
+  for (const wait of [ms, 0, 0, 0, 0, 0]) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, wait))
+    })
+  }
+}
+
+function Address() {
+  const { pathname, search } = useLocation()
+  address = `${pathname}${search}`
+  return null
+}
+
+async function mount(name?: string, at = '/connectors') {
+  if (name) overview = fixture(name)
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={[at]}>
+          <Address />
+          <Connectors />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+  })
+  await settle()
+}
+
+/** A poll, without waiting two seconds for it. */
+async function poll(next: ConnectorsOverview) {
+  overview = next
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ['api', 'connectors'] })
+  })
+  await settle()
+}
+
+/** The request of `request-authorizing` after it ended. */
+function endedAs(status: ConnectorEndedRequest['status']): ConnectorsOverview {
+  const base = fixture('ended-failed')
+  if (!base.ended) throw new Error('the fixture has no ended request')
+  return { ...base, ended: { ...base.ended, id: 'req_auth_1', status } }
+}
+
+/** The same overview with its request moved on. */
+function withRequest(
+  name: string,
+  changes: Partial<ConnectorConnectRequest>,
+): ConnectorsOverview {
+  const base = fixture(name)
+  if (!base.request) throw new Error(`${name} has no request`)
+  return { ...base, request: { ...base.request, ...changes } }
+}
+
+function clean(node: Element | null | undefined): string {
+  return (node?.textContent ?? '').replace(/\s+/g, ' ').trim()
+}
+
+/** The open dialog, not one still leaving. */
+const dialog = () =>
+  document.querySelector('[role="dialog"][aria-modal="true"]')
+
+function shown(): Element {
+  const found = dialog()
+  if (!found) throw new Error('no dialog is open')
+  return found
+}
+
+const heading = () => clean(shown().querySelector('h2'))
+
+function nameOf(element: Element): string {
+  return element.getAttribute('aria-label') ?? clean(element)
+}
+
+function button(name: string, within: Element = document.body): HTMLElement {
+  const found = [...within.querySelectorAll('button')].find(
+    (candidate) => nameOf(candidate) === name && !candidate.closest('[inert]'),
+  )
+  if (!found) throw new Error(`no button called ${name}`)
+  return found as HTMLElement
+}
+
+function buttonNames(within: Element): string[] {
+  return [...within.querySelectorAll('button')]
+    .filter((candidate) => !candidate.closest('[inert]'))
+    .map(nameOf)
+}
+
+function row(label: string, app = 'Gmail'): Element {
+  const found = [
+    ...container.querySelectorAll(
+      `ul[aria-label="${app} accounts"] li[data-status]`,
+    ),
+  ].find((item) =>
+    [...item.querySelectorAll('span')].some((span) => clean(span) === label),
+  )
+  if (!found) throw new Error(`no row for ${label}`)
+  return found
+}
+
+function fire(target: EventTarget, type: string, details = {}) {
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  target.dispatchEvent(Object.assign(event, details))
+  return event
+}
+
+async function click(target: HTMLElement) {
+  await act(async () => {
+    target.focus()
+    const click = fire(target, 'click', { detail: 1 })
+    // linkedom doesn't submit a form from its button.
+    const form = target.closest('form')
+    if (form && target.getAttribute('type') === 'submit') {
+      if (!click.defaultPrevented) fire(form, 'submit')
+    }
+  })
+  await settle()
+}
+
+async function press(key: string, details = {}) {
+  await act(async () => {
+    fire(document.activeElement ?? document.body, 'keydown', {
+      key,
+      ...details,
+    })
+  })
+  await settle()
+}
+
+const field = () =>
+  shown().querySelector('input[type="text"]') as HTMLInputElement
+
+async function type(value: string) {
+  await act(async () => {
+    // React ignores a value set through the field itself: it can't tell it
+    // from its own. The prototype's setter is how typing looks to it.
+    Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(field()),
+      'value',
+    )?.set?.call(field(), value)
+    fire(field(), 'input')
+  })
+}
+
+function radio(access: 'read' | 'read_and_change'): HTMLInputElement {
+  return shown().querySelector(`input[value="${access}"]`) as HTMLInputElement
+}
+
+async function choose(access: 'read' | 'read_and_change') {
+  await act(async () => {
+    radio(access).checked = true
+    fire(radio(access), 'click')
+  })
+}
+
+const chosen = () =>
+  (['read', 'read_and_change'] as const).filter((a) => radio(a).checked)
+
+function refusal(status: number, code: string) {
+  // The message is the server's, and none of it may reach the page.
+  return new ApiResponseError(new Response(null, { status }), {
+    code,
+    message: 'internal: do not show',
+  })
+}
+
+const alertText = () => clean(shown().querySelector('[role="alert"]'))
+
+const CONTINUE = 'Continue to sign in'
+
+// ---------------------------------------------------------------------------
+
+describe('connecting from More apps', () => {
+  it('tests that the label, the access and this tab are sent', async () => {
+    await mount()
+    await click(button('Connect Slack'))
+    expect(heading()).toBe('Connect Slack')
+    expect(chosen()).toEqual(['read_and_change'])
+
+    await click(button('Use the label work'))
+    await choose('read')
+    reply = {
+      ...overview,
+      request: {
+        id: 'req_new',
+        connector: 'slack',
+        label: 'work',
+        access: 'read',
+        askedAt: '2026-12-26T09:00:00Z',
+        status: 'authorizing',
+      },
+    }
+    await click(button(CONTINUE))
+    expect(sent).toEqual([
+      [
+        'create',
+        { connector: 'slack', label: 'work', access: 'read', tabId: TAB_ID },
+      ],
+    ])
+    expect(heading()).toBe('Waiting for you to finish signing in')
+  })
+
+  it('tests that a label is checked as it is typed, and a bad one is never sent', async () => {
+    await mount()
+    await click(button('Connect Slack'))
+    expect(alertText()).toBe('')
+
+    for (const [typed, problem] of [
+      ['My Work', 'Use only lowercase letters, numbers and hyphens.'],
+      ['2nd', 'Start with a letter.'],
+      ['a'.repeat(25), 'Use 24 characters or fewer.'],
+    ] as const) {
+      await type(typed)
+      expect(alertText()).toBe(problem)
+      expect(field().getAttribute('aria-invalid')).toBe('true')
+      await click(button(CONTINUE))
+      expect(document.activeElement).toBe(field())
+    }
+    await type('')
+    await click(button(CONTINUE))
+    expect(alertText()).toBe('Give the account a label.')
+    expect(sent).toEqual([])
+  })
+
+  it('tests that a label already on this app is caught, by the page or by the server', async () => {
+    await mount()
+    await click(button('Add another account to Gmail'))
+    // Suggestions that are taken aren't suggested.
+    expect(buttonNames(shown())).not.toContain('Use the label work')
+    await type('work')
+    expect(alertText()).toBe(
+      '“work” is already used for Gmail. Pick another label.',
+    )
+    await click(button(CONTINUE))
+    expect(sent).toEqual([])
+
+    await type('office')
+    reply = refusal(409, 'label_taken')
+    await click(button(CONTINUE))
+    expect(sent).toHaveLength(1)
+    expect(alertText()).toBe(
+      '“office” is already used for Gmail. Pick another label.',
+    )
+    expect(field().getAttribute('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(field())
+
+    // Another label takes the refusal away.
+    await type('office-2')
+    expect(alertText()).toBe('')
+  })
+
+  for (const [status, code, line] of [
+    [
+      409,
+      'request_open',
+      'Another sign-in is open. Finish or cancel it first.',
+    ],
+    [
+      422,
+      'limit_reached',
+      'Slack already has 5 of 5 accounts. Disconnect one to add another.',
+    ],
+    [403, 'not_entitled', 'This needs the ultrafast plan.'],
+    [503, 'provider_unreachable', 'Couldn’t reach Composio. Try again.'],
+    [
+      500,
+      'internal',
+      'That didn’t work. Check that BrowserOS is running, then try again.',
+    ],
+  ] as const) {
+    it(`tests that ${code} is told in the page's own words and keeps what was typed`, async () => {
+      await mount()
+      await click(button('Connect Slack'))
+      await type('team')
+      reply = refusal(status, code)
+      await click(button(CONTINUE))
+      expect(alertText()).toBe(line)
+      expect(field().value).toBe('team')
+      expect(clean(shown())).not.toContain('internal')
+    })
+  }
+
+  it('tests that a second press while the first is on its way sends nothing', async () => {
+    await mount()
+    await click(button('Connect Slack'))
+    await type('team')
+    let finish: (next: ConnectorsOverview) => void = () => undefined
+    reply = new Promise((resolve) => {
+      finish = resolve
+    })
+    await click(button(CONTINUE))
+    await click(button('Opening sign-in'))
+    await click(button('Cancel'))
+    await act(async () => finish(fixture('request-authorizing')))
+    await settle()
+    expect(sent).toHaveLength(1)
+  })
+})
+
+describe('what is said before the sign-in', () => {
+  it('tests that it names both pages, and read only adds its line', async () => {
+    await mount()
+    await click(button('Add another account to Gmail'))
+    expect(clean(shown())).toContain(
+      'Next you’ll see Composio, the service Neo uses, then Google. Google’s page may name Composio too. Check which account it shows before you allow it. Agents can’t see these pages.',
+    )
+    const readOnly = 'Google may list more than this. Read only is Neo’s rule.'
+    expect(clean(shown())).not.toContain(readOnly)
+    await choose('read')
+    expect(clean(shown())).toContain(readOnly)
+    // What the app will grant isn't known here, so nothing claims it.
+    expect(clean(shown())).not.toMatch(/grant|permission|scope/i)
+  })
+
+  it('tests that the provider is named by the server and another app by its own name', async () => {
+    overview = { ...fixture('accounts'), providerName: 'Another provider' }
+    await mount()
+    await click(button('Connect Slack'))
+    expect(clean(shown())).toContain(
+      'Next you’ll see Another provider, the service Neo uses, then Slack.',
+    )
+    expect(clean(shown())).not.toContain('Composio')
+  })
+})
+
+describe('asked by an agent', () => {
+  it('tests that the dialog is open already, with the label fixed and who asked and why', async () => {
+    await mount('request-asked')
+    expect(heading()).toBe('Connect Google Calendar')
+    expect(document.activeElement).toBe(shown().querySelector('h2'))
+    expect(field().value).toBe('work')
+    expect(field().hasAttribute('readOnly')).toBe(true)
+    expect(clean(shown())).toContain(
+      'Claude Code asked: Block the showtime on your work calendar',
+    )
+    expect(clean(shown().querySelector('ul')).replace(/\s/g, '')).toBe(
+      'officeoffice@example.test',
+    )
+    expect(clean(shown())).toContain(
+      'If that’s the one, choose Not now and tell Claude Code to use “office”.',
+    )
+  })
+
+  it('tests that Not now declines, and Continue answers with the access and this tab', async () => {
+    await mount('request-asked')
+    reply = fixture('ended-cancelled')
+    await click(button('Not now'))
+    expect(sent).toEqual([['cancel', 'req_asked_1']])
+    expect(dialog()).toBeNull()
+
+    await act(async () => root.render(null))
+    sent = []
+    await mount('request-asked')
+    reply = fixture('request-authorizing')
+    await choose('read')
+    await click(button(CONTINUE))
+    expect(sent).toEqual([
+      ['confirm', 'req_asked_1', { access: 'read', tabId: TAB_ID }],
+    ])
+  })
+
+  it('tests that Escape puts it away without an answer, and the page keeps a way back', async () => {
+    await mount('request-asked')
+    await press('Escape')
+    expect(dialog()).toBeNull()
+    expect(sent).toEqual([])
+
+    // A poll that brings nothing new doesn't bring it back either.
+    await poll(fixture('request-asked'))
+    expect(dialog()).toBeNull()
+    expect(clean(container)).toContain('An account is waiting for your answer')
+    await click(button('Continue'))
+    expect(heading()).toBe('Connect Google Calendar')
+  })
+
+  it('tests that a link to the request opens it, and closing drops the link', async () => {
+    await mount('request-asked')
+    await press('Escape')
+    await act(async () => root.render(null))
+    await mount('request-asked', '/connectors?request=req_asked_1')
+    expect(heading()).toBe('Connect Google Calendar')
+    await press('Escape')
+    expect(dialog()).toBeNull()
+    expect(address).toBe('/connectors')
+  })
+
+  it('tests that a link to a request that is over opens nothing', async () => {
+    await mount('ended-cancelled', '/connectors?request=req_ended_cancelled')
+    expect(dialog()).toBeNull()
+    expect(clean(container)).toContain('Google Calendar isn’t connected')
+  })
+
+  it('tests that an app the overview does not list is still called by its name', async () => {
+    overview = withRequest('request-asked', { connector: 'notion' })
+    await mount()
+    expect(heading()).toBe('Connect Notion')
+  })
+})
+
+describe('while signing in', () => {
+  it('tests that waiting says so, and opening again sends the same access and nothing else', async () => {
+    overview = withRequest('request-authorizing', { access: 'read' })
+    await mount()
+    expect(heading()).toBe('Waiting for you to finish signing in')
+    expect(clean(shown())).toContain(
+      'Neo opened the sign-in page in another tab.',
+    )
+    await click(button('Open sign-in again'))
+    expect(sent).toEqual([
+      ['confirm', 'req_auth_1', { access: 'read', tabId: TAB_ID }],
+    ])
+    reply = fixture('ended-cancelled')
+    await click(button('Cancel'))
+    expect(sent.at(-1)).toEqual(['cancel', 'req_auth_1'])
+    expect(dialog()).toBeNull()
+  })
+
+  for (const [name, id, access] of [
+    ['request-paused-closed', 'req_paused_closed_1', 'read_and_change'],
+    ['request-paused-no-window', 'req_paused_window_1', 'read'],
+  ] as const) {
+    it(`tests that ${name} says so and can be opened again`, async () => {
+      await mount(name)
+      expect(heading()).toBe('The sign-in page was closed')
+      expect(clean(shown())).toContain('Nothing was connected.')
+      await click(button('Open sign-in again'))
+      expect(sent).toEqual([['confirm', id, { access, tabId: TAB_ID }]])
+    })
+  }
+
+  it('tests that a failure is told for its own request and not for the next one', async () => {
+    await mount('request-authorizing')
+    reply = refusal(503, 'provider_unreachable')
+    await click(button('Open sign-in again'))
+    expect(alertText()).toBe('Couldn’t reach Composio. Try again.')
+    await poll(fixture('request-asked'))
+    expect(heading()).toBe('Connect Google Calendar')
+    expect(alertText()).toBe('')
+  })
+
+  it('tests that a pause with no access on record asks for it instead of picking one', async () => {
+    overview = withRequest('request-paused-closed', { access: undefined })
+    await mount()
+    expect(heading()).toBe('Connect Google Calendar')
+    expect(buttonNames(shown())).not.toContain('Open sign-in again')
+  })
+
+  it('tests that a dialog put away comes back when the sign-in moves on', async () => {
+    await mount('request-authorizing')
+    await press('Escape')
+    expect(clean(container)).toContain('Waiting for you to finish signing in')
+    await poll(fixture('request-paused-closed'))
+    expect(heading()).toBe('The sign-in page was closed')
+  })
+
+  it('tests that the page asks again every two seconds, and stops when the request is over', async () => {
+    await mount('request-authorizing')
+    const before = reads
+    await settle(2100)
+    expect(reads).toBe(before + 1)
+
+    overview = fixture('ended-failed')
+    await settle(2100)
+    const last = reads
+    expect(last).toBeGreaterThan(before + 1)
+    await settle(2300)
+    expect(reads).toBe(last)
+  }, 15_000)
+
+  it('tests that nothing is polled without a request', async () => {
+    await mount('accounts')
+    const before = reads
+    await settle(2300)
+    expect(reads).toBe(before)
+  }, 10_000)
+})
+
+describe('how it comes out', () => {
+  /** Gmail as work, connected by the request the page was following. */
+  function connected(label: string, address: string): ConnectorsOverview {
+    const base = fixture('accounts')
+    const [gmail] = base.connectors
+    if (!gmail) throw new Error('the fixture has no connector')
+    return {
+      ...base,
+      connectors: [
+        {
+          ...gmail,
+          accounts: [
+            ...gmail.accounts,
+            {
+              id: 'acc_new',
+              label,
+              address,
+              addressConfirmed: true,
+              status: 'connected',
+              access: 'read',
+              connectedAt: '2026-12-26T09:10:00Z',
+            },
+          ],
+        },
+      ],
+    }
+  }
+  const following = (askedBy?: string) =>
+    withRequest('request-authorizing', {
+      connector: 'gmail',
+      label: 'office',
+      askedBy,
+    })
+
+  it('tests that a finished sign-in closes the dialog, shows the row and says so once', async () => {
+    overview = following()
+    await mount()
+    await poll(connected('office', 'office@example.test'))
+    expect(dialog()).toBeNull()
+    expect(clean(row('office'))).toContain('office@example.test')
+    expect(toasts).toEqual([
+      expect.objectContaining({
+        title: 'Connected Gmail as office · office@example.test',
+      }),
+    ])
+    expect(toasts[0]?.description).toBeUndefined()
+    await poll(overview)
+    expect(toasts).toHaveLength(1)
+  })
+
+  it('tests that an agent that asked may need a word', async () => {
+    overview = following('Claude Code')
+    await mount()
+    await poll(connected('office', 'office@example.test'))
+    expect(toasts[0]?.description).toBe(
+      'If Claude Code stopped waiting, tell it to continue.',
+    )
+  })
+
+  it('tests that an address already under another label is said at that moment', async () => {
+    overview = following()
+    await mount()
+    await poll(connected('office', 'work@example.test'))
+    expect(heading()).toBe('That account is already connected')
+    expect(clean(shown())).toContain(
+      'work@example.test is saved as “work” too. Agents can use it under each label.',
+    )
+    await click(button('Done'))
+    expect(dialog()).toBeNull()
+    expect(sent).toEqual([])
+  })
+
+  for (const [status, title, line] of [
+    ['failed', 'Sign-in didn’t finish', 'Nothing was connected.'],
+    [
+      'timed_out',
+      'Google Calendar isn’t connected',
+      'The sign-in ran out of time. Nothing was connected.',
+    ],
+  ] as const) {
+    it(`tests that ${status} is told in the dialog and never as a refusal`, async () => {
+      await mount('request-authorizing')
+      await poll(endedAs(status))
+      expect(heading()).toBe(title)
+      expect(clean(shown())).toContain(line)
+      expect(clean(document.body)).not.toMatch(/declined|refused|denied/i)
+
+      await click(button('Try again'))
+      expect(heading()).toBe('Connect Google Calendar')
+      expect(field().value).toBe('work')
+      await click(button('Cancel'))
+      // The card stays once the dialog has told it.
+      expect(clean(container)).toContain(title)
+      expect(sent).toEqual([])
+    })
+  }
+
+  it('tests that an ending nobody was looking at is announced on the page', async () => {
+    await mount('request-authorizing')
+    await press('Escape')
+    await poll(endedAs('failed'))
+    expect(dialog()).toBeNull()
+    const said = [...container.querySelectorAll('[role="status"]')].map(clean)
+    expect(said.filter(Boolean)).toEqual(['Sign-in didn’t finish'])
+  })
+})
+
+describe('the card of a request that ended', () => {
+  for (const [name, title, line] of [
+    [
+      'ended-cancelled',
+      'Google Calendar isn’t connected',
+      'Claude Code asked to connect Google Calendar as work · declined',
+    ],
+    [
+      'ended-timed-out',
+      'Google Calendar isn’t connected',
+      'Claude Code asked to connect Google Calendar as work · timed out',
+    ],
+    [
+      'ended-failed',
+      'Sign-in didn’t finish',
+      'Claude Code asked to connect Google Calendar as work',
+    ],
+  ] as const) {
+    it(`tests that ${name} says what happened`, async () => {
+      await mount(name)
+      expect(dialog()).toBeNull()
+      const card = button('Dismiss').parentElement?.parentElement
+      expect(clean(card)).toBe(`${title}${line}DismissContinue`)
+    })
+  }
+
+  it('tests that Continue starts a request for the same app and label', async () => {
+    await mount('ended-failed')
+    await click(button('Continue'))
+    expect(field().value).toBe('work')
+    expect(field().hasAttribute('readOnly')).toBe(true)
+    reply = fixture('request-authorizing')
+    await click(button(CONTINUE))
+    expect(sent).toEqual([
+      [
+        'create',
+        {
+          connector: 'googlecalendar',
+          label: 'work',
+          access: 'read_and_change',
+          tabId: TAB_ID,
+        },
+      ],
+    ])
+  })
+
+  it('tests that Dismiss clears it by its id', async () => {
+    await mount('ended-timed-out')
+    const { ended } = overview
+    reply = { ...overview, ended: null }
+    await click(button('Dismiss'))
+    expect(sent).toEqual([['cancel', ended?.id]])
+    expect(clean(container)).not.toContain('timed out')
+  })
+
+  it('tests that a card that could not be dismissed stays and says why', async () => {
+    await mount('ended-failed')
+    reply = refusal(500, 'internal')
+    await click(button('Dismiss'))
+    expect(clean(container.querySelector('[role="alert"]'))).toBe(
+      'That didn’t work. Check that BrowserOS is running, then try again.',
+    )
+    expect(clean(container)).toContain('Sign-in didn’t finish')
+  })
+})
+
+describe('reconnecting', () => {
+  it('tests that it sends the account, the chosen access and this tab, for that row only', async () => {
+    await mount('accounts')
+    const sibling = row('work').outerHTML
+    await click(button('Reconnect personal on Gmail'))
+    expect(heading()).toBe('Reconnect Gmail')
+    expect(field().value).toBe('personal')
+    expect(field().hasAttribute('readOnly')).toBe(true)
+    expect(chosen()).toEqual(['read'])
+
+    await choose('read_and_change')
+    await click(button(CONTINUE))
+    expect(sent).toEqual([
+      [
+        'create',
+        {
+          accountId: 'acc_gmail_personal',
+          access: 'read_and_change',
+          tabId: TAB_ID,
+        },
+      ],
+    ])
+    expect(row('work').outerHTML).toBe(sibling)
+  })
+})
+
+describe('which account came back', () => {
+  const QUESTIONS = [
+    {
+      name: 'both addresses',
+      request: {},
+      says: [
+        'You signed in to a different account',
+        '“work” was old@example.test. This is new@example.test.',
+      ],
+    },
+    {
+      name: 'only the old address',
+      request: {
+        question: 'same_account',
+        signedIn: { confirmed: false },
+      },
+      says: [
+        'Is this the same account as before?',
+        '“work” was old@example.test. Neo couldn’t read the address you just signed in with.',
+      ],
+    },
+    {
+      name: 'only the new address, unconfirmed',
+      request: {
+        question: 'same_account',
+        previous: { confirmed: false },
+        signedIn: { address: 'new@example.test', confirmed: false },
+      },
+      says: [
+        'This is new@example.test (unconfirmed). Neo doesn’t know which address “work” had.',
+      ],
+    },
+    {
+      name: 'neither address',
+      request: {
+        question: 'same_account',
+        previous: { confirmed: false },
+        signedIn: { confirmed: false },
+      },
+      says: ['Neo couldn’t read the address.'],
+    },
+  ] satisfies {
+    name: string
+    request: Partial<ConnectorConnectRequest>
+    says: string[]
+  }[]
+  for (const { name, request, says } of QUESTIONS) {
+    it(`tests that it is asked with ${name}`, async () => {
+      overview = withRequest('request-confirm-different', request)
+      await mount()
+      for (const words of says) expect(clean(shown())).toContain(words)
+      expect(clean(shown())).toContain(
+        'Agents will use this account every time they’re told “work”.',
+      )
+      expect(clean(shown())).toMatch(/“work” was first connected on \w+ \w+\./)
+      expect(chosen()).toEqual([])
+    })
+  }
+
+  for (const [question, answer, sameAccount] of [
+    ['request-confirm-different', 'Use this account', false],
+    ['request-confirm-same', 'Same account', true],
+    ['request-confirm-same', 'A different account', false],
+  ] as const) {
+    it(`tests that “${answer}” needs an access first, then sends both together`, async () => {
+      await mount(question)
+      const id = overview.request?.id
+      await click(button(answer))
+      expect(sent).toEqual([])
+      expect(alertText()).toBe('Choose what agents may do with it first.')
+
+      await choose('read')
+      expect(alertText()).toBe('')
+      reply = { ...overview, request: null }
+      await click(button(answer))
+      expect(sent).toEqual([['confirm', id, { sameAccount, access: 'read' }]])
+      expect(dialog()).toBeNull()
+    })
+  }
+
+  it('tests that signing in again sends the access already on the request, not the one picked here', async () => {
+    await mount('request-confirm-different')
+    await choose('read')
+    await click(button('Sign in again'))
+    expect(sent).toEqual([
+      [
+        'confirm',
+        'req_confirm_diff_1',
+        { access: 'read_and_change', tabId: TAB_ID },
+      ],
+    ])
+  })
+
+  for (const question of [
+    'request-confirm-different',
+    'request-confirm-same',
+  ]) {
+    it(`tests that ${question} can be cancelled`, async () => {
+      await mount(question)
+      const id = overview.request?.id
+      await click(button('Cancel'))
+      expect(sent).toEqual([['cancel', id]])
+    })
+  }
+})
+
+describe('an account’s own actions', () => {
+  it('tests that another access is sent by itself and the answer is shown', async () => {
+    await mount('accounts')
+    const control = 'Access for work on Gmail:'
+    await click(button(`${control}Can read and change`))
+    const next = fixture('accounts')
+    const account = next.connectors[0]?.accounts[0]
+    if (account) account.access = 'read'
+    reply = next
+    await click(button('Can read only', row('work')))
+    expect(sent).toEqual([['update', 'acc_gmail_work', { access: 'read' }]])
+    expect(buttonNames(row('work'))[0]).toBe(`${control}Can read only`)
+
+    // Picking what is already set changes nothing.
+    await click(button(`${control}Can read only`))
+    await click(button('Can read only', row('work')))
+    expect(sent).toHaveLength(1)
+  })
+
+  it('tests that an access that was not saved goes back, and says so', async () => {
+    await mount('accounts')
+    await click(button('Access for work on Gmail:Can read and change'))
+    reply = refusal(503, 'not_set_up')
+    await click(button('Can read only', row('work')))
+    expect(buttonNames(row('work'))[0]).toBe(
+      'Access for work on Gmail:Can read and change',
+    )
+    expect(toasts).toEqual([
+      expect.objectContaining({
+        title: 'Couldn’t change the access',
+        status: 'error',
+      }),
+    ])
+  })
+
+  async function menu(item: string, label = 'work') {
+    await click(button(`More for ${label} on Gmail`))
+    await click(button(item))
+  }
+
+  it('tests that renaming warns, sends the label, and shows the new row', async () => {
+    await mount('accounts')
+    await menu('Rename')
+    expect(heading()).toBe('Rename work on Gmail')
+    expect(clean(shown())).toContain(
+      'Scripts and instructions that say “work” won’t find this account after you rename it.',
+    )
+    expect(field().value).toBe('work')
+    await type('office')
+    const next = fixture('accounts')
+    const account = next.connectors[0]?.accounts[0]
+    if (account) account.label = 'office'
+    reply = next
+    await click(button('Rename', shown()))
+    expect(sent).toEqual([['update', 'acc_gmail_work', { label: 'office' }]])
+    expect(dialog()).toBeNull()
+    expect(clean(row('office'))).toContain('work@example.test')
+  })
+
+  it('tests that a label in use is said on the field, by the page or by the server', async () => {
+    await mount('accounts')
+    await menu('Rename')
+    await type('personal')
+    await click(button('Rename', shown()))
+    expect(sent).toEqual([])
+    expect(alertText()).toBe(
+      '“personal” is already used for Gmail. Pick another label.',
+    )
+
+    await type('office')
+    reply = refusal(409, 'label_taken')
+    await click(button('Rename', shown()))
+    expect(alertText()).toBe(
+      '“office” is already used for Gmail. Pick another label.',
+    )
+    expect(document.activeElement).toBe(field())
+  })
+
+  it('tests that Check address sends one request and says what came back', async () => {
+    await mount('accounts')
+    await menu('Check address')
+    expect(sent).toEqual([['check', 'acc_gmail_work']])
+    expect(toasts).toEqual([
+      expect.objectContaining({
+        title: 'Address confirmed',
+        description: 'work@example.test',
+      }),
+    ])
+  })
+
+  it('tests that disconnecting says what it does first, and Cancel sends nothing', async () => {
+    await mount('accounts')
+    await menu('Disconnect')
+    expect(heading()).toBe('Disconnect work from Gmail?')
+    const facts = [...shown().querySelectorAll('li')].map(clean)
+    expect(facts).toEqual([
+      'Agents lose work@example.test now.',
+      'Anything already sent or changed stays.',
+      'To remove the permission at Google too, open your Google Account’s security page and look for Composio.',
+    ])
+    await click(button('Cancel'))
+    expect(dialog()).toBeNull()
+    expect(sent).toEqual([])
+    expect(document.activeElement).toBe(button('More for work on Gmail'))
+
+    await menu('Disconnect')
+    reply = fixture('removing')
+    await click(button('Disconnect', shown()))
+    expect(sent).toEqual([['disconnect', 'acc_gmail_work']])
+    expect(dialog()).toBeNull()
+  })
+
+  it('tests that focus goes to the list when the row left with its button', async () => {
+    await mount('accounts')
+    await menu('Disconnect')
+    reply = fixture('ready-empty')
+    await click(button('Disconnect', shown()))
+    expect(clean(document.activeElement)).toBe('Your apps')
+  })
+
+  it('tests that an account being removed offers nothing', async () => {
+    await mount('removing')
+    expect(buttonNames(row('old-work'))).toEqual([])
+    expect(buttonNames(row('work')).length).toBeGreaterThan(0)
+  })
+
+  it('tests that an expired account offers no address check', async () => {
+    await mount('accounts')
+    await click(button('More for personal on Gmail'))
+    const items = document.querySelector('[data-morph-popover-portal]')
+    expect(items && buttonNames(items)).toEqual(['Rename', 'Disconnect'])
+  })
+})
+
+describe('no more accounts', () => {
+  it('tests that a full app and a plan each have their own last row and send nothing', async () => {
+    await mount('limit-reached')
+    const last = () =>
+      container.querySelector('ul[aria-label="Gmail accounts"] > li:last-child')
+    expect(clean(last())).toBe(
+      '5 of 5 accounts. Disconnect one to add another.',
+    )
+    expect(last()?.querySelector('button, a')).toBeNull()
+    await act(async () => root.render(null))
+
+    await mount('plan-required')
+    expect(clean(last())).toContain('Add another account')
+    expect(last()?.querySelector('button')).toBeNull()
+    expect(last()?.querySelector('a')?.getAttribute('href')).toBe('/pro')
+    expect(sent).toEqual([])
+  })
+})
+
+describe('keyboard and screen readers', () => {
+  const DIALOGS = [
+    'request-asked',
+    'request-authorizing',
+    'request-paused-closed',
+    'request-paused-no-window',
+    'request-confirm-different',
+    'request-confirm-same',
+  ]
+  for (const name of DIALOGS) {
+    it(`tests that ${name} is named by its heading, starts there, and keeps Tab inside`, async () => {
+      await mount(name)
+      const title = shown().querySelector('h2')
+      expect(shown().getAttribute('aria-labelledby')).toBe(title?.id as string)
+      expect(document.activeElement).toBe(title)
+
+      const stops = [...shown().querySelectorAll<HTMLElement>('button, input')]
+      for (const stop of stops) {
+        expect(stop.hasAttribute('disabled')).toBe(false)
+        const classes = `${stop.className} ${stop.closest('label')?.className}`
+        expect(classes).toMatch(/focus-visible:ring/)
+      }
+      stops.at(-1)?.focus()
+      await press('Tab')
+      expect(document.activeElement).toBe(stops[0] as Element)
+      await press('Tab', { shiftKey: true })
+      expect(document.activeElement).toBe(stops.at(-1) as Element)
+
+      await press('Escape')
+      expect(dialog()).toBeNull()
+      expect(sent).toEqual([])
+    })
+  }
+
+  it('tests that closing gives focus back to the button that opened it', async () => {
+    await mount('accounts')
+    await click(button('Connect Slack'))
+    expect(document.activeElement).toBe(field())
+    await press('Escape')
+    expect(document.activeElement).toBe(button('Connect Slack'))
+  })
+
+  it('tests that a step that changes by itself is said once: its title by focus, the rest by one region', async () => {
+    await mount('request-authorizing')
+    const region = shown().querySelector('[role="status"]')
+    await poll(fixture('request-paused-closed'))
+    // The same node with new words, or a screen reader stays quiet.
+    expect(shown().querySelector('[role="status"]')).toBe(region)
+    expect(shown().querySelectorAll('[role="status"]')).toHaveLength(1)
+    expect(clean(region)).toBe('Nothing was connected.')
+    expect(document.activeElement).toBe(
+      [...shown().querySelectorAll('h2')].at(-1) as Element,
+    )
+    expect(clean(document.activeElement)).toBe('The sign-in page was closed')
+  })
+
+  it('tests that a dialog, which is drawn outside the page, stays out of session recordings', async () => {
+    await mount('request-asked')
+    expect(shown().closest('.ph-no-capture')).not.toBeNull()
+  })
+})

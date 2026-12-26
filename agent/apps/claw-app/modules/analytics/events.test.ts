@@ -25,5 +25,6 @@ describe('screenEventForPath', () => {
   it('ignores routes without a view event', () => {
     expect(screenEventForPath('/')).toBeNull()
     expect(screenEventForPath('/mcp')).toBeNull()
+    expect(screenEventForPath('/connectors')).toBeNull()
   })
 })

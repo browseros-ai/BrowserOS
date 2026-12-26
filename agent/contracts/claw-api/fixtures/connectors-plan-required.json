@@ -1,0 +1,29 @@
+{
+  "setup": "ready",
+  "keySource": "page",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [
+    {
+      "id": "gmail",
+      "name": "Gmail",
+      "summary": "Read mail, search threads, and send messages.",
+      "logoUrl": "https://assets.example.test/connectors/gmail.svg",
+      "category": "Email",
+      "addAccount": "plan_required",
+      "accounts": [
+        {
+          "id": "acc_gmail_work",
+          "label": "work",
+          "address": "work@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read_and_change",
+          "connectedAt": "2026-12-03T14:30:00Z"
+        }
+      ]
+    }
+  ],
+  "request": null,
+  "ended": null
+}

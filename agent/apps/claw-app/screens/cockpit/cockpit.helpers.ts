@@ -216,11 +216,16 @@ export function roundTimeSaved(ms: number): TimeSaved | null {
 export function homeLede(
   sessions: LiveSessionCardRecord[],
   inControl: LiveSessionCardRecord | null,
+  /** The agent waiting for an account to be connected; its session may have gone quiet. */
+  askingAgent?: string,
 ): string {
   if (inControl) return `You’re helping ${inControl.agentName} with one task.`
-  const waiting = sessions.filter((session) => session.helpRequest)
+  const waiting = sessions
+    .filter((session) => session.helpRequest)
+    .map((session) => session.agentName)
+  if (askingAgent) waiting.push(askingAgent)
   if (waiting.length === 1) {
-    return `${waiting[0]?.agentName} needs your help with one task.`
+    return `${waiting[0]} needs your help with one task.`
   }
   if (waiting.length > 1) return `${waiting.length} tasks need your help.`
   if (sessions.length === 1) return 'Your AI agents are working on one task.'

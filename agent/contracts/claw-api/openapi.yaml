@@ -120,6 +120,20 @@ paths:
     $ref: ./paths/plan.yaml#/forgetThisComputer
   /api/v1/plan/savings:
     $ref: ./paths/plan.yaml#/savings
+  /api/v1/connectors:
+    $ref: ./paths/connectors.yaml#/overview
+  /api/v1/connectors/setup:
+    $ref: ./paths/connectors.yaml#/setup
+  /api/v1/connectors/requests:
+    $ref: ./paths/connectors.yaml#/requests
+  /api/v1/connectors/requests/{id}/confirm:
+    $ref: ./paths/connectors.yaml#/confirmRequest
+  /api/v1/connectors/requests/{id}/cancel:
+    $ref: ./paths/connectors.yaml#/cancelRequest
+  /api/v1/connectors/accounts/{id}:
+    $ref: ./paths/connectors.yaml#/account
+  /api/v1/connectors/accounts/{id}/address:
+    $ref: ./paths/connectors.yaml#/accountAddress
 components:
   parameters:
     SessionId:
@@ -142,6 +156,10 @@ components:
       $ref: ./parameters.yaml#/CheckoutId
     InstallId:
       $ref: ./parameters.yaml#/InstallId
+    ConnectorRequestId:
+      $ref: ./parameters.yaml#/ConnectorRequestId
+    ConnectorAccountId:
+      $ref: ./parameters.yaml#/ConnectorAccountId
   responses:
     BadRequest:
       $ref: ./responses.yaml#/BadRequest
@@ -163,6 +181,10 @@ components:
       $ref: ./responses.yaml#/PlanRateLimited
     BillingUnreachable:
       $ref: ./responses.yaml#/BillingUnreachable
+    ConnectorsForbidden:
+      $ref: ./responses.yaml#/ConnectorsForbidden
+    ConnectorsNotSetUp:
+      $ref: ./responses.yaml#/ConnectorsNotSetUp
   schemas:
     ApiError:
       $ref: ./schemas/common.yaml#/ApiError
@@ -400,3 +422,53 @@ components:
       $ref: ./schemas/plan.yaml#/PlanSavingsPeriods
     PlanSavingsSite:
       $ref: ./schemas/plan.yaml#/PlanSavingsSite
+    ConnectorsSetupState:
+      $ref: ./schemas/connectors.yaml#/ConnectorsSetupState
+    ConnectorsKeySource:
+      $ref: ./schemas/connectors.yaml#/ConnectorsKeySource
+    ConnectorAccess:
+      $ref: ./schemas/connectors.yaml#/ConnectorAccess
+    ConnectorAccountStatus:
+      $ref: ./schemas/connectors.yaml#/ConnectorAccountStatus
+    ConnectorAddAccountPolicy:
+      $ref: ./schemas/connectors.yaml#/ConnectorAddAccountPolicy
+    ConnectorRequestStatus:
+      $ref: ./schemas/connectors.yaml#/ConnectorRequestStatus
+    ConnectorRequestPauseReason:
+      $ref: ./schemas/connectors.yaml#/ConnectorRequestPauseReason
+    ConnectorIdentityQuestion:
+      $ref: ./schemas/connectors.yaml#/ConnectorIdentityQuestion
+    ConnectorEndedRequestStatus:
+      $ref: ./schemas/connectors.yaml#/ConnectorEndedRequestStatus
+    ConnectorErrorCode:
+      $ref: ./schemas/connectors.yaml#/ConnectorErrorCode
+    ConnectorAccountAddress:
+      $ref: ./schemas/connectors.yaml#/ConnectorAccountAddress
+    ConnectorAccount:
+      $ref: ./schemas/connectors.yaml#/ConnectorAccount
+    Connector:
+      $ref: ./schemas/connectors.yaml#/Connector
+    ConnectorConnectRequest:
+      $ref: ./schemas/connectors.yaml#/ConnectorConnectRequest
+    ConnectorEndedRequest:
+      $ref: ./schemas/connectors.yaml#/ConnectorEndedRequest
+    ConnectorsOverview:
+      $ref: ./schemas/connectors.yaml#/ConnectorsOverview
+    SaveConnectorsSetupRequest:
+      $ref: ./schemas/connectors.yaml#/SaveConnectorsSetupRequest
+    StartConnectorAccountRequest:
+      $ref: ./schemas/connectors.yaml#/StartConnectorAccountRequest
+    ReconnectConnectorAccountRequest:
+      $ref: ./schemas/connectors.yaml#/ReconnectConnectorAccountRequest
+    CreateConnectorRequest:
+      $ref: ./schemas/connectors.yaml#/CreateConnectorRequest
+    ContinueConnectorRequest:
+      $ref: ./schemas/connectors.yaml#/ContinueConnectorRequest
+    ConfirmConnectorIdentityRequest:
+      $ref: ./schemas/connectors.yaml#/ConfirmConnectorIdentityRequest
+    ConfirmConnectorRequest:
+      $ref: ./schemas/connectors.yaml#/ConfirmConnectorRequest
+    UpdateConnectorAccountRequest:
+      $ref: ./schemas/connectors.yaml#/UpdateConnectorAccountRequest
+    ConnectorsSetupConflictError:
+      $ref: ./schemas/connectors.yaml#/ConnectorsSetupConflictError

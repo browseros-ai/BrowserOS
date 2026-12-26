@@ -499,6 +499,8 @@ fn allowed_service_edge(source: &str, target: &str) -> bool {
             | ("decisions", "skill_draft")
             // A draft's name follows the same neo- naming rule as every saved skill.
             | ("skill_draft", "skills")
+            // Connectors plan rules ask billing for the ultrafast feature.
+            | ("connectors", "billing")
     )
 }
 
