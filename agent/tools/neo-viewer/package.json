@@ -22,14 +22,14 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource/ibm-plex-sans": "^5.3.1",
     "@novnc/novnc": "^1.7.0",
-    "acorn": "^8.19.0",
+    "acorn": "^8.19.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/node": "^4.3.3",
     "@tailwindcss/oxide": "^4.3.3",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "linkedom": "^0.18.15",
     "tailwindcss": "^4.3.3"
