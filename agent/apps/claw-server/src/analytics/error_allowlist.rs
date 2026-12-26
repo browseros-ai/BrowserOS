@@ -283,6 +283,10 @@ mod tests {
     #[test]
     fn engine_errors_keep_the_identifier_when_it_is_ours() {
         assert_eq!(
+            classify("ReferenceError: read is not defined").label(),
+            "engine:ReferenceError:read"
+        );
+        assert_eq!(
             classify("TypeError: browser.wait(...).forText is not a function").label(),
             "engine:TypeError:browser"
         );
@@ -294,6 +298,59 @@ mod tests {
             classify("ReferenceError: document is not defined").label(),
             "engine:ReferenceError:document"
         );
+    }
+
+    #[test]
+    fn quickjs_property_errors_only_name_exact_sdk_members() {
+        for (name, expected) in [
+            ("unrelated", "engine:TypeError"),
+            ("browser page", "engine:TypeError"),
+            ("content", "engine:TypeError"),
+            ("page.content", "engine:TypeError"),
+            ("person@example.com", "engine:TypeError"),
+            ("click' of null", "engine:TypeError"),
+            ("click", "engine:TypeError:click"),
+            ("page", "engine:TypeError:page"),
+            ("read", "engine:TypeError:read"),
+        ] {
+            for fault in [
+                format!("cannot read property '{name}' of null"),
+                format!("cannot read property '{name}' of undefined"),
+                format!("'{name}' is read-only"),
+            ] {
+                for position in ["", " (run:1:13)"] {
+                    let message = format!("TypeError: {fault}{position}");
+                    assert_eq!(classify(&message).label(), expected, "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quickjs_const_reassignment_does_not_name_read() {
+        assert_eq!(
+            classify("TypeError: 'total' is read-only (run:1:5)").label(),
+            "engine:TypeError"
+        );
+    }
+
+    #[test]
+    fn playwright_hints_do_not_override_quoted_properties() {
+        let hint = ". This run uses Playwright. Replace the old browser.* helpers with page";
+        for (fault, expected) in [
+            (
+                "cannot read property 'list' of undefined",
+                "engine:TypeError:list",
+            ),
+            (
+                "cannot read property 'other' of undefined",
+                "engine:TypeError",
+            ),
+            ("not a function", "engine:TypeError:browser"),
+        ] {
+            let message = format!("TypeError: {fault} (run:1:13){hint}");
+            assert_eq!(classify(&message).label(), expected, "{message}");
+        }
     }
 
     /// The failure class the page handle can still produce: a caller reaching for a
