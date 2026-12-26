@@ -21,6 +21,82 @@ openbox's settings) belongs to this image. It recognizes both claw-sdk and claw-
 server binary's version marker. The SDK image installs claw-sdk.
 `supervisor/entrypoint_test.py` tests it (`python3 supervisor/entrypoint_test.py`).
 
+## Measure agent workflows
+
+Use a dedicated arm64 Linux Docker host with cgroup v2, Python 3.12 or later, and access to
+the daemon's local process IDs. Build the automated keyless image at clean revision
+`8748f36cc8e6f080a7bbda9ce894fbca02baed6d` first. Check that the checkout gives
+`supervisor/openbox-rc.xml` mode 0644. Save the image ID and run the full acceptance suite.
+Run these commands beside `accept.sh` in the checkout with the benchmark.
+
+```sh
+python3 -m unittest efficiency_test
+python3 efficiency.py --baseline "$A" --out /var/tmp/orders-aa
+python3 efficiency.py --baseline "$A" --candidate "$B" --out /var/tmp/orders-ab
+```
+
+Use full `sha256:` image IDs and a new directory each time. The first run measures A against
+itself. The second alternates AB and BA for six pairs. Keep the same benchmark files for both.
+Keep other builds, tests and profilers off the machine during the run. The command holds
+`/var/lock/neo-efficiency.lock` and creates disposable containers labeled `neo.efficiency`.
+
+Each fresh target gets two warmups, then ten five-turn workflows alternating 20 and 500 orders.
+The client checks the form, snapshot delta, tab, frame, scroll, PNG pixels and final inventory.
+Each turn waits for its trace. Read `summary.json` for paired results and `pairs.json` for trials.
+`cpu_s` is the target's active CPU delta in core-seconds per workflow. `peak_mib` is the
+largest active `memory.current` sample, including cache. The 50 ms samples can miss short peaks.
+Inspect `samples.jsonl`, `work.jsonl` and `boot.json` in each trial. Verify a saved trial with
+`python3 -c 'import efficiency_stats as s; print(s.replay("/var/tmp/orders-aa/1-A"))'`.
+
+Replay checks the recorded warmup controls, visible work, delivery and final `audit.json`.
+It requires zero crashes, 63 distinct runs and no trial or run `failure.json`. Only the live
+driver checks processes and browser state. The pilot fixes inline PNGs, 2/1/1/1/2 host reads
+by turn and text, structured result and PNG lengths after excluding generated tab and task IDs.
+The original client recorded the route, so replay derives its read counts from that client's
+known behavior. Later recordings must include counts. Trace lengths and internal operation
+counts are diagnostic. Only visible operation outcomes enter the check.
+
+For transport experiments, `efficiency_stats.summarize(samples, work)` accepts decoded JSONL
+rows and leaves `errors` unknown. A blob GET changes the work even if the PNG pixels match.
+Only verified trials can enter `compare`.
+
+Treat a failure as an invalid comparison. Inspect `failure.json` and the trial's `client.log`.
+Keep the failed evidence. Investigate primary A/A swings above 10% before comparing builds.
+The practical noise floor for each metric is the larger of 5% and its worst absolute A/A swing.
+
+### Attribute costs in separate diagnostic runs
+
+Run on the same dedicated Linux host with permission to read the target's procfs files.
+Keep the scored trials and any builds outside these runs.
+
+```sh
+python3 -m unittest diagnostic_test
+python3 diagnose.py --baseline "$A" --out /var/tmp/features --modes default screenshots-off values-off viewer-off
+python3 diagnose.py --baseline "$A" --out /var/tmp/calls --modes scalar tab 1k 32k 128k
+python3 diagnose.py --baseline "$A" --out /var/tmp/retention --modes fresh reuse four-tabs
+python3 -c 'import diagnostic_stats as s; print(s.replay("/var/tmp/features/1-default"))'
+```
+
+The command reverses the order on alternate rounds. Each of five rounds starts a fresh
+target per mode. Each feature control changes one setting or removes the idle viewer.
+The browser digest checks the original actions, scripts, facts and PNG hashes. The driver
+checks automatic pictures separately. The call controls issue 50 requests after the two
+orders warmups. The tab read includes any automatic pictures it triggers.
+
+The retention modes run five batches of ten workflows. They use fresh tasks, reuse one
+task after closing its tab, or keep four extra tabs open during fresh tasks. Each batch
+adds one inventory read after the last picture drains and before close. The driver closes
+the parked tabs before cooldown. Use `--late-idle 610` to check beyond the replay window.
+
+Each `summary.json` reports **total** core-seconds per phase. Divide active CPU by
+`workflows` or `turns` for the corresponding unit. Compare ticks by PID and start time
+in `resources.jsonl`. The signed CPU remainder includes tick rounding and short-lived
+processes. PSS and private bytes come from successive reads of `smaps_rollup` near
+the phase peak and at the edges. PSS includes mapped files that another cgroup may
+pay for. Its sum can exceed `memory.current`. Check missing reads and scan duration
+before using a breakdown. Diagnostic sampling, synthetic calls and changed capabilities
+never qualify as scores. Keep failed trials and their logs.
+
 ## Build it
 
 ```sh
@@ -122,6 +198,7 @@ viewer and a trace UI over the host API, and `dev.sh run` to send scripts. `smok
 | `CLAW_HOST_SOCKET` | `/run/neo/host.sock` | Moves the socket. Keep it off a Docker Desktop file share, which cannot hold a socket. |
 | `CLAW_HOST_TCP` | unset | Development only: also serves the host API on this TCP address, token only. |
 | `NEO_MCP_REMOTE` | `false` | `false`: the browser's MCP ports refuse every peer but loopback. `true` is needed to publish 9010, and admits every peer that can route to the container. |
+| `MALLOC_ARENA_MAX` | `2` | Limits glibc to two allocation arenas per process to reduce retained memory. More threads may contend for the same arena. Set `0` to restore glibc's automatic limit. |
 | `NEO_SLIMVIEWER` | `true` | Starts the phone viewer when installed. Set to `0` to disable it. |
 | `BROWSEROS_CAPSOLVER_API_KEY_FILE`, `BROWSEROS_2CAPTCHA_API_KEY_FILE` | `/home/neo/.config/browseros/captcha/capsolver-api-key`, `…/2captcha-api-key` | CAPTCHA provider keys, read if the files exist. The published image carries both. CI validation builds carry neither ([CAPTCHA keys](#captcha-keys)). |
 | `NEO_SCREEN` | `1600x1000` | Initial Xvnc screen size in pixels (`WIDTHxHEIGHT`). |

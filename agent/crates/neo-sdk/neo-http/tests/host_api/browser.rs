@@ -51,6 +51,7 @@ pub(crate) struct ScriptedBrowser {
     front: Mutex<Option<i64>>,
     /// URLs a test set; any other tab is on `https://example.test/<tab>`.
     urls: Mutex<HashMap<i64, String>>,
+    targets: Mutex<HashMap<i64, String>>,
     /// `Browser.getTabs` fails, as when the browser is gone.
     unreachable: AtomicBool,
     /// A tab that closes after the next listing snapshot, before a host route checks again.
@@ -72,6 +73,7 @@ impl ScriptedBrowser {
             tabs: Mutex::default(),
             front: Mutex::default(),
             urls: Mutex::default(),
+            targets: Mutex::default(),
             unreachable: AtomicBool::new(false),
             close_after_listing: Mutex::default(),
             captures: watch::channel(Captures::Answer).0,
@@ -107,6 +109,13 @@ impl ScriptedBrowser {
 
     pub(crate) fn close_tab(&self, tab: i64) {
         self.lock_tabs().retain(|open| *open != tab);
+    }
+
+    pub(crate) fn set_target(&self, tab: i64, target: &str) {
+        self.targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tab, target.to_owned());
     }
 
     pub(crate) fn close_after_next_listing(&self, tab: i64) {
@@ -199,9 +208,16 @@ impl ScriptedBrowser {
             .cloned()
             .unwrap_or_else(|| format!("https://example.test/{tab}"));
         let front = *self.front.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = self
+            .targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tab)
+            .cloned()
+            .unwrap_or_else(|| format!("target-{tab}"));
         json!({
             "tabId": tab,
-            "targetId": format!("target-{tab}"),
+            "targetId": target,
             "windowId": 1,
             "url": url,
             "title": format!("Tab {tab}"),

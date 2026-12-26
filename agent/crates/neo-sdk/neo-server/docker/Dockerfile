@@ -144,6 +144,7 @@ RUN set -eu; . /usr/share/neo-sdk/browser.lock; server=$(neo-server-info path); 
 # unauthenticated MCP proxies, 9010 and 9011, to loopback peers: the host drives Neo from
 # inside the container. The CAPTCHA key paths are read if the host puts files there.
 ENV NEO_SCREEN=1600x1000 \
+    MALLOC_ARENA_MAX=2 \
     NEO_DATA_DIR=/data \
     NEO_DOWNLOAD_DIR="" \
     BROWSERCLAW_HOSTED_MODE=1 \
