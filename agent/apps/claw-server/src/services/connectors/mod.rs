@@ -34,9 +34,9 @@ pub use tabs::{
 };
 pub use types::{
     Access, AccountId, AccountStatus, AccountSummary, AccountView, ActionClass, ActionEffect,
-    ActionHints, ActionSummary, Call, CallAuditSnapshot, CallAuditTracker, Called, Confirm,
-    ConnectAsk, ConnectState, ConnectorError, Found, KeySource, NeedsAccountReason, Overview,
-    ProviderAccountId, Refusal, RejectKind, RequestId, RequestView, Search, SendRefused,
+    ActionHints, ActionSummary, Call, CallAuditSnapshot, CallAuditTracker, Called, Catalog,
+    Confirm, ConnectAsk, ConnectState, ConnectorError, Found, KeySource, NeedsAccountReason,
+    Overview, ProviderAccountId, Refusal, RejectKind, RequestId, RequestView, Search, SendRefused,
     SetupStatus,
 };
 
@@ -55,8 +55,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use claw_api::models::{
     Connector as WireConnector, ConnectorAccount as WireConnectorAccount,
     ConnectorAccountStatus as WireConnectorAccountStatus,
-    ConnectorAddAccountPolicy as WireAddAccountPolicy, ConnectorsKeySource as WireKeySource,
-    ConnectorsOverview, ConnectorsSetupState as WireSetupState,
+    ConnectorAddAccountPolicy as WireAddAccountPolicy, ConnectorApp as WireConnectorApp,
+    ConnectorConnectPolicy as WireConnectPolicy, ConnectorsCatalog,
+    ConnectorsKeySource as WireKeySource, ConnectorsOverview,
+    ConnectorsSetupState as WireSetupState,
 };
 use key_store::KeyStore;
 use requests::{OpenRequest, RequestRegistry};
@@ -105,6 +107,8 @@ const MAX_SEARCH_LIMIT: u8 = 10;
 pub struct Waits {
     /// How long the provider's `accounts()` list is cached for `search` and `call` (design 7.5: 30 s).
     pub account_list_ttl: Duration,
+    /// How long the provider's full catalog stays fresh for foreground catalog reads (6 hours).
+    pub catalog_ttl: Duration,
     /// How long hydrated `ActionSpec` entries stay cached.
     pub action_cache_ttl: Duration,
     /// Deadline for a single `Provider::run` call (design 7.3: 60 s).
@@ -143,6 +147,7 @@ impl Default for Waits {
     fn default() -> Self {
         Self {
             account_list_ttl: Duration::from_secs(30),
+            catalog_ttl: Duration::from_secs(6 * 60 * 60),
             action_cache_ttl: Duration::from_secs(10 * 60),
             run_timeout: Duration::from_secs(60),
             file_download_timeout: Duration::from_secs(60),
@@ -211,14 +216,16 @@ impl fmt::Debug for Deps {
     }
 }
 
-/// Controls how [`Connectors::overview_with_freshness`] refreshes cached provider state.
+/// Controls how [`Connectors::overview_with_freshness`] and
+/// [`Connectors::catalog_with_freshness`] refresh cached provider state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewFreshness {
-    /// Background / idle attention poll: warms cold caches once, then reuses cached
+    /// Background / idle poll: warms cold caches once, then reuses cached
     /// provider accounts and catalog without triggering periodic provider traffic.
     Idle,
     /// Foreground Connectors page view (mount / focus): honors the 30-second
-    /// `account_list_ttl` and re-probes `Unreachable` once cooldown has elapsed.
+    /// `account_list_ttl` on overview, the 6-hour `catalog_ttl` on catalog, and
+    /// re-probes `Unreachable` once cooldown has elapsed.
     Foreground,
     /// Explicit manual retry ("Try again"): forces a fresh provider check even when
     /// caches are warm or cooldown is active.
@@ -229,6 +236,21 @@ pub enum OverviewFreshness {
 enum OverviewFetch {
     LocalOnly,
     Provider(OverviewFreshness),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogRefreshMode {
+    Overview {
+        freshness: OverviewFreshness,
+        initial_setup: SetupStatus,
+    },
+    Catalog(OverviewFreshness),
+}
+
+enum FullCatalogFetch {
+    Fetched(Vec<ConnectorInfo>),
+    KeyRejected,
+    Unreachable,
 }
 
 struct RuntimeState {
@@ -246,6 +268,12 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
+    fn is_active_provider(&self, provider: &Arc<dyn Provider>) -> bool {
+        self.provider
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.provider, provider))
+    }
+
     fn sync_overview_reachability(&mut self) {
         if self.setup == SetupStatus::KeyRejected || self.setup == SetupStatus::NotSetUp {
             return;
@@ -275,6 +303,8 @@ struct Inner {
     requests: Mutex<RequestRegistry>,
     /// Serializes authorizing poll / timeout-rescue passes without blocking `cancel()`.
     authorize_poll_lock: Mutex<()>,
+    /// Serializes full-catalog fetches so concurrent cold overview and catalog reads share one walk.
+    catalog_fetch_lock: Mutex<()>,
     /// Shared lock around provider pin preparation: normal calls take a read lock, while
     /// post-sign-in / `check_address` reads hold the write lock across `prepare` and `run`
     /// so no concurrent call can drop an unrecorded account from pins mid-read.
@@ -378,6 +408,7 @@ impl Connectors {
             }),
             requests: Mutex::new(RequestRegistry::default()),
             authorize_poll_lock: Mutex::new(()),
+            catalog_fetch_lock: Mutex::new(()),
             prepare_lock: RwLock::new(()),
             configured_tx,
             request_changes_tx,
@@ -1036,6 +1067,136 @@ impl Connectors {
         self.build_overview(None, OverviewFetch::LocalOnly).await
     }
 
+    /// Builds the full [`Catalog`] of provider apps with managed sign-in from cached state,
+    /// fetching once when cold.
+    pub async fn catalog(&self) -> Catalog {
+        self.catalog_with_freshness(OverviewFreshness::Idle).await
+    }
+
+    /// Builds the full [`Catalog`] honoring [`OverviewFreshness`] cache rules:
+    /// idle reads fetch once when cold, foreground reads refresh after `catalog_ttl` (6 hours)
+    /// or after an earlier catalog failure once cooldown elapses, and manual retries force one
+    /// provider read.
+    pub async fn catalog_with_freshness(&self, freshness: OverviewFreshness) -> Catalog {
+        let has_ultrafast = self.inner.billing.has_feature(ULTRAFAST_FEATURE).await;
+        let connect = compute_catalog_connect_policy(&self.inner.rules, has_ultrafast);
+
+        let built_opt = self.inner.state.lock().await.provider.clone();
+        let Some(built) = built_opt else {
+            return ConnectorsCatalog::new(WireSetupState::NotSetUp, connect, Vec::new());
+        };
+
+        let _ = self
+            .ensure_full_catalog(&built.provider, CatalogRefreshMode::Catalog(freshness))
+            .await;
+
+        let (effective_setup, cached_items) = {
+            let state = self.inner.state.lock().await;
+            if state.provider.is_none() {
+                (SetupStatus::NotSetUp, Vec::new())
+            } else {
+                let items = state
+                    .catalog_cache
+                    .as_ref()
+                    .map(|(list, _)| list.clone())
+                    .unwrap_or_default();
+                (state.setup, items)
+            }
+        };
+
+        let apps = order_catalog_apps(&cached_items);
+        ConnectorsCatalog::new(to_wire_setup(effective_setup), connect, apps)
+    }
+
+    fn is_in_unreachable_cooldown(&self, state: &RuntimeState) -> bool {
+        state
+            .last_unreachable_at
+            .is_some_and(|at| at.elapsed() < self.inner.waits.overview_unreachable_cooldown)
+    }
+
+    /// Coalesces concurrent full-catalog fetches behind `catalog_fetch_lock`, re-checking
+    /// live cache state after acquiring the lock so simultaneous cold `overview` and
+    /// `catalog` reads share a single provider walk.
+    async fn ensure_full_catalog(
+        &self,
+        provider: &Arc<dyn Provider>,
+        mode: CatalogRefreshMode,
+    ) -> Option<FullCatalogFetch> {
+        let _fetch_guard = self.inner.catalog_fetch_lock.lock().await;
+        let should_fetch = {
+            let state = self.inner.state.lock().await;
+            if !state.is_active_provider(provider) || state.setup == SetupStatus::KeyRejected {
+                false
+            } else {
+                let has_cache = state.catalog_cache.is_some();
+                let catalog_fresh = state
+                    .catalog_cache
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() < self.inner.waits.catalog_ttl);
+                let in_cooldown = self.is_in_unreachable_cooldown(&state);
+                match mode {
+                    CatalogRefreshMode::Overview {
+                        freshness,
+                        initial_setup,
+                    } => match freshness {
+                        OverviewFreshness::Idle => !has_cache && !in_cooldown,
+                        OverviewFreshness::Foreground => {
+                            (!has_cache || state.catalog_failed)
+                                && (!in_cooldown || initial_setup != SetupStatus::Unreachable)
+                        }
+                        OverviewFreshness::Retry => {
+                            !has_cache
+                                || state.catalog_failed
+                                || initial_setup == SetupStatus::Unreachable
+                        }
+                    },
+                    CatalogRefreshMode::Catalog(freshness) => match freshness {
+                        OverviewFreshness::Idle => !has_cache && !in_cooldown,
+                        OverviewFreshness::Foreground => {
+                            (!catalog_fresh || state.catalog_failed)
+                                && (!in_cooldown || state.setup != SetupStatus::Unreachable)
+                        }
+                        OverviewFreshness::Retry => true,
+                    },
+                }
+            }
+        };
+        if !should_fetch {
+            return None;
+        }
+        Some(self.fetch_full_catalog(provider).await)
+    }
+
+    /// Fetches the provider's complete catalog, updating `catalog_cache` on success and routing
+    /// `401` through [`Self::decide_non_run_401`] so overview and catalog share one policy.
+    async fn fetch_full_catalog(&self, provider: &Arc<dyn Provider>) -> FullCatalogFetch {
+        match provider.catalog(None).await {
+            Ok(items) => {
+                self.merge_catalog_items(provider, &items, true).await;
+                FullCatalogFetch::Fetched(items)
+            }
+            Err(ProviderError::Unauthorized) => {
+                let decided = self.decide_non_run_401(provider, "catalog").await;
+                if matches!(
+                    decided,
+                    ConnectorError::Refused {
+                        kind: Refusal::KeyRejected,
+                        ..
+                    }
+                ) {
+                    FullCatalogFetch::KeyRejected
+                } else {
+                    self.mark_catalog_unreachable(provider).await;
+                    FullCatalogFetch::Unreachable
+                }
+            }
+            Err(_) => {
+                self.mark_catalog_unreachable(provider).await;
+                FullCatalogFetch::Unreachable
+            }
+        }
+    }
+
     async fn build_overview(
         &self,
         query: Option<&str>,
@@ -1055,9 +1216,7 @@ impl Connectors {
             in_unreachable_cooldown,
         ) = {
             let state = self.inner.state.lock().await;
-            let cooldown = state
-                .last_unreachable_at
-                .is_some_and(|at| at.elapsed() < self.inner.waits.overview_unreachable_cooldown);
+            let cooldown = self.is_in_unreachable_cooldown(&state);
             (
                 state.provider.clone(),
                 state.setup,
@@ -1158,7 +1317,7 @@ impl Connectors {
                     }
                     Err(_) => {
                         accounts_failed = true;
-                        self.mark_accounts_unreachable().await;
+                        self.mark_accounts_unreachable(&built.provider).await;
                         effective_setup = SetupStatus::Unreachable;
                         match cached_account_list {
                             Some(cached) => (cached, true),
@@ -1179,7 +1338,8 @@ impl Connectors {
             if allow_provider_fetch && effective_setup != SetupStatus::KeyRejected {
                 match built.provider.catalog(Some(q)).await {
                     Ok(items) => {
-                        self.merge_catalog_items(&items, false).await;
+                        self.merge_catalog_items(&built.provider, &items, false)
+                            .await;
                         for item in &items {
                             catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
                         }
@@ -1199,7 +1359,7 @@ impl Connectors {
                         ) {
                             effective_setup = SetupStatus::KeyRejected;
                         } else {
-                            self.mark_catalog_unreachable().await;
+                            self.mark_catalog_unreachable(&built.provider).await;
                             effective_setup = SetupStatus::Unreachable;
                         }
                         query_matches = Some(Vec::new());
@@ -1214,7 +1374,7 @@ impl Connectors {
                             && has_catalog_cache
                             && provider_accounts_known)
                         {
-                            self.mark_catalog_unreachable().await;
+                            self.mark_catalog_unreachable(&built.provider).await;
                         }
                         effective_setup = SetupStatus::Unreachable;
                         let needle = q.to_ascii_lowercase();
@@ -1243,52 +1403,42 @@ impl Connectors {
                     .collect();
                 query_matches = Some(fallback);
             }
-        } else {
-            let should_fetch_catalog = match fetch {
-                OverviewFetch::LocalOnly => false,
-                OverviewFetch::Provider(_) if effective_setup == SetupStatus::KeyRejected => false,
-                OverviewFetch::Provider(OverviewFreshness::Idle) => {
-                    !has_catalog_cache && !in_unreachable_cooldown
-                }
-                OverviewFetch::Provider(OverviewFreshness::Foreground) => {
-                    (!has_catalog_cache || catalog_failed)
-                        && (!in_unreachable_cooldown || initial_setup != SetupStatus::Unreachable)
-                }
-                OverviewFetch::Provider(OverviewFreshness::Retry) => {
-                    !has_catalog_cache
-                        || catalog_failed
-                        || initial_setup == SetupStatus::Unreachable
-                }
-            };
-            if should_fetch_catalog {
-                match built.provider.catalog(None).await {
-                    Ok(items) => {
-                        self.merge_catalog_items(&items, true).await;
-                        for item in &items {
-                            catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
-                        }
-                        if effective_setup == SetupStatus::Unreachable && !accounts_failed {
-                            effective_setup = SetupStatus::Ready;
-                        }
+        } else if let OverviewFetch::Provider(freshness) = fetch
+            && effective_setup != SetupStatus::KeyRejected
+        {
+            match self
+                .ensure_full_catalog(
+                    &built.provider,
+                    CatalogRefreshMode::Overview {
+                        freshness,
+                        initial_setup,
+                    },
+                )
+                .await
+            {
+                Some(FullCatalogFetch::Fetched(items)) => {
+                    for item in &items {
+                        catalog_by_id.insert(item.id.to_ascii_lowercase(), item.clone());
                     }
-                    Err(ProviderError::Unauthorized) => {
-                        let decided = self.decide_non_run_401(&built.provider, "catalog").await;
-                        if matches!(
-                            decided,
-                            ConnectorError::Refused {
-                                kind: Refusal::KeyRejected,
-                                ..
-                            }
-                        ) {
-                            effective_setup = SetupStatus::KeyRejected;
-                        } else {
-                            self.mark_catalog_unreachable().await;
-                            effective_setup = SetupStatus::Unreachable;
-                        }
+                    if effective_setup == SetupStatus::Unreachable && !accounts_failed {
+                        effective_setup = SetupStatus::Ready;
                     }
-                    Err(_) => {
-                        self.mark_catalog_unreachable().await;
-                        effective_setup = SetupStatus::Unreachable;
+                }
+                Some(FullCatalogFetch::KeyRejected) => {
+                    effective_setup = SetupStatus::KeyRejected;
+                }
+                Some(FullCatalogFetch::Unreachable) => {
+                    effective_setup = SetupStatus::Unreachable;
+                }
+                None => {
+                    let state = self.inner.state.lock().await;
+                    if state.is_active_provider(&built.provider) {
+                        catalog_by_id.clone_from(&state.catalog_by_id);
+                        if effective_setup == SetupStatus::Ready
+                            && state.setup != SetupStatus::Ready
+                        {
+                            effective_setup = state.setup;
+                        }
                     }
                 }
             }
@@ -1306,7 +1456,8 @@ impl Connectors {
                 .collect();
             for slug in referenced {
                 if let Ok(items) = built.provider.catalog(Some(&slug)).await {
-                    self.merge_catalog_items(&items, false).await;
+                    self.merge_catalog_items(&built.provider, &items, false)
+                        .await;
                     for item in items {
                         catalog_by_id.insert(item.id.to_ascii_lowercase(), item);
                     }
@@ -1536,8 +1687,16 @@ impl Connectors {
         });
     }
 
-    async fn merge_catalog_items(&self, items: &[ConnectorInfo], set_full_cache: bool) {
+    async fn merge_catalog_items(
+        &self,
+        provider: &Arc<dyn Provider>,
+        items: &[ConnectorInfo],
+        set_full_cache: bool,
+    ) {
         let mut state = self.inner.state.lock().await;
+        if !state.is_active_provider(provider) {
+            return;
+        }
         for item in items {
             state
                 .catalog_by_id
@@ -1550,15 +1709,21 @@ impl Connectors {
         state.sync_overview_reachability();
     }
 
-    async fn mark_accounts_unreachable(&self) {
+    async fn mark_accounts_unreachable(&self, provider: &Arc<dyn Provider>) {
         let mut state = self.inner.state.lock().await;
+        if !state.is_active_provider(provider) {
+            return;
+        }
         state.accounts_failed = true;
         state.last_unreachable_at = Some(Instant::now());
         state.sync_overview_reachability();
     }
 
-    async fn mark_catalog_unreachable(&self) {
+    async fn mark_catalog_unreachable(&self, provider: &Arc<dyn Provider>) {
         let mut state = self.inner.state.lock().await;
+        if !state.is_active_provider(provider) {
+            return;
+        }
         state.catalog_failed = true;
         state.last_unreachable_at = Some(Instant::now());
         state.sync_overview_reachability();
@@ -2492,21 +2657,25 @@ impl Connectors {
         match provider.accounts().await {
             Ok(list) => {
                 let mut state = self.inner.state.lock().await;
-                state.account_list_cache = Some((list.clone(), Instant::now()));
-                state.accounts_failed = false;
-                if state.setup == SetupStatus::KeyRejected {
-                    state.setup = SetupStatus::Ready;
+                if state.is_active_provider(provider) {
+                    state.account_list_cache = Some((list.clone(), Instant::now()));
+                    state.accounts_failed = false;
+                    if state.setup == SetupStatus::KeyRejected {
+                        state.setup = SetupStatus::Ready;
+                    }
+                    state.sync_overview_reachability();
                 }
-                state.sync_overview_reachability();
                 Ok(list)
             }
             Err(ProviderError::Unauthorized) => {
                 let mut state = self.inner.state.lock().await;
-                state.account_list_cache = None;
-                state.accounts_failed = false;
-                state.catalog_failed = false;
-                state.last_unreachable_at = None;
-                state.setup = SetupStatus::KeyRejected;
+                if state.is_active_provider(provider) {
+                    state.account_list_cache = None;
+                    state.accounts_failed = false;
+                    state.catalog_failed = false;
+                    state.last_unreachable_at = None;
+                    state.setup = SetupStatus::KeyRejected;
+                }
                 Err(ConnectorError::refused(
                     Refusal::KeyRejected,
                     "The configured provider key was rejected.",
@@ -2846,6 +3015,49 @@ fn compute_add_account_policy(
         return WireAddAccountPolicy::PlanRequired;
     }
     WireAddAccountPolicy::Allowed
+}
+
+fn compute_catalog_connect_policy(rules: &PlanRules, has_ultrafast: bool) -> WireConnectPolicy {
+    if plan::allows(rules, has_ultrafast, PlanAsk::UseConnectors).is_err() {
+        WireConnectPolicy::PlanRequired
+    } else {
+        WireConnectPolicy::Allowed
+    }
+}
+
+fn order_catalog_apps(items: &[ConnectorInfo]) -> Vec<WireConnectorApp> {
+    let mut by_slug: HashMap<String, &ConnectorInfo> = HashMap::with_capacity(items.len());
+    for item in items {
+        by_slug.entry(item.id.to_ascii_lowercase()).or_insert(item);
+    }
+
+    let mut ordered = Vec::with_capacity(by_slug.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(by_slug.len());
+
+    for &featured in reviewed::FEATURED_CONNECTORS {
+        let key = featured.to_ascii_lowercase();
+        if let Some(info) = by_slug.get(&key)
+            && seen.insert(key)
+        {
+            ordered.push(to_wire_connector_app(info));
+        }
+    }
+
+    for item in items {
+        let key = item.id.to_ascii_lowercase();
+        if seen.insert(key) {
+            ordered.push(to_wire_connector_app(item));
+        }
+    }
+
+    ordered
+}
+
+fn to_wire_connector_app(info: &ConnectorInfo) -> WireConnectorApp {
+    let mut app = WireConnectorApp::new(info.id.clone(), info.name.clone(), info.summary.clone());
+    app.logo_url = info.logo_url.clone();
+    app.category = info.category.clone();
+    app
 }
 
 fn to_wire_setup(setup: SetupStatus) -> WireSetupState {

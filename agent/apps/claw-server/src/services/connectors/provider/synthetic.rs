@@ -209,6 +209,8 @@ struct World {
     delete_outcomes: VecDeque<Result<(), ProviderError>>,
     /// Optional one-shot gate pausing the next `delete()` call (`started`, `release`).
     delete_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// Optional one-shot gate pausing the next `catalog()` call (`started`, `release`).
+    catalog_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// Scripted file downloads and redirects keyed by URL string.
     files: HashMap<String, SyntheticFile>,
     /// Most recently created pending account id from `link()`.
@@ -266,6 +268,7 @@ impl Synthetic {
                 link_urls: VecDeque::new(),
                 delete_outcomes: VecDeque::new(),
                 delete_gate: None,
+                catalog_gate: None,
                 files: HashMap::new(),
                 latest_linked_id: None,
                 requests: Vec::new(),
@@ -403,10 +406,18 @@ impl Synthetic {
         self.lock_world().delete_gate = Some((started, release));
     }
 
+    pub fn gate_next_catalog(&self, started: Arc<Notify>, release: Arc<Notify>) {
+        self.lock_world().catalog_gate = Some((started, release));
+    }
+
     pub fn register_connector(&self, info: ConnectorInfo) {
         let mut world = self.lock_world();
         world.catalog.retain(|existing| existing.id != info.id);
         world.catalog.push(info);
+    }
+
+    pub fn set_catalog(&self, items: Vec<ConnectorInfo>) {
+        self.lock_world().catalog = items;
     }
 
     pub fn register_action(&self, spec: ActionSpec) {
@@ -593,6 +604,11 @@ impl SyntheticProvider {
 #[async_trait::async_trait]
 impl Provider for SyntheticProvider {
     async fn catalog(&self, query: Option<&str>) -> Result<Vec<ConnectorInfo>, ProviderError> {
+        let gate = self.lock_world().catalog_gate.take();
+        if let Some((started, release)) = gate {
+            started.notify_waiters();
+            release.notified().await;
+        }
         let mut world = self.lock_world();
         world.requests.push(RecordedRequest::Catalog {
             user_id: self.user_id.clone(),
