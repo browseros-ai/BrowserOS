@@ -14,6 +14,7 @@ import type {
   ConfirmConnectorRequest,
   Connection,
   ConnectionList,
+  ConnectorsCatalog,
   ConnectorsOverview,
   CreateConnectorRequest,
   FeedbackInvitation,
@@ -125,6 +126,15 @@ export interface GetConnectorsOptions extends GetConnectorsRequest {
   /**
    * Controls cache revalidation via `Cache-Control`: omit for idle background
    * attention polls, pass `'foreground'` for the Connectors page's 30 s cache,
+   * or `'retry'` for an explicit manual retry.
+   */
+  refresh?: ConnectorsRefresh
+}
+
+export interface GetConnectorsCatalogOptions {
+  /**
+   * Controls cache revalidation via `Cache-Control`: omit for cached reads,
+   * pass `'foreground'` for a foreground read that refreshes past 6 hours,
    * or `'retry'` for an explicit manual retry.
    */
   refresh?: ConnectorsRefresh
@@ -625,15 +635,21 @@ export class ClawApiClient {
     request: GetConnectorsOptions = {},
   ): Promise<ConnectorsOverview> {
     const { refresh, ...query } = request
-    const headers =
-      refresh === 'retry'
-        ? { 'Cache-Control': 'no-cache' }
-        : refresh === 'foreground'
-          ? { 'Cache-Control': 'max-age=30' }
-          : undefined
+    const headers = connectorsCacheControl(refresh, 30)
     return this.unwrap(
       await this.client.GET('/api/v1/connectors', {
         params: { query },
+        headers,
+      }),
+    )
+  }
+
+  async getConnectorsCatalog(
+    options: GetConnectorsCatalogOptions = {},
+  ): Promise<ConnectorsCatalog> {
+    const headers = connectorsCacheControl(options.refresh, 21_600)
+    return this.unwrap(
+      await this.client.GET('/api/v1/connectors/catalog', {
         headers,
       }),
     )
@@ -732,4 +748,15 @@ export class ClawApiClient {
       throw new ApiResponseError(errorResponse ?? result.response, result.error)
     }
   }
+}
+
+function connectorsCacheControl(
+  refresh: ConnectorsRefresh | undefined,
+  foregroundMaxAgeSeconds: number,
+): Record<string, string> | undefined {
+  if (refresh === 'retry') return { 'Cache-Control': 'no-cache' }
+  if (refresh === 'foreground') {
+    return { 'Cache-Control': `max-age=${foregroundMaxAgeSeconds}` }
+  }
+  return undefined
 }

@@ -18,6 +18,9 @@ use ulid::Ulid;
 /// Canonical overview returned by `Connectors::overview` and every cockpit mutation route.
 pub type Overview = claw_api::models::ConnectorsOverview;
 
+/// Full app catalog returned by `Connectors::catalog` and `GET /api/v1/connectors/catalog`.
+pub type Catalog = claw_api::models::ConnectorsCatalog;
+
 /// Wire view of an open connect or reconnect request (never carries consent URLs or provider ids).
 pub type RequestView = claw_api::models::ConnectorConnectRequest;
 

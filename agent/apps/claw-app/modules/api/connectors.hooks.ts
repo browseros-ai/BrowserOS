@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Connectors: the apps agents can use without a page, their accounts, and the
- * provider key they run on. Every route answers the whole overview, so a
- * mutation's reply goes into the cache through `storeConnectors`.
+ * provider key they run on. Every route but the catalog answers the whole
+ * overview, so a mutation's reply goes into the cache through `storeConnectors`.
  */
 
 import type {
   ConfirmConnectorIdentityRequest,
   ConnectorAccess,
+  ConnectorsCatalog,
   ConnectorsOverview,
   ReconnectConnectorAccountRequest,
   StartConnectorAccountRequest,
@@ -34,6 +35,18 @@ export const useConnectorsPage = createQuery<ConnectorsOverview>({
   queryKey: ['api', 'connectors', 'page'],
   fetcher: async () =>
     (await apiClient()).getConnectors({ refresh: 'foreground' }),
+})
+
+/**
+ * Every app that can be connected, without accounts. It is a long list that
+ * rarely changes, so only the Connectors page reads it, and its key stays
+ * outside the overview's: a change to an account cancels and rereads everything
+ * under that one.
+ */
+export const useConnectorsCatalog = createQuery<ConnectorsCatalog>({
+  queryKey: ['api', 'connectors-catalog'],
+  fetcher: async () =>
+    (await apiClient()).getConnectorsCatalog({ refresh: 'foreground' }),
 })
 
 /** The connectors matching a search. Pass `skipToken` as the variables when there is none. */

@@ -1,6 +1,6 @@
 //! Connectors cockpit routes: `/api/v1/connectors*` (design section 9).
 //!
-//! Wires all nine cockpit HTTP routes directly to the single `Connectors` instance held in
+//! Wires all ten cockpit HTTP routes directly to the single `Connectors` instance held in
 //! `AppState`. Every response DTO comes from the generated `claw_api::models` crate; this
 //! module derives no `Serialize` of its own (enforced by `tests/dependency_boundaries.rs`).
 //!
@@ -32,8 +32,8 @@ use axum::{
 };
 use browseros_core::TabId;
 use claw_api::models::{
-    ConnectorAccess, ConnectorsOverview, ConnectorsSetupConflictError, SaveConnectorsSetupRequest,
-    UpdateConnectorAccountRequest,
+    ConnectorAccess, ConnectorsCatalog, ConnectorsOverview, ConnectorsSetupConflictError,
+    SaveConnectorsSetupRequest, UpdateConnectorAccountRequest,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -112,6 +112,19 @@ pub(super) async fn overview(
         .await
         .map_err(|source| fail(&request_id, source))?;
     Ok(Json(overview))
+}
+
+/// `GET /api/v1/connectors/catalog` — full provider app list without accounts or key metadata.
+///
+/// Shares [`overview_freshness`] so idle reads reuse the catalog cache, foreground reads
+/// refresh once the cache is older than 6 hours, and manual retries (`no-cache`) force one
+/// provider read.
+pub(super) async fn catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<ConnectorsCatalog> {
+    let freshness = overview_freshness(&headers);
+    Json(state.connectors.catalog_with_freshness(freshness).await)
 }
 
 fn overview_freshness(headers: &HeaderMap) -> OverviewFreshness {

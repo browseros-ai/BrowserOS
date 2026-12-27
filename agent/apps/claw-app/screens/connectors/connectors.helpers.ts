@@ -11,6 +11,7 @@ import type {
   Connector,
   ConnectorAccess,
   ConnectorAccount,
+  ConnectorsCatalog,
 } from '@browseros/claw-api'
 import { ApiResponseError } from '@browseros/claw-api-client'
 
@@ -28,6 +29,43 @@ export function splitConnectors(connectors: Connector[]): {
     yours: connectors.filter((connector) => connector.accounts.length > 0),
     more: connectors.filter((connector) => connector.accounts.length === 0),
   }
+}
+
+/** Every app of the catalog that has no account yet, as the page's lists show them. */
+export function unconnectedApps(
+  { apps, connect }: ConnectorsCatalog,
+  yours: Connector[],
+): Connector[] {
+  const taken = new Set(yours.map((connector) => connector.id))
+  return apps
+    .filter((app) => !taken.has(app.id))
+    .map((app) => ({ ...app, addAccount: connect, accounts: [] }))
+}
+
+/**
+ * The connectors a search finds, those found by name first. Each group keeps
+ * its order, which is the provider's, most used first.
+ */
+export function matchConnectors(
+  connectors: Connector[],
+  query: string,
+): Connector[] {
+  const needle = folded(query)
+  const holds = (value: string | undefined) =>
+    value !== undefined && folded(value).includes(needle)
+  const byName = connectors.filter(({ name }) => holds(name))
+  const named = new Set(byName)
+  const elsewhere = connectors.filter(
+    (connector) =>
+      !named.has(connector) &&
+      [connector.id, connector.category, connector.summary].some(holds),
+  )
+  return [...byName, ...elsewhere]
+}
+
+/** Without case and accents, so "cafe" finds "Café". */
+function folded(value: string): string {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
 }
 
 /** "2 connected", or "1 connected, 1 needs sign-in". */

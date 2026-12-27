@@ -1,7 +1,27 @@
 use claw_api::{
-    ApiError, ConfirmConnectorRequest, ConnectorAccess, ConnectorEndedRequestStatus,
-    ConnectorsOverview, ConnectorsSetupConflictError, CreateConnectorRequest,
+    ApiError, ConfirmConnectorRequest, ConnectorAccess, ConnectorConnectPolicy,
+    ConnectorEndedRequestStatus, ConnectorsCatalog, ConnectorsOverview,
+    ConnectorsSetupConflictError, ConnectorsSetupState, CreateConnectorRequest,
 };
+
+const CATALOG_FIXTURES: &[(&str, &str)] = &[
+    (
+        "connectors-catalog-ready.json",
+        include_str!("../../../contracts/claw-api/fixtures/connectors-catalog-ready.json"),
+    ),
+    (
+        "connectors-catalog-plan-required.json",
+        include_str!("../../../contracts/claw-api/fixtures/connectors-catalog-plan-required.json"),
+    ),
+    (
+        "connectors-catalog-unreachable.json",
+        include_str!("../../../contracts/claw-api/fixtures/connectors-catalog-unreachable.json"),
+    ),
+    (
+        "connectors-catalog-not-set-up.json",
+        include_str!("../../../contracts/claw-api/fixtures/connectors-catalog-not-set-up.json"),
+    ),
+];
 
 const OVERVIEW_FIXTURES: &[(&str, &str)] = &[
     (
@@ -114,6 +134,55 @@ fn connectors_overview_fixtures_round_trip() -> Result<(), serde_json::Error> {
     );
     let failed_json = serde_json::to_value(&failed)?;
     assert!(failed_json["ended"].get("cause").is_none());
+    Ok(())
+}
+
+#[test]
+fn connectors_catalog_fixtures_round_trip() -> Result<(), serde_json::Error> {
+    for (name, raw) in CATALOG_FIXTURES {
+        let catalog: ConnectorsCatalog = serde_json::from_str(raw)?;
+        let encoded = serde_json::to_string(&catalog)?;
+        for marker in ["redirect", "link_token", "ca_", "ak_"] {
+            assert!(
+                !encoded.contains(marker),
+                "{name} serialized output must not contain {marker}"
+            );
+        }
+        let round_tripped: ConnectorsCatalog = serde_json::from_str(&encoded)?;
+        assert_eq!(round_tripped, catalog, "fixture {name}");
+    }
+
+    let ready: ConnectorsCatalog = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-catalog-ready.json"
+    ))?;
+    assert_eq!(ready.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ready.connect, ConnectorConnectPolicy::Allowed);
+    assert_eq!(ready.apps.len(), 150);
+    assert!(ready.apps.iter().any(|app| app.logo_url.is_none()));
+    assert!(ready.apps.iter().any(|app| app.category.is_none()));
+    assert!(
+        ready
+            .apps
+            .iter()
+            .any(|app| app.summary.chars().count() >= 400)
+    );
+
+    let plan_required: ConnectorsCatalog = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-catalog-plan-required.json"
+    ))?;
+    assert_eq!(plan_required.connect, ConnectorConnectPolicy::PlanRequired);
+
+    let unreachable: ConnectorsCatalog = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-catalog-unreachable.json"
+    ))?;
+    assert_eq!(unreachable.setup, ConnectorsSetupState::Unreachable);
+    assert!(!unreachable.apps.is_empty());
+
+    let not_set_up: ConnectorsCatalog = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-catalog-not-set-up.json"
+    ))?;
+    assert_eq!(not_set_up.setup, ConnectorsSetupState::NotSetUp);
+    assert!(not_set_up.apps.is_empty());
     Ok(())
 }
 

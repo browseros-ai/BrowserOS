@@ -16,6 +16,7 @@ import {
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type {
+  ConnectorsCatalog,
   ConnectorsOverview,
   SaveConnectorsSetupRequest,
 } from '@browseros/claw-api'
@@ -42,10 +43,13 @@ const api = await import('@/modules/api/client')
 const posthog = await import('@/modules/analytics/posthog')
 
 let overview: () => Promise<ConnectorsOverview>
+/** The full list of apps. It can't be read unless a test says otherwise. */
+let catalog: () => Promise<ConnectorsCatalog>
 let save: (body: SaveConnectorsSetupRequest) => Promise<ConnectorsOverview>
 let remove: () => Promise<ConnectorsOverview>
 let queries: (string | undefined)[]
 let refreshes: (string | undefined)[]
+let catalogReads: (string | undefined)[]
 let saves: SaveConnectorsSetupRequest[]
 let removals: number
 let captured: unknown[]
@@ -71,6 +75,10 @@ mock.module('@/modules/api/client', () => ({
           connector.name.toLowerCase().includes(query.toLowerCase()),
         ),
       }
+    },
+    getConnectorsCatalog: ({ refresh }: { refresh?: string } = {}) => {
+      catalogReads.push(refresh)
+      return catalog()
     },
     saveConnectorsSetup: (body: SaveConnectorsSetupRequest) => {
       saves.push(body)
@@ -131,10 +139,14 @@ function refusal(status: number, body: Record<string, unknown>) {
 
 beforeEach(async () => {
   overview = async () => fixture('connectors-accounts')
+  catalog = async () => {
+    throw new TypeError('Failed to fetch')
+  }
   save = async () => fixture('connectors-ready-empty')
   remove = async () => fixture('connectors-not-set-up')
   queries = []
   refreshes = []
+  catalogReads = []
   saves = []
   removals = 0
   captured = []
@@ -193,6 +205,11 @@ async function settle(ms = 0) {
 async function mount(name?: string) {
   if (name) overview = async () => fixture(name)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  await open()
+}
+
+/** Goes to the page with what is already cached, as someone coming back does. */
+async function open() {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
@@ -920,6 +937,431 @@ describe('a search the page can no longer offer', () => {
     expect(box()?.value).toBe('slack')
     expect(section('Your apps')).toBeNull()
     expect(clean(section('More apps'))).toContain('Slack')
+  })
+})
+
+describe('every app there is', () => {
+  const box = () => container.querySelector('input[type="search"]')
+  const heading = () => clean(section('More apps')?.querySelector('h2'))
+  const tiles = () => [...(section('More apps')?.querySelectorAll('li') ?? [])]
+  const names = () =>
+    tiles().map((item) => clean(item.querySelector('span:not([aria-hidden])')))
+  const tile = (name: string) => {
+    const found = tiles()[names().indexOf(name)]
+    if (!found) throw new Error(`no tile for ${name}`)
+    return found
+  }
+  const spoken = () => clean(container.querySelector('p[role="status"]'))
+  const SPOKEN = 300
+
+  /** The page with the whole list: 150 apps, or another catalog fixture. */
+  async function mountAll(
+    name = 'connectors-ready-empty',
+    apps = 'connectors-catalog-ready',
+  ) {
+    catalog = async () => fixture<ConnectorsCatalog>(apps)
+    await mount(name)
+  }
+
+  it('tests that the heading counts them, 120 are drawn, and one button adds the rest in place', async () => {
+    await mountAll()
+    expect(heading()).toBe('More apps · 150')
+    const before = tiles()
+    expect(before).toHaveLength(120)
+
+    await click(button('Show all 150 apps'))
+    expect(tiles()).toHaveLength(150)
+    // The very same nodes, in the same places: nothing was drawn again.
+    expect(tiles().slice(0, 120)).toEqual(before)
+    expect(text()).not.toContain('Show all')
+    expect(heading()).toBe('More apps · 150')
+  })
+
+  it('tests that an app with an account is under Your apps and is not counted again', async () => {
+    await mountAll('connectors-accounts')
+    expect(clean(section('Your apps'))).toContain('Gmail')
+    expect(clean(section('Your apps'))).toContain('Google Calendar')
+    expect(heading()).toBe('More apps · 148')
+    await click(button('Show all 148 apps'))
+    expect(names()).not.toContain('Gmail')
+    expect(names()).not.toContain('Google Calendar')
+    expect(new Set(names()).size).toBe(148)
+  })
+
+  it('tests that a list that fits has no button', async () => {
+    const all = fixture<ConnectorsCatalog>('connectors-catalog-ready')
+    catalog = async () => ({ ...all, apps: all.apps.slice(0, 120) })
+    await mount('connectors-ready-empty')
+    expect(tiles()).toHaveLength(120)
+    expect(text()).not.toContain('Show all')
+  })
+
+  it('tests that typing finds an app past the first 120 at once, asking nobody', async () => {
+    await mountAll()
+    expect(names()).not.toContain('Jira')
+    const asked = [queries.length, catalogReads.length]
+
+    await type(box(), 'jira')
+    expect(names()).toEqual(['Jira'])
+    expect(heading()).toBe('More apps · 1')
+    await settle(SPOKEN)
+    expect([queries.length, catalogReads.length]).toEqual(asked)
+
+    await type(box(), '')
+    expect(tiles()).toHaveLength(120)
+    expect(heading()).toBe('More apps · 150')
+  })
+
+  it('tests that the search covers name, id, category and summary, names first, whatever the accents', async () => {
+    await mountAll()
+    await type(box(), 'CAFE')
+    expect(names()).toEqual(['Café Roster'])
+    await type(box(), 'résume')
+    expect(names()).toEqual(['Résumé Vault'])
+    await type(box(), 'googledrive')
+    expect(names()).toEqual(['Google Drive'])
+    await type(box(), 'crm')
+    expect(names()).toContain('Salesforce')
+
+    // "Close" is an app's name, and only a word in what comes before it.
+    const all = fixture<ConnectorsCatalog>('connectors-catalog-ready')
+    const [first, ...rest] = all.apps
+    if (!first) throw new Error('the fixture has no app')
+    const wordy = { ...first, summary: 'Close a thread.' }
+    catalog = async () => ({ ...all, apps: [wordy, ...rest] })
+    await act(async () => root.render(null))
+    await mount()
+    await type(box(), 'close')
+    expect(names().slice(0, 2)).toEqual(['Close', first.name])
+  })
+
+  it('tests that a search narrows Your apps the same way', async () => {
+    await mountAll('connectors-accounts')
+    await type(box(), 'google')
+    expect(clean(section('Your apps'))).toContain('Google Calendar')
+    expect(clean(section('Your apps'))).not.toContain('Gmail')
+    expect(names()).toContain('Google Drive')
+    expect(names()).not.toContain('Google Calendar')
+  })
+
+  it('tests that no match says so at once and is spoken once, when the typing stops', async () => {
+    await mountAll()
+    const said: string[] = []
+    for (const typed of ['z', 'zz', 'zzz']) {
+      await type(box(), typed)
+      said.push(spoken())
+    }
+    expect(text()).toContain('No apps match “zzz”.')
+    expect(section('More apps')).toBeNull()
+    expect(said).toEqual(['', '', ''])
+
+    await settle(SPOKEN)
+    expect(spoken()).toBe('0 apps match “zzz”')
+    const live = [
+      ...container.querySelectorAll('[role="status"], [role="alert"]'),
+    ].filter((region) => clean(region).includes('zzz'))
+    expect(live).toHaveLength(1)
+  })
+
+  it('tests that a search with many matches starts short again, and clearing it goes back to the open list', async () => {
+    await mountAll()
+    await click(button('Show all 150 apps'))
+    await type(box(), 'a')
+    const matches = Number(heading().split('· ')[1])
+    expect(matches).toBeGreaterThan(120)
+    expect(tiles()).toHaveLength(120)
+    expect(button(`Show all ${matches} apps`)).toBeDefined()
+
+    await type(box(), 'zzz')
+    await type(box(), '')
+    expect(tiles()).toHaveLength(150)
+  })
+
+  it('tests that a list that can’t be read leaves the featured apps and the server’s search', async () => {
+    await mount('connectors-accounts')
+    expect(catalogReads).toEqual(['foreground'])
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+
+    await type(box(), 'slack')
+    expect(queries).toEqual([undefined])
+    await settle(SPOKEN)
+    expect(queries).toEqual([undefined, 'slack'])
+    expect(names()).toEqual(['Slack'])
+  })
+
+  it('tests that a list with nothing in it is no list', async () => {
+    await mountAll('connectors-accounts', 'connectors-catalog-not-set-up')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+  })
+
+  it('tests that a list that comes late takes over from the featured apps, mid-search too', async () => {
+    let arrive: (list: ConnectorsCatalog) => void = () => undefined
+    catalog = () =>
+      new Promise((resolve) => {
+        arrive = resolve
+      })
+    await mount('connectors-ready-empty')
+    expect(heading()).toBe('More apps')
+    const featured = names()
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(text()).toContain('No apps match “jira”.')
+
+    await act(async () => arrive(fixture('connectors-catalog-ready')))
+    await settle()
+    expect(names()).toEqual(['Jira'])
+    await type(box(), '')
+    // The featured apps lead the full list, so none of them moved.
+    expect(names().slice(0, featured.length)).toEqual(featured)
+  })
+
+  it('tests that behind a plan every tile links to ultrafast and none can connect', async () => {
+    await mountAll('connectors-ready-empty', 'connectors-catalog-plan-required')
+    expect(tiles()).toHaveLength(8)
+    for (const item of tiles()) {
+      const link = item.querySelector('a')
+      expect(clean(link)).toBe('Get ultrafast')
+      expect(link?.getAttribute('href')).toBe('/pro')
+      expect(item.querySelector('button')).toBeNull()
+    }
+  })
+
+  it('tests that a long summary takes two lines and is all there, and what is missing leaves no trace', async () => {
+    await mountAll()
+    const hubspot = fixture<ConnectorsCatalog>(
+      'connectors-catalog-ready',
+    ).apps.find(({ id }) => id === 'hubspot')
+    expect(hubspot?.summary).toHaveLength(400)
+    const summary = tile('HubSpot').querySelector('[title]')
+    expect(summary?.className).toContain('line-clamp-2')
+    expect(summary?.textContent).toBe(hubspot?.summary as string)
+    expect(summary?.getAttribute('title')).toBe(hubspot?.summary as string)
+
+    // Trello has no logo, and Figma neither a logo nor a category.
+    expect(tile('Trello').querySelector('img')).toBeNull()
+    expect(clean(tile('Trello').querySelector('[aria-hidden]'))).toBe('T')
+    expect(clean(tile('Figma'))).toBe(
+      'FFigmaBrowse design files, comments, and shared component libraries.Connect',
+    )
+    await type(box(), 'undefined')
+    expect(text()).toContain('No apps match “undefined”.')
+  })
+
+  it('tests that logos load lazily, and one that fails falls back to the letter', async () => {
+    await mountAll()
+    const logo = tile('Slack').querySelector('img')
+    expect(logo?.getAttribute('loading')).toBe('lazy')
+    expect(logo?.parentElement?.className).toContain('bg-white')
+    await act(async () => {
+      logo?.dispatchEvent(new Event('error'))
+    })
+    expect(tile('Slack').querySelector('img')).toBeNull()
+    expect(clean(tile('Slack').querySelector('[aria-hidden]'))).toBe('S')
+  })
+
+  it('tests that a list still in hand is not offered while nothing can be connected', async () => {
+    for (const setup of ['unreachable', 'key_rejected'] as const) {
+      await mountAll()
+      overview = async () => ({
+        ...fixture('connectors-ready-empty'),
+        setup,
+        connectors: [],
+      })
+      await act(async () => {
+        await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+      })
+      await settle()
+      expect(section('More apps')).toBeNull()
+      expect(clean(section('Your apps'))).toBe(
+        'Your appsNo apps connected yet.',
+      )
+      await act(async () => root.render(null))
+    }
+  })
+
+  it('tests that Try again reads the list again, once', async () => {
+    await mount('connectors-unreachable')
+    expect(catalogReads).toHaveLength(1)
+    expect(section('More apps')).toBeNull()
+
+    overview = async () => fixture('connectors-ready-empty')
+    catalog = async () => fixture('connectors-catalog-ready')
+    await click(button('Try again'))
+    expect(catalogReads).toHaveLength(2)
+    expect(heading()).toBe('More apps · 150')
+  })
+
+  it('tests that Try again reads a list still fresh again too', async () => {
+    await mountAll()
+    overview = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
+    expect(catalogReads).toHaveLength(1)
+
+    overview = async () => fixture('connectors-ready-empty')
+    await click(button('Try again'))
+    expect(catalogReads).toHaveLength(2)
+  })
+
+  it('tests that the list waits for a key and is read once there is one', async () => {
+    await mountAll('connectors-not-set-up', 'connectors-catalog-not-set-up')
+    const before = catalogReads.length
+    catalog = async () => fixture('connectors-catalog-ready')
+    await submitKey(KEY)
+    expect(catalogReads).toHaveLength(before + 1)
+    expect(heading()).toBe('More apps · 150')
+  })
+
+  it('tests that coming back uses the same list, and a plan’s limit is asked about again', async () => {
+    await mountAll()
+    await act(async () => root.render(null))
+    await open()
+    expect(catalogReads).toHaveLength(1)
+    expect(heading()).toBe('More apps · 150')
+    await act(async () => root.render(null))
+
+    await mountAll('connectors-ready-empty', 'connectors-catalog-plan-required')
+    expect(catalogReads).toHaveLength(2)
+    await act(async () => root.render(null))
+    // They got ultrafast in between.
+    catalog = async () => fixture('connectors-catalog-ready')
+    await open()
+    expect(catalogReads).toHaveLength(3)
+    expect(clean(tile('Slack'))).toContain('Connect')
+  })
+
+  it('tests that a failed catalog refresh on Try again falls back to overview apps and server search', async () => {
+    await mountAll('connectors-accounts')
+    expect(heading()).toBe('More apps · 148')
+
+    overview = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
+
+    overview = async () => fixture('connectors-accounts')
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await click(button('Try again'))
+
+    expect(catalogReads).toHaveLength(2)
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+  })
+
+  it('tests that a failed stale catalog refresh on revisit falls back and recovers on the next visit', async () => {
+    // 1. Stale plan_required catalog fails on revisit.
+    catalog = async () => fixture('connectors-catalog-plan-required')
+    overview = async () => {
+      const ov = fixture<ConnectorsOverview>('connectors-accounts')
+      return {
+        ...ov,
+        connectors: ov.connectors.map((c) => ({
+          ...c,
+          addAccount: 'plan_required' as const,
+        })),
+      }
+    }
+    await mount()
+    expect(catalogReads).toHaveLength(1)
+    await act(async () => root.render(null))
+
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await open()
+    expect(catalogReads).toHaveLength(2)
+    expect(heading()).toBe('More apps')
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+    await act(async () => root.render(null))
+
+    // 2. Stale allowed catalog (> 10 min) fails on revisit, then recovers immediately on next visit.
+    queries.length = 0
+    await mountAll('connectors-accounts')
+    const readsAfterMount = catalogReads.length
+    await act(async () => root.render(null))
+
+    client.setQueryData(
+      ['api', 'connectors-catalog'],
+      fixture('connectors-catalog-ready'),
+      { updatedAt: Date.now() - 660_000 },
+    )
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await open()
+    expect(catalogReads).toHaveLength(readsAfterMount + 1)
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+    await act(async () => root.render(null))
+
+    catalog = async () => fixture('connectors-catalog-ready')
+    await open()
+    expect(catalogReads).toHaveLength(readsAfterMount + 2)
+    expect(heading()).toBe('More apps · 148')
+  })
+
+  it('tests that a non-ready catalog reply with cached apps falls back to overview apps and server search', async () => {
+    await mountAll('connectors-accounts', 'connectors-catalog-unreachable')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+  })
+
+  it('tests that a warm catalog transitioning to an unreachable refresh keeps overview apps and search working', async () => {
+    await mountAll('connectors-accounts')
+    expect(heading()).toBe('More apps · 148')
+    await act(async () => root.render(null))
+
+    client.setQueryData(
+      ['api', 'connectors-catalog'],
+      fixture('connectors-catalog-ready'),
+      { updatedAt: Date.now() - 660_000 },
+    )
+    catalog = async () => fixture('connectors-catalog-unreachable')
+    await open()
+    expect(catalogReads).toHaveLength(2)
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await type(box(), 'slack')
+    await settle(SPOKEN)
+    expect(queries).toContain('slack')
+    await act(async () => root.render(null))
+
+    catalog = async () => fixture('connectors-catalog-ready')
+    await open()
+    expect(catalogReads).toHaveLength(3)
+    expect(heading()).toBe('More apps · 148')
   })
 })
 

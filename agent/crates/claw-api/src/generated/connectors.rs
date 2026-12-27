@@ -242,6 +242,64 @@ impl Default for ConnectorAddAccountPolicy {
     }
 }
 
+/// ConnectorApp : One app available from the provider catalog, without local accounts, request state, or key metadata.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConnectorApp {
+    /// Stable connector slug matching the overview, such as \"googlecalendar\".
+    #[serde(rename = "id")]
+    pub id: String,
+    /// Display name for the app, such as \"Google Calendar\".
+    #[serde(rename = "name")]
+    pub name: String,
+    /// Description of what the app does; the page clamps long summaries.
+    #[serde(rename = "summary")]
+    pub summary: String,
+    /// Optional app icon URL.
+    #[serde(rename = "logoUrl", skip_serializing_if = "Option::is_none")]
+    pub logo_url: Option<String>,
+    /// Optional category label, such as \"Calendar\".
+    #[serde(rename = "category", skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+impl ConnectorApp {
+    /// One app available from the provider catalog, without local accounts, request state, or key metadata.
+    pub fn new(id: String, name: String, summary: String) -> ConnectorApp {
+        ConnectorApp {
+            id,
+            name,
+            summary,
+            logo_url: None,
+            category: None,
+        }
+    }
+}
+
+/// ConnectorConnectPolicy : Whether a first account may be connected on this computer's plan. plan_required when PlanRules refuses UseConnectors.
+/// Whether a first account may be connected on this computer's plan. plan_required when PlanRules refuses UseConnectors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum ConnectorConnectPolicy {
+    #[serde(rename = "allowed")]
+    Allowed,
+    #[serde(rename = "plan_required")]
+    PlanRequired,
+}
+
+impl std::fmt::Display for ConnectorConnectPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Allowed => write!(f, "allowed"),
+            Self::PlanRequired => write!(f, "plan_required"),
+        }
+    }
+}
+
+impl Default for ConnectorConnectPolicy {
+    fn default() -> ConnectorConnectPolicy {
+        Self::Allowed
+    }
+}
+
 /// ConnectorConnectRequest : The single open connect or reconnect request waiting on the person. Never carries a consent link or provider account id.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConnectorConnectRequest {
@@ -501,6 +559,33 @@ impl std::fmt::Display for ConnectorRequestStatus {
 impl Default for ConnectorRequestStatus {
     fn default() -> ConnectorRequestStatus {
         Self::Asked
+    }
+}
+
+/// ConnectorsCatalog : Full list of apps that can be connected from the provider catalog, separate from the overview so periodic background polls stay small.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConnectorsCatalog {
+    #[serde(rename = "setup")]
+    pub setup: models::ConnectorsSetupState,
+    #[serde(rename = "connect")]
+    pub connect: models::ConnectorConnectPolicy,
+    /// Every app the provider offers with managed sign-in: featured apps first in FEATURED_CONNECTORS order, then the rest in the provider's order, with no duplicates.
+    #[serde(rename = "apps")]
+    pub apps: Vec<models::ConnectorApp>,
+}
+
+impl ConnectorsCatalog {
+    /// Full list of apps that can be connected from the provider catalog, separate from the overview so periodic background polls stay small.
+    pub fn new(
+        setup: models::ConnectorsSetupState,
+        connect: models::ConnectorConnectPolicy,
+        apps: Vec<models::ConnectorApp>,
+    ) -> ConnectorsCatalog {
+        ConnectorsCatalog {
+            setup,
+            connect,
+            apps,
+        }
     }
 }
 

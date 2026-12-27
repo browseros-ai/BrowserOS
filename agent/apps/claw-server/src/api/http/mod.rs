@@ -162,6 +162,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/v1/plan/portal", post(plan::portal))
         .route("/api/v1/plan/refresh", post(plan::refresh))
         .route("/api/v1/connectors", get(connectors::overview))
+        .route("/api/v1/connectors/catalog", get(connectors::catalog))
         .route(
             "/api/v1/connectors/setup",
             put(connectors::save_setup).delete(connectors::remove_setup),

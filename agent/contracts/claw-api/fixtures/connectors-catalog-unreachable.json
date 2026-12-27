@@ -1,0 +1,62 @@
+{
+  "setup": "unreachable",
+  "connect": "allowed",
+  "apps": [
+    {
+      "id": "gmail",
+      "name": "Gmail",
+      "summary": "Read mail, search threads, and send messages.",
+      "logoUrl": "https://assets.example.test/connectors/gmail.svg",
+      "category": "Email"
+    },
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "summary": "Check availability and manage events.",
+      "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
+      "category": "Calendar"
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "summary": "Read channels and post workspace messages.",
+      "logoUrl": "https://assets.example.test/connectors/slack.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "googledrive",
+      "name": "Google Drive",
+      "summary": "Search files, read documents, and organize shared folders.",
+      "logoUrl": "https://assets.example.test/connectors/googledrive.svg",
+      "category": "Files"
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "summary": "Inspect pull requests, issues, commits, and repository code.",
+      "logoUrl": "https://assets.example.test/connectors/github.svg",
+      "category": "Code"
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "summary": "Track engineering issues, cycles, projects, and team roadmaps.",
+      "logoUrl": "https://assets.example.test/connectors/linear.svg",
+      "category": "Issues"
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "summary": "Search pages, read wikis, and update structured databases.",
+      "logoUrl": "https://assets.example.test/connectors/notion.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "jira",
+      "name": "Jira",
+      "summary": "Track software issues, sprints, boards, and release backlogs.",
+      "logoUrl": "https://assets.example.test/connectors/jira.svg",
+      "category": "Issues"
+    }
+  ]
+}

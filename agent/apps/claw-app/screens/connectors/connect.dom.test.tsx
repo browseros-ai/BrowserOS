@@ -22,6 +22,7 @@ import type {
   Connector,
   ConnectorConnectRequest,
   ConnectorEndedRequest,
+  ConnectorsCatalog,
   ConnectorsOverview,
 } from '@browseros/claw-api'
 import { ApiResponseError } from '@browseros/claw-api-client'
@@ -70,6 +71,9 @@ let reads: number
 let pageReads: number
 /** Set to make the page's own reads fail while the sidebar's still answer. */
 let pageReadFails: boolean
+/** The full list of apps, or nothing while it can't be read. */
+let catalog: ConnectorsCatalog | undefined
+let catalogReads: number
 let toasts: { title?: ReactNode; description?: ReactNode }[]
 let opened: unknown[]
 let captured: unknown[]
@@ -110,6 +114,11 @@ mock.module('@/modules/api/client', () => ({
           id.includes(query) || name.toLowerCase().includes(query),
       )
       return { ...overview, connectors }
+    },
+    getConnectorsCatalog: async () => {
+      catalogReads += 1
+      if (!catalog) throw new TypeError('Failed to fetch')
+      return catalog
     },
     createConnectorRequest: (body: unknown) => change('create', body),
     confirmConnectorRequest: ({ id, body }: { id: string; body: unknown }) =>
@@ -169,6 +178,8 @@ beforeEach(async () => {
   reads = 0
   pageReads = 0
   pageReadFails = false
+  catalog = undefined
+  catalogReads = 0
   toasts = []
   opened = []
   captured = []
@@ -1327,6 +1338,103 @@ describe('no more accounts', () => {
     expect(last()?.querySelector('button')).toBeNull()
     expect(last()?.querySelector('a')?.getAttribute('href')).toBe('/pro')
     expect(sent).toEqual([])
+  })
+})
+
+describe('connecting from the full list of apps', () => {
+  const tiles = () => [
+    ...container.querySelectorAll('section[aria-label="More apps"] li'),
+  ]
+
+  /** Every app there is, 150 of them, in the catalog fixture's order. */
+  async function mountAll(name = 'ready-empty', beside?: ReactNode) {
+    catalog = JSON.parse(
+      readFileSync(join(FIXTURES, 'connectors-catalog-ready.json'), 'utf8'),
+    ) as ConnectorsCatalog
+    await mount(name, '/connectors', beside)
+    return catalog.apps
+  }
+
+  it('tests that a tile opens the dialog for its app, and closing gives the tile focus back', async () => {
+    await mountAll()
+    await click(button('Connect HubSpot'))
+    expect(clean(shown().querySelector('h2'))).toContain('HubSpot')
+    expect(document.activeElement).toBe(field())
+    await press('Escape')
+    expect(dialog()).toBeNull()
+    expect(document.activeElement).toBe(button('Connect HubSpot'))
+  })
+
+  it('tests that focus goes to the list’s heading when connecting took the tile away', async () => {
+    const apps = await mountAll()
+    const hubspot = apps.find(({ id }) => id === 'hubspot')
+    if (!hubspot) throw new Error('the fixture has no HubSpot')
+    await click(button('Connect HubSpot'))
+    const [account] = fixture('accounts').connectors[0]?.accounts ?? []
+    if (!account) throw new Error('the fixture has no account')
+    await type(account.label)
+    reply = {
+      ...fixture('ready-empty'),
+      connectors: [
+        { ...hubspot, addAccount: 'allowed', accounts: [account] },
+        ...fixture('ready-empty').connectors,
+      ],
+    }
+    await click(button('Continue to sign in', shown()))
+    expect(sent).toEqual([
+      ['create', expect.objectContaining({ connector: 'hubspot' })],
+    ])
+    expect(dialog()).toBeNull()
+    expect(buttonNames(container)).not.toContain('Connect HubSpot')
+    expect(clean(document.activeElement)).toBe('Your apps')
+  })
+
+  it('tests that Tab goes from the search to each tile in order, then the button, which hands over to the first new tile', async () => {
+    const apps = await mountAll()
+    const stops = () =>
+      [...container.querySelectorAll('a[href], button, input')]
+        .filter((stop) => !stop.closest('[inert]'))
+        .map((stop) => stop.getAttribute('aria-label') ?? clean(stop))
+    const connects = apps.map(({ name }) => `Connect ${name}`)
+    expect(stops().slice(0, 122)).toEqual([
+      '',
+      ...connects.slice(0, 120),
+      'Show all 150 apps',
+    ])
+
+    await click(button('Show all 150 apps'))
+    expect(document.activeElement).toBe(
+      button(connects[120] as string) as Element,
+    )
+    expect(
+      tiles().indexOf(document.activeElement?.closest('li') as Element),
+    ).toBe(120)
+    expect(stops().slice(0, 151)).toEqual(['', ...connects])
+  })
+
+  it('tests that neither the sidebar’s poll nor a change to an account reads the list', async () => {
+    await mountAll('accounts', <Sidebar />)
+    expect(catalogReads).toBe(1)
+    const before = pageReads
+    await sidebarPoll(fixture('accounts'))
+    await sidebarPoll(fixture('accounts'))
+    expect(pageReads).toBe(before)
+    await poll(fixture('accounts'))
+    expect(catalogReads).toBe(1)
+    expect(tiles()).toHaveLength(120)
+  })
+
+  it('tests that the sidebar by itself never asks for the list', async () => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Sidebar />
+        </QueryClientProvider>,
+      )
+    })
+    await settle()
+    expect([reads, pageReads, catalogReads]).toEqual([1, 0, 0])
   })
 })
 

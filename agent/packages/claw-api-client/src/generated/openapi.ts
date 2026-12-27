@@ -1029,6 +1029,26 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/connectors/catalog': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    /**
+     * Full list of apps available from the provider catalog.
+     * @description Joins the trusted-origin group beside the overview and plan paths. Honors the same Cache-Control freshness hints as the overview: none reads from cache, max-age refreshes past 6 hours on a foreground read, and no-cache forces a manual retry. Carries no accounts, request state, or key metadata.
+     */
+    get: operations['getConnectorsCatalog']
+    put?: never
+    post?: never
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
   '/api/v1/connectors/setup': {
     parameters: {
       query?: never
@@ -2350,6 +2370,11 @@ export interface components {
      */
     ConnectorAddAccountPolicy: 'allowed' | 'limit_reached' | 'plan_required'
     /**
+     * @description Whether a first account may be connected on this computer's plan. plan_required when PlanRules refuses UseConnectors.
+     * @enum {string}
+     */
+    ConnectorConnectPolicy: 'allowed' | 'plan_required'
+    /**
      * @description Phase of an open connect request. asked: waiting for the person to press Continue. authorizing: sign-in page is open in a reserved tab. confirm_identity: a reconnect finished and awaits the person confirming which account it is and its access.
      * @enum {string}
      */
@@ -2422,6 +2447,29 @@ export interface components {
       category?: string
       addAccount: components['schemas']['ConnectorAddAccountPolicy']
       accounts: components['schemas']['ConnectorAccount'][]
+    }
+    /** @description One app available from the provider catalog, without local accounts, request state, or key metadata. */
+    ConnectorApp: {
+      /** @description Stable connector slug matching the overview, such as "googlecalendar". */
+      id: string
+      /** @description Display name for the app, such as "Google Calendar". */
+      name: string
+      /** @description Description of what the app does; the page clamps long summaries. */
+      summary: string
+      /**
+       * Format: uri
+       * @description Optional app icon URL.
+       */
+      logoUrl?: string
+      /** @description Optional category label, such as "Calendar". */
+      category?: string
+    }
+    /** @description Full list of apps that can be connected from the provider catalog, separate from the overview so periodic background polls stay small. */
+    ConnectorsCatalog: {
+      setup: components['schemas']['ConnectorsSetupState']
+      connect: components['schemas']['ConnectorConnectPolicy']
+      /** @description Every app the provider offers with managed sign-in: featured apps first in FEATURED_CONNECTORS order, then the rest in the provider's order, with no duplicates. */
+      apps: components['schemas']['ConnectorApp'][]
     }
     /** @description The single open connect or reconnect request waiting on the person. Never carries a consent link or provider account id. */
     ConnectorConnectRequest: {
@@ -4522,6 +4570,28 @@ export interface operations {
         }
         content: {
           'application/json': components['schemas']['ConnectorsOverview']
+        }
+      }
+      403: components['responses']['ConnectorsForbidden']
+      500: components['responses']['InternalError']
+    }
+  }
+  getConnectorsCatalog: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The current connectors catalog. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ConnectorsCatalog']
         }
       }
       403: components['responses']['ConnectorsForbidden']

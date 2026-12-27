@@ -29,6 +29,12 @@ ConnectorAddAccountPolicy:
   description: >-
     Whether another account can be added for this connector. limit_reached: at accountLimit.
     plan_required: extra accounts need the Ultrafast plan.
+ConnectorConnectPolicy:
+  type: string
+  enum: [allowed, plan_required]
+  description: >-
+    Whether a first account may be connected on this computer's plan. plan_required when
+    PlanRules refuses UseConnectors.
 ConnectorRequestStatus:
   type: string
   enum: [asked, authorizing, confirm_identity]
@@ -150,6 +156,51 @@ Connector:
       type: array
       items:
         $ref: '#/ConnectorAccount'
+ConnectorApp:
+  type: object
+  additionalProperties: false
+  required: [id, name, summary]
+  description: >-
+    One app available from the provider catalog, without local accounts, request state,
+    or key metadata.
+  properties:
+    id:
+      type: string
+      minLength: 1
+      description: Stable connector slug matching the overview, such as "googlecalendar".
+    name:
+      type: string
+      minLength: 1
+      description: Display name for the app, such as "Google Calendar".
+    summary:
+      type: string
+      description: Description of what the app does; the page clamps long summaries.
+    logoUrl:
+      type: string
+      format: uri
+      description: Optional app icon URL.
+    category:
+      type: string
+      description: Optional category label, such as "Calendar".
+ConnectorsCatalog:
+  type: object
+  additionalProperties: false
+  required: [setup, connect, apps]
+  description: >-
+    Full list of apps that can be connected from the provider catalog, separate from the
+    overview so periodic background polls stay small.
+  properties:
+    setup:
+      $ref: '#/ConnectorsSetupState'
+    connect:
+      $ref: '#/ConnectorConnectPolicy'
+    apps:
+      type: array
+      description: >-
+        Every app the provider offers with managed sign-in: featured apps first in
+        FEATURED_CONNECTORS order, then the rest in the provider's order, with no duplicates.
+      items:
+        $ref: '#/ConnectorApp'
 ConnectorConnectRequest:
   type: object
   additionalProperties: false
