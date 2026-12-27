@@ -1,16 +1,16 @@
 ---
 title: "Privacy and data"
-description: "BrowserOS neo keeps your history and recordings on your computer. It sends some usage data, which you can turn off. Connectors are optional and send data through a provider. This page covers all three."
+description: "BrowserOS neo keeps your history and recordings on your computer. It sends some usage data, which you can turn off. Connectors are optional and send data through a provider. The Ultrafast plan is optional and sends your goal and page content to a service we run. This page covers all four."
 keywords: ["BrowserOS neo privacy", "AI browser privacy", "local-first browser", "AI browser usage data"]
 ---
 
-BrowserOS neo keeps your history and recordings on your computer. You don't need an account, and your history isn't synced to a cloud. This page covers what's kept on your computer, what [usage data](#usage-data) BrowserOS neo sends and how to turn it off, what passes through the connector provider if you use [connectors](#connectors), and what your AI's own provider handles.
+BrowserOS neo keeps your history and recordings on your computer. You don't need an account, and your history isn't synced to a cloud. This page covers what's kept on your computer, what [usage data](#usage-data) BrowserOS neo sends and how to turn it off, what passes through the connector provider if you use [connectors](#connectors), what [Ultrafast](#ultrafast) sends to a service we run if you're on that plan, and what your AI's own provider handles.
 
 ## What stays on your machine
 
 Your history, cookies, logged-in sessions, downloads, and every recording of what your agents did live in BrowserOS neo's local browser profile on your disk. Sessions and screenshots the [audit and replay](/neo/audit-and-replay) pages show you all live under `~/.browserclaw/`.
 
-BrowserOS neo doesn't upload these files or sync them to a cloud. It does send usage data about what your agents do, which can include a short summary of a task. [Usage data](#usage-data) says what's in it.
+BrowserOS neo doesn't upload these files or sync them to a cloud. It does send usage data about what your agents do, which can include a short summary of a task. [Usage data](#usage-data) says what's in it. [Connectors](#connectors) and [Ultrafast](#ultrafast) send data too, if you use them.
 
 If you want to wipe any of it, delete the files.
 
@@ -53,6 +53,8 @@ Usage data has no field for any of these:
 
 A task summary, a name in a failed script, or a skill shown in a recording can still mention something on this list, because a person or an agent wrote it.
 
+This list is about usage data only. [Ultrafast](#ultrafast) needs some of these to work, and sends them separately.
+
 ## Connectors
 
 [Connectors](/neo/connectors) let your agents use apps like Gmail without opening a page. They're off until you save a project key. Once you use them, some data has to leave your computer.
@@ -83,6 +85,20 @@ What an agent does in a connected app can also be mentioned in [the task summary
 Anything else an app returns, links included, is passed to your agent as data. Your agent also sees each account's label, address, status, and access level, so it can pick the right one. BrowserOS neo doesn't give it the key.
 
 Disconnect your accounts before you delete the files in `~/.browserclaw/`. Deleting the files doesn't remove the sign-ins the connector provider keeps. [Disconnect an account](/neo/connectors#disconnect-an-account) shows how, and how to remove the permission at the app itself.
+
+## Ultrafast
+
+Ultrafast is an optional plan. On it, your agent can hand BrowserOS neo a goal to work through on a page. To decide each next step, BrowserOS neo sends this to a service we run:
+
+- **The goal**, in your agent's words, which can repeat what you asked for
+- **The page it's working on**: its address, title, and text, its buttons, links, and form fields, and what's filled in
+- **The task so far**: the last few steps, and any text your agent gave it to type
+
+When you choose **Make it a skill** on a finished task, the same service gets a scrubbed outline of that task: its goal, its steps, its searches, and the addresses and titles of its pages. BrowserOS neo first removes text that looks like email addresses, long numbers, or IDs. That doesn't catch everything.
+
+Our service passes what it gets to AI model providers, which work out the next step or write the skill.
+
+This isn't usage data, so turning off **Share anonymous usage** doesn't stop it. Without the Ultrafast plan, none of it is sent.
 
 ## Your AI's own provider
 
