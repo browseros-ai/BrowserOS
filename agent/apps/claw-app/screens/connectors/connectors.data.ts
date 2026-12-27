@@ -184,7 +184,11 @@ export function useConnectorsData(): ConnectorsData {
   }
 }
 
-/** Every app there is, or undefined while the page has to do without the list. */
+/**
+ * Every app there is, or undefined while the page has to do without the list.
+ * That includes a list still in hand from before the key or the provider
+ * stopped working: nothing on it could be connected.
+ */
 function useCatalog(
   setup: ConnectorsSetupState | undefined,
 ): ConnectorsCatalog | undefined {
@@ -201,7 +205,7 @@ function useCatalog(
     // Leaving the page for a while doesn't use up the ten minutes.
     gcTime: CATALOG_FRESH_MS,
   })
-  return data && data.apps.length > 0 ? data : undefined
+  return setup === 'ready' && data?.apps.length ? data : undefined
 }
 
 /**

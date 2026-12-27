@@ -1163,6 +1163,26 @@ describe('every app there is', () => {
     expect(clean(tile('Slack').querySelector('[aria-hidden]'))).toBe('S')
   })
 
+  it('tests that a list still in hand is not offered while nothing can be connected', async () => {
+    for (const setup of ['unreachable', 'key_rejected'] as const) {
+      await mountAll()
+      overview = async () => ({
+        ...fixture('connectors-ready-empty'),
+        setup,
+        connectors: [],
+      })
+      await act(async () => {
+        await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+      })
+      await settle()
+      expect(section('More apps')).toBeNull()
+      expect(clean(section('Your apps'))).toBe(
+        'Your appsNo apps connected yet.',
+      )
+      await act(async () => root.render(null))
+    }
+  })
+
   it('tests that Try again reads the list again, once', async () => {
     await mount('connectors-unreachable')
     expect(catalogReads).toHaveLength(1)
