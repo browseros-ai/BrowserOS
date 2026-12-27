@@ -7,11 +7,21 @@
  * system notification, the dock bounce, and the toolbar badge.
  */
 
-import { badgeText, type OpenHelp } from './attention.helpers'
+import {
+  type AttentionItem,
+  badgeText,
+  isConnectAsk,
+} from './attention.helpers'
 
 export const HELP_NOTIFICATION_BUTTONS = {
   helpNow: 0,
   stopTask: 1,
+} as const
+
+/** Neither button touches the agent's task: Not now only declines the ask. */
+export const CONNECT_NOTIFICATION_BUTTONS = {
+  openConnectors: 0,
+  notNow: 1,
 } as const
 
 export const TEST_NOTIFICATION_ID = 'claw-attention-test'
@@ -20,8 +30,9 @@ export const TEST_NOTIFICATION_ID = 'claw-attention-test'
 const BADGE_COLOR = '#B45309'
 
 export interface AttentionAlerts {
-  show: (help: OpenHelp) => Promise<void>
-  clear: (requestId: string, browserTabId: number) => Promise<void>
+  show: (item: AttentionItem) => Promise<void>
+  /** A connect ask belongs to no tab, so it is cleared without one. */
+  clear: (requestId: string, browserTabId?: number) => Promise<void>
   setCount: (count: number) => Promise<void>
 }
 
@@ -29,10 +40,14 @@ function iconUrl(): string {
   return chrome.runtime.getURL('icon/128.png')
 }
 
-async function windowOfTab(browserTabId: number): Promise<number | null> {
+/** The window to flash: the tab's own, or the last one used when no tab is involved. */
+async function windowToFlash(browserTabId?: number): Promise<number | null> {
   try {
-    const tab = await chrome.tabs.get(browserTabId)
-    return typeof tab.windowId === 'number' ? tab.windowId : null
+    const windowId =
+      browserTabId === undefined
+        ? (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id
+        : (await chrome.tabs.get(browserTabId)).windowId
+    return windowId ?? null
   } catch {
     return null
   }
@@ -64,9 +79,12 @@ function callNative<T = void>(
   })
 }
 
-/** Bounces the dock icon (macOS) or flashes the taskbar for a tab's window. */
-async function drawAttention(browserTabId: number, on: boolean): Promise<void> {
-  const windowId = await windowOfTab(browserTabId)
+/** Bounces the dock icon (macOS) or flashes the taskbar for one window. */
+async function drawAttention(
+  browserTabId: number | undefined,
+  on: boolean,
+): Promise<void> {
+  const windowId = await windowToFlash(browserTabId)
   if (windowId === null) return
   try {
     await chrome.windows.update(windowId, { drawAttention: on })
@@ -75,14 +93,17 @@ async function drawAttention(browserTabId: number, on: boolean): Promise<void> {
 
 export function createAttentionAlerts(): AttentionAlerts {
   return {
-    async show(help) {
+    async show(item) {
+      const ask = isConnectAsk(item)
       try {
-        await chrome.notifications.create(help.requestId, {
+        await chrome.notifications.create(item.requestId, {
           type: 'basic',
           iconUrl: iconUrl(),
-          title: help.title,
-          message: help.message,
-          buttons: [{ title: 'Help now' }, { title: 'Stop task' }],
+          title: item.title,
+          message: item.message,
+          buttons: ask
+            ? [{ title: 'Open Connectors' }, { title: 'Not now' }]
+            : [{ title: 'Help now' }, { title: 'Stop task' }],
           requireInteraction: true,
           priority: 2,
         })
@@ -95,7 +116,9 @@ export function createAttentionAlerts(): AttentionAlerts {
             native.requestAttention({ critical: true }, done),
           )
         : false
-      if (!requested) await drawAttention(help.browserTabId, true)
+      if (!requested) {
+        await drawAttention(ask ? undefined : item.browserTabId, true)
+      }
     },
     async clear(requestId, browserTabId) {
       try {

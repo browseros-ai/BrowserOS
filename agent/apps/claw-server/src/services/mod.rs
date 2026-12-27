@@ -6,6 +6,7 @@ pub mod browser;
 pub mod capture;
 pub mod claude_desktop;
 pub mod cockpit;
+pub mod connectors;
 pub mod decisions;
 pub mod error_reporting;
 pub mod feedback_cohort;

@@ -1,0 +1,10 @@
+{{#hasImports}}
+{{#oneOfArrays}}
+import type { {{{.}}} } from './{{.}}{{importFileExtension}}';
+{{/oneOfArrays}}
+{{#oneOfModels}}
+import type { {{{.}}} } from './{{.}}{{importFileExtension}}';
+{{/oneOfModels}}
+
+{{/hasImports}}
+{{>modelOneOfInterfaces}}

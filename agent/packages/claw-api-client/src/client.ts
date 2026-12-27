@@ -11,8 +11,11 @@ import type {
   ClaudeDesktopExtension,
   ClaudeDesktopInstallResult,
   CockpitStats,
+  ConfirmConnectorRequest,
   Connection,
   ConnectionList,
+  ConnectorsOverview,
+  CreateConnectorRequest,
   FeedbackInvitation,
   HealthResponse,
   Plan,
@@ -27,6 +30,7 @@ import type {
   RecordFeedbackInviteRequest,
   RecordingMetadata,
   ResolveHelpResponse,
+  SaveConnectorsSetupRequest,
   SessionDetail,
   SessionList,
   SessionScreenshotList,
@@ -44,6 +48,7 @@ import type {
   SystemInfo,
   TelemetryState,
   UpdateAgentSettingsRequest,
+  UpdateConnectorAccountRequest,
   WatchSessionTabRequest,
 } from '@browseros/claw-api'
 import createClient, { type Client } from 'openapi-fetch'
@@ -108,6 +113,37 @@ export type PlanComputerRequest =
 export interface RenamePlanComputerOperationRequest {
   installId: PlanComputerRequest['installId']
   name: string
+}
+
+export type GetConnectorsRequest = NonNullable<
+  operations['getConnectors']['parameters']['query']
+>
+
+export type ConnectorsRefresh = 'foreground' | 'retry'
+
+export interface GetConnectorsOptions extends GetConnectorsRequest {
+  /**
+   * Controls cache revalidation via `Cache-Control`: omit for idle background
+   * attention polls, pass `'foreground'` for the Connectors page's 30 s cache,
+   * or `'retry'` for an explicit manual retry.
+   */
+  refresh?: ConnectorsRefresh
+}
+
+export type ConnectorRequestPath =
+  operations['confirmConnectorRequest']['parameters']['path']
+
+export interface ConfirmConnectorOperationRequest {
+  id: ConnectorRequestPath['id']
+  body: ConfirmConnectorRequest
+}
+
+export type ConnectorAccountPath =
+  operations['updateConnectorAccount']['parameters']['path']
+
+export interface UpdateConnectorAccountOperationRequest {
+  id: ConnectorAccountPath['id']
+  body: UpdateConnectorAccountRequest
 }
 
 type ApiResult<T> =
@@ -582,6 +618,97 @@ export class ClawApiClient {
   async forgetThisComputer(): Promise<Plan> {
     return this.unwrap(
       await this.client.POST('/api/v1/plan/dev/forget-this-computer'),
+    )
+  }
+
+  async getConnectors(
+    request: GetConnectorsOptions = {},
+  ): Promise<ConnectorsOverview> {
+    const { refresh, ...query } = request
+    const headers =
+      refresh === 'retry'
+        ? { 'Cache-Control': 'no-cache' }
+        : refresh === 'foreground'
+          ? { 'Cache-Control': 'max-age=30' }
+          : undefined
+    return this.unwrap(
+      await this.client.GET('/api/v1/connectors', {
+        params: { query },
+        headers,
+      }),
+    )
+  }
+
+  /** The provider key is sent once and never comes back in any reply. */
+  async saveConnectorsSetup(
+    body: SaveConnectorsSetupRequest,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.PUT('/api/v1/connectors/setup', { body }),
+    )
+  }
+
+  async removeConnectorsSetup(): Promise<ConnectorsOverview> {
+    return this.unwrap(await this.client.DELETE('/api/v1/connectors/setup'))
+  }
+
+  async createConnectorRequest(
+    body: CreateConnectorRequest,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.POST('/api/v1/connectors/requests', { body }),
+    )
+  }
+
+  async confirmConnectorRequest(
+    request: ConfirmConnectorOperationRequest,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.POST('/api/v1/connectors/requests/{id}/confirm', {
+        params: { path: { id: request.id } },
+        body: request.body,
+      }),
+    )
+  }
+
+  async cancelConnectorRequest(
+    request: ConnectorRequestPath,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.POST('/api/v1/connectors/requests/{id}/cancel', {
+        params: { path: request },
+      }),
+    )
+  }
+
+  async updateConnectorAccount(
+    request: UpdateConnectorAccountOperationRequest,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.PATCH('/api/v1/connectors/accounts/{id}', {
+        params: { path: { id: request.id } },
+        body: request.body,
+      }),
+    )
+  }
+
+  async checkConnectorAccountAddress(
+    request: ConnectorAccountPath,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.POST('/api/v1/connectors/accounts/{id}/address', {
+        params: { path: request },
+      }),
+    )
+  }
+
+  async disconnectConnectorAccount(
+    request: ConnectorAccountPath,
+  ): Promise<ConnectorsOverview> {
+    return this.unwrap(
+      await this.client.DELETE('/api/v1/connectors/accounts/{id}', {
+        params: { path: request },
+      }),
     )
   }
 

@@ -142,6 +142,7 @@ struct HostGates {
     ultrafast: bool,
     help: bool,
     pursue: bool,
+    connectors: bool,
 }
 
 impl HostGates {
@@ -155,6 +156,7 @@ impl HostGates {
             ultrafast: state.ultrafast_enabled(),
             help: state.agent_settings.human_help().is_enabled(),
             pursue: state.ultrafast_enabled() && state.decisions.url().is_some(),
+            connectors: state.connectors.configured(),
         }
     }
 
@@ -164,6 +166,7 @@ impl HostGates {
             Gate::Ultrafast => self.ultrafast,
             Gate::HumanHelp => self.help,
             Gate::Pursue => self.pursue,
+            Gate::Connectors => self.connectors,
         }
     }
 }

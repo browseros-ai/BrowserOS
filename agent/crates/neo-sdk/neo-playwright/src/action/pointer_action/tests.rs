@@ -121,17 +121,21 @@ mod sessions {
     //! check (`moves` asked).
 
     use std::mem;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
 
     use browseros_core::SessionId;
     use serde_json::{Value, json};
+    use tokio::sync::Notify;
+    use tokio::time;
 
-    use crate::Op;
+    use crate::events::BINDING_NAME;
     use crate::test_support::{
         ProbeAnswer, SCRIPTED_CHILD, SCRIPTED_MAIN, SCRIPTED_OOPIF, ScriptedRun, ScriptedTab,
         TabScript, TestResult,
     };
+    use crate::{ErrorCode, Op, url_scheme};
 
     /// The button's point in its own frame, and its frame's content-box origin in the page.
     const POINT: (f64, f64) = (20.5, 10.25);
@@ -396,6 +400,247 @@ mod sessions {
             "its button is held across two bursts and let go on the root: {mouse:?}"
         );
         assert!(asked, "the route check before its press");
+        Ok(())
+    }
+
+    const COCKPIT_URL: &str = "chrome-extension://pjimfkbpehlcllblajnpfamdfjhhlgkc/newtab.html";
+
+    struct BackToCockpit {
+        on_cockpit: AtomicBool,
+        cockpit_control_changed: AtomicBool,
+        probed_website: Arc<Notify>,
+        added_scripts: Mutex<Vec<String>>,
+        mouse: Mutex<Vec<Seen>>,
+    }
+
+    impl BackToCockpit {
+        fn new() -> Self {
+            Self {
+                on_cockpit: AtomicBool::new(false),
+                cockpit_control_changed: AtomicBool::new(false),
+                probed_website: Arc::new(Notify::new()),
+                added_scripts: Mutex::default(),
+                mouse: Mutex::default(),
+            }
+        }
+    }
+
+    impl TabScript for BackToCockpit {
+        fn main_url(&self) -> String {
+            if self.on_cockpit.load(Ordering::SeqCst) {
+                COCKPIT_URL.to_owned()
+            } else {
+                "https://site.test/".to_owned()
+            }
+        }
+
+        fn probe(&self, _frame: &str, request: &Value) -> ProbeAnswer {
+            if !self.on_cockpit.load(Ordering::SeqCst) {
+                self.probed_website.notify_one();
+                return ProbeAnswer::reply(json!({ "kind": "none" }));
+            }
+            let rect =
+                json!({ "x": POINT.0 - 10.0, "y": POINT.1 - 5.0, "width": 20, "height": 10 });
+            let point = json!({ "x": POINT.0, "y": POINT.1 });
+            match request["op"].as_str() {
+                Some("act") if request["arm"].is_object() => ProbeAnswer::reply(json!({
+                    "kind": "armed",
+                    "rect": rect,
+                    "point": point,
+                    "token": request["arm"]["token"],
+                })),
+                Some("act") => ProbeAnswer::reply(json!({
+                    "kind": "measured",
+                    "pin": 3,
+                    "rect": rect,
+                    "point": point,
+                    "inView": true,
+                    "transformed": false,
+                })),
+                Some("verdict" | "disarm") => {
+                    ProbeAnswer::reply(json!({ "kind": "verdict", "hit": "done" }))
+                }
+                _ => ProbeAnswer::unexpected(),
+            }
+        }
+
+        fn seen(&self, method: &str, params: &Value, _session: Option<&SessionId>) {
+            if method == "Page.addScriptToEvaluateOnNewDocument"
+                && let Some(source) = params["source"].as_str()
+            {
+                self.added_scripts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(source.to_owned());
+            }
+            if method == "Input.dispatchMouseEvent" {
+                if self.on_cockpit.load(Ordering::SeqCst) {
+                    self.cockpit_control_changed.store(true, Ordering::SeqCst);
+                }
+                self.mouse
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Seen {
+                        kind: params["type"].as_str().unwrap_or_default().to_owned(),
+                        x: params["x"].as_f64().unwrap_or(f64::NAN),
+                        y: params["y"].as_f64().unwrap_or(f64::NAN),
+                        on_oopif: false,
+                    });
+            }
+        }
+    }
+
+    fn emit_history_back_to_cockpit(tab: &ScriptedTab<BackToCockpit>, session: SessionId) {
+        tab.script().on_cockpit.store(true, Ordering::SeqCst);
+        tab.emit(
+            "Target.targetInfoChanged",
+            json!({
+                "targetInfo": {
+                    "targetId": SCRIPTED_MAIN,
+                    "type": "page",
+                    "title": "BrowserOS",
+                    "url": COCKPIT_URL,
+                    "attached": true,
+                    "canAccessOpener": false,
+                    "tabId": 7,
+                }
+            }),
+        );
+        tab.emit_on(
+            "Page.frameNavigated",
+            json!({
+                "frame": {
+                    "id": SCRIPTED_MAIN,
+                    "loaderId": "cockpit-loader",
+                    "url": COCKPIT_URL,
+                    "securityOrigin": url_scheme::COCKPIT_EXTENSION_ORIGIN,
+                    "mimeType": "text/html",
+                }
+            }),
+            Some(session.clone()),
+        );
+        tab.emit_on(
+            "Runtime.executionContextsCleared",
+            json!({}),
+            Some(session.clone()),
+        );
+        tab.emit_on(
+            "Runtime.bindingCalled",
+            json!({
+                "name": BINDING_NAME,
+                "payload": json!({
+                    "name": "cockpitBridge",
+                    "seq": 1,
+                    "serializedArgs": [],
+                }).to_string(),
+                "executionContextId": 99,
+            }),
+            Some(session),
+        );
+    }
+
+    /// BOSM-35 acceptance #5: a website tab has an init script registered, a binding exposed,
+    /// and a long-waiting click in flight whose previous history entry is the BrowserOS cockpit.
+    /// When the page's own `history.back()` lands on the cockpit, the cockpit's state stays
+    /// untouched: every new-document script carries the cockpit guard (and clears the raw binding
+    /// transport), `Runtime.bindingCalled` from the cockpit is dropped, the click ends promptly
+    /// with the cockpit refusal, zero mouse events go out, and the targeted cockpit control stays
+    /// unchanged.
+    #[tokio::test]
+    async fn tests_that_an_in_flight_click_stops_before_acting_when_history_back_lands_on_cockpit()
+    -> TestResult {
+        let tab = ScriptedTab::new(BackToCockpit::new());
+        let run = ScriptedRun::over(&tab).await?;
+
+        let add_init = Op::from_name("page.addInitScript").ok_or("page.addInitScript")?;
+        run.playwright
+            .invoke(
+                &run.env,
+                add_init,
+                json!({
+                    "call": { "api": "page.addInitScript", "timeoutMs": 5000 },
+                    "page": run.page,
+                    "source": "globalThis.__initRan = true;",
+                }),
+            )
+            .await?;
+        let expose = Op::from_name("page.exposeBinding").ok_or("page.exposeBinding")?;
+        run.playwright
+            .invoke(
+                &run.env,
+                expose,
+                json!({
+                    "call": { "api": "page.exposeBinding", "timeoutMs": 5000 },
+                    "page": run.page,
+                    "name": "cockpitBridge",
+                }),
+            )
+            .await?;
+
+        let click_op = Op::from_name("locator.click").ok_or("locator.click")?;
+        let click_input = json!({
+            "call": { "api": "locator.click", "timeoutMs": 10_000 },
+            "target": button(&run, Lives::Main),
+            "strict": "strict",
+        });
+        let waiting = Arc::clone(&tab.script().probed_website);
+        let tab_for_back = Arc::clone(&tab);
+        let session_for_back = tab.session_for(SCRIPTED_MAIN);
+
+        let (click_result, ()) = tokio::join!(
+            run.playwright.invoke(&run.env, click_op, click_input),
+            async move {
+                waiting.notified().await;
+                emit_history_back_to_cockpit(&tab_for_back, session_for_back);
+            }
+        );
+
+        let err = click_result
+            .err()
+            .ok_or("click must fail once history.back() lands on cockpit")?;
+        assert_eq!(err.error_code(), Some(ErrorCode::InvalidInput), "{err:?}");
+        assert!(err.message().contains(url_scheme::COCKPIT_PAGES), "{err:?}");
+        assert!(!tab.script().cockpit_control_changed.load(Ordering::SeqCst));
+        assert!(
+            tab.script()
+                .mouse
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        let scripts = tab
+            .script()
+            .added_scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(scripts.len() >= 3);
+        assert!(
+            scripts
+                .iter()
+                .all(|src| src.contains(url_scheme::COCKPIT_EXTENSION_ID))
+        );
+        assert!(
+            scripts
+                .iter()
+                .any(|src| src.contains("delete globalThis['__playwright__binding__']"))
+        );
+
+        let next_op = Op::from_name("events.next").ok_or("events.next")?;
+        if let Ok(pulled) = time::timeout(
+            Duration::from_millis(150),
+            run.playwright.invoke(
+                &run.env,
+                next_op,
+                json!({ "call": { "api": "events.next", "timeoutMs": 50 } }),
+            ),
+        )
+        .await
+        {
+            let pulled = pulled?;
+            let events = pulled["events"].as_array().ok_or("events array")?;
+            assert!(events.iter().all(|event| event["event"] != "binding"));
+        }
         Ok(())
     }
 }

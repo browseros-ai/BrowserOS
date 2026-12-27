@@ -49,6 +49,7 @@ mod log_lease;
 mod navigation_event;
 mod page_event;
 mod recorded_reports;
+mod refused_tabs;
 mod run_downloads;
 mod run_events;
 mod subscription;
@@ -61,6 +62,7 @@ pub(crate) use event_hub::EventHub;
 pub(crate) use event_op::EventOp;
 pub(crate) use navigation_event::NavigationEvent;
 pub(crate) use page_event::PageEvent;
+pub(crate) use refused_tabs::RefusedTabs;
 // A queued binding call holds an op's event wait while a pump is in flight: the snapshot rows
 // hold it with one (`snapshot/snapshot_text/tests.rs`).
 #[cfg(test)]

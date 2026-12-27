@@ -2,8 +2,59 @@
 //! Keep script data, page content and error text out of the host audit log.
 
 use super::methods::{Handler, Method};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+/// Three-way action class recorded in connector audit rows (design section 11).
+/// Keeping `unreviewed_read` distinct from `change` guarantees History never claims
+/// a change for an unreviewed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConnectorAuditClass {
+    Read,
+    UnreviewedRead,
+    Change,
+}
+
+/// Strictly allow-listed `resultMeta` projection for connector child rows (design section 11).
+///
+/// Field names are shared verbatim with `claw-app/lib/connector-sentences.ts`. Never add
+/// inputs, provider results, account addresses, keys, or ids here: this JSON is served by
+/// `GET /api/v1/sessions/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnectorAudit {
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connector_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<ConnectorAuditClass>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub duration_ms: i64,
+}
+
+impl ConnectorAudit {
+    pub(crate) fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            json!({
+                "method": self.method,
+                "status": self.status,
+                "durationMs": self.duration_ms,
+            })
+            .to_string()
+        })
+    }
+}
 
 /// SDK metadata shared by replay ownership claims and redacted cockpit child rows.
 #[derive(Deserialize)]
@@ -94,6 +145,28 @@ impl RunOperation {
                 "isError": result.is_none(), "cancelled": false, "browserMethod": name,
             })
             .to_string(),
+            // Connector calls must never fall through to `audit_log::result_meta`, which
+            // copies up to 16 top-level keys of any reply into the CORS-* sessions row.
+            OperationName::Host {
+                connector_method: Some(method),
+                ..
+            } => {
+                let duration_ms = self.duration_ms.unwrap_or(0).max(0);
+                let status = if result.is_some() { "done" } else { "failed" };
+                ConnectorAudit {
+                    method: method.clone(),
+                    connector: None,
+                    connector_name: None,
+                    action: None,
+                    action_title: None,
+                    label: None,
+                    class: None,
+                    status: status.to_owned(),
+                    reason: None,
+                    duration_ms,
+                }
+                .to_json_string()
+            }
             _ => crate::db::audit_log::result_meta(
                 result.is_none(),
                 false,
@@ -101,6 +174,21 @@ impl RunOperation {
                 1,
             ),
         });
+    }
+
+    /// Records a connector child row using exclusively the allow-listed design section 11 fields.
+    pub(crate) fn finish_connector(&mut self, mut audit: ConnectorAudit, is_ok: bool) {
+        let elapsed = crate::clock::now_epoch_ms()
+            .saturating_sub(self.started_at)
+            .max(0);
+        self.duration_ms = Some(elapsed);
+        self.outcome = Some(if is_ok {
+            OperationOutcome::Ok
+        } else {
+            OperationOutcome::Error
+        });
+        audit.duration_ms = elapsed;
+        self.host_meta = Some(audit.to_json_string());
     }
 
     /// A field's protection and its runtime value are never part of this
@@ -215,6 +303,7 @@ pub enum OperationName {
     Host {
         tool: String,
         browser_method: Option<String>,
+        connector_method: Option<String>,
     },
     #[serde(rename = "page.goto", alias = "frame.goto")]
     Navigate,
@@ -318,6 +407,8 @@ impl OperationName {
             tool: method.tool.to_owned(),
             browser_method: matches!(method.handler, Handler::Browser(_) | Handler::Saved(_))
                 .then(|| method.name.to_owned()),
+            connector_method: matches!(method.handler, Handler::Connector(_))
+                .then(|| method.name.to_owned()),
         }
     }
 
@@ -367,5 +458,38 @@ pub enum OperationOutcome {
 impl From<neo_trace::OperationRow> for RunOperation {
     fn from(row: neo_trace::OperationRow) -> Self {
         Self::from_trace(row, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::neo::methods;
+
+    #[test]
+    fn finish_host_never_copies_connector_reply_keys_into_result_meta() -> anyhow::Result<()> {
+        let method = methods::by_name("neo.callConnector")
+            .ok_or_else(|| anyhow::anyhow!("missing neo.callConnector"))?;
+        let mut op = RunOperation::host("op-1".into(), method, None);
+        let mut reply = serde_json::Map::new();
+        for i in 1..=16 {
+            reply.insert(
+                format!("canary_key_{i:02}"),
+                json!(format!("secret_{i:02}")),
+            );
+        }
+        op.finish_host(Some(&serde_json::Value::Object(reply)));
+        let raw = op
+            .host_meta
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing host_meta"))?;
+        assert!(!raw.contains("canary_key_"), "{raw}");
+        assert!(!raw.contains("secret_"), "{raw}");
+        assert!(!raw.contains("structuredKeys"), "{raw}");
+        let parsed: serde_json::Value = serde_json::from_str(raw)?;
+        assert_eq!(parsed["method"], "neo.callConnector");
+        assert_eq!(parsed["status"], "done");
+        assert!(parsed["durationMs"].is_i64());
+        Ok(())
     }
 }

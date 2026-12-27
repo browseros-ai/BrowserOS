@@ -159,6 +159,14 @@ impl<'op> OpPage<'op> {
         endpoint: &Endpoint,
         place: Place,
     ) -> Result<IsolatedWorld, ProbeFailure> {
+        if let Some(kind) = self
+            .pw
+            .refused_tabs()
+            .of_target(self.target_id())
+            .or_else(|| self.pw.refused_tabs().of_tab(self.tab()))
+        {
+            return Err(ProbeFailure::RefusedPage(kind));
+        }
         // A new OOPIF may be discovered before its attachment event is replayed. Synchronize
         // its page preferences before its first frame query or main-world script.
         if !endpoint.session.same_session(&self.root_session()) {

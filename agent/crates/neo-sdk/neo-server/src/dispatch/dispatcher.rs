@@ -10,6 +10,7 @@ use crate::browser::Seen;
 use browseros_core::pages::PageInfo;
 use browseros_core::viewport::Size;
 use browseros_core::{BrowserView, CoreError, PageId, TabId};
+use neo_playwright::url_scheme;
 use neo_trace::{
     Delivery, DiagnosticCode, Effect, OperationId, PageState, RunAccess, TaskId, TraceSink,
 };
@@ -576,17 +577,17 @@ impl Dispatcher {
                 ))
             }
         };
-        // A bound run reaches only its family's tabs. Every page brand in the input is asked
-        // before the start record, the target's and any deep in the arguments alike, so a
-        // refused op's record names no tab: no run link, no picture, no follower move. Every
-        // other run skips the walk and takes the path it took before task scope.
+        // A bound run reaches only its family's tabs, and no run (bound or unbound) may reach a
+        // host-reserved tab. Every page brand in the input is asked before the start record, the
+        // target's and any deep in the arguments alike, so a refused op's record names no tab: no
+        // run link, no picture, no follower move.
         let decoded = match decoded {
-            Ok(decoded) if run.scope().is_bound() => {
+            Ok(decoded) => {
                 let mut named = Vec::new();
                 tabs_named(&input, &mut named);
                 named
                     .into_iter()
-                    .try_for_each(|tab| reach(run, tab))
+                    .try_for_each(|tab| reach(&self.tabs, run, tab))
                     .map(|()| decoded)
             }
             decided => decided,
@@ -782,7 +783,7 @@ impl Dispatcher {
         } else {
             ending
         };
-        if let Some(refusal) = hidden_in_result(run, &ending) {
+        if let Some(refusal) = hidden_in_result(&self.tabs, run, &ending) {
             return Ending::Refused(refusal);
         }
         ending
@@ -798,7 +799,17 @@ impl Dispatcher {
             .map(|page| page.tab)
             .or_else(|| pages.first().map(|fact| fact.tab));
         match recorded_tab {
-            Some(tab) if !self.observer.withholds_page_metadata(tab) => PageMetadataPolicy::Retain,
+            Some(tab)
+                if !self.observer.withholds_page_metadata(tab)
+                    && !self.tabs.is_reserved(tab)
+                    && !self
+                        .tabs
+                        .tab_url(tab)
+                        .as_deref()
+                        .is_some_and(url_scheme::refuses_page) =>
+            {
+                PageMetadataPolicy::Retain
+            }
             Some(_) | None => PageMetadataPolicy::Withhold,
         }
     }
@@ -841,7 +852,7 @@ impl Dispatcher {
             .into_iter()
             .filter(|version| {
                 known.has(version.tab)
-                    && !self.tabs.is_neo(version.tab)
+                    && !self.tabs.is_reserved(version.tab)
                     && self
                         .check(
                             run,
@@ -958,7 +969,7 @@ impl Dispatcher {
                 };
                 // The default page has no tab until it resolves, so the admission walk could not
                 // ask about it: asked here, before the record names it.
-                reach(run, default.tab).map_err(Ending::Refused)?;
+                reach(&self.tabs, run, default.tab).map_err(Ending::Refused)?;
                 // Checked like any handle, so a default page closed earlier in the run is
                 // `page_closed` too.
                 let target = self
@@ -999,6 +1010,14 @@ impl Dispatcher {
         // a handle a script built for it itself is refused here, before anything reaches it.
         if self.tabs.is_neo(tab) {
             return Err(neo_tab());
+        }
+        // Host-reserved tabs (e.g. consent tabs) are answered identically to foreign/unknown tabs.
+        if self.tabs.is_host_reserved(tab) {
+            return Err(if run.scope().is_bound() {
+                not_in_task()
+            } else {
+                page_closed(run, tab)
+            });
         }
         // Sample immediately before the cache read. A detach after this read invalidates the
         // registry write even if its close record was evicted before the write resumes.
@@ -1053,7 +1072,7 @@ impl Dispatcher {
         #[cfg(feature = "hosted-run")]
         run.check_write_barrier(check.method)?;
         if let Some(tab) = check.tab {
-            sees(run, tab)?;
+            sees(&self.tabs, run, tab)?;
         }
         for policy in &self.policies {
             policy.check(check)?;
@@ -1726,20 +1745,28 @@ fn disconnected() -> OperationError {
     )
 }
 
-/// Whether `run` may reach `tab`, as the door answers a script. A run that is not bound is
-/// never refused here: its handles meet the door's own checks, as before task scope. A bound
-/// run gets `page_not_in_task` for a tab outside its family, whether another task's, no
-/// task's or no tab at all, so the answer reveals nothing about which tabs exist;
-/// `page_closed` for its family's tab that closed; and Neo's blank tab's own refusal. The
-/// refusal is the script's, and nothing was sent, so it is retryable.
-fn reach(run: &RunCtx, tab: TabId) -> Result<(), OperationError> {
+/// Whether `run` may reach `tab`, as the door answers a script. A host-reserved tab is refused
+/// in every scope with the exact same error as a foreign/absent tab (never disclosing that it is
+/// reserved). A bound run gets `page_not_in_task` for a tab outside its family, whether another
+/// task's, no task's, host-reserved, or no tab at all; `page_closed` for its family's tab that
+/// closed; and Neo's blank tab's own refusal. The refusal is the script's, and nothing was sent,
+/// so it is retryable.
+fn reach(tabs: &TabRegistry, run: &RunCtx, tab: TabId) -> Result<(), OperationError> {
     if !run.scope().is_bound() {
-        return Ok(());
+        return if tabs.is_host_reserved(tab) {
+            Err(page_closed(run, tab))
+        } else {
+            Ok(())
+        };
     }
     match run.sight(tab) {
         Sight::Shown => Ok(()),
         Sight::Closed => Err(page_closed(run, tab)),
-        Sight::Reserved => Err(neo_tab()),
+        Sight::Reserved => Err(if tabs.is_neo(tab) {
+            neo_tab()
+        } else {
+            not_in_task()
+        }),
         Sight::Foreign => Err(not_in_task()),
     }
 }
@@ -1748,39 +1775,48 @@ fn reach(run: &RunCtx, tab: TabId) -> Result<(), OperationError> {
 /// they admit what it does: a tab of its family that closed passes, so its close reaches the
 /// run (the closed page's fact, its close event). Naming that tab in an op is still refused,
 /// at admission, with `page_closed`.
-fn sees(run: &RunCtx, tab: TabId) -> Result<(), OperationError> {
+fn sees(tabs: &TabRegistry, run: &RunCtx, tab: TabId) -> Result<(), OperationError> {
     if !run.scope().is_bound() {
-        return Ok(());
+        return if tabs.is_host_reserved(tab) {
+            Err(page_closed(run, tab))
+        } else {
+            Ok(())
+        };
     }
     match run.sight(tab) {
         Sight::Shown | Sight::Closed => Ok(()),
-        Sight::Reserved => Err(neo_tab()),
+        Sight::Reserved => Err(if tabs.is_neo(tab) {
+            neo_tab()
+        } else {
+            not_in_task()
+        }),
         Sight::Foreign => Err(not_in_task()),
     }
 }
 
-/// A backstop: a bound run's result never names a tab the run may not reach. The engine and
-/// the rules keep such tabs out of what a method returns, so one that slips through is Neo's
-/// bug, and the result is withheld rather than shown. A tab of the family that closed may be
-/// named: it was the run's to know. Every other run's result passes unread.
-fn hidden_in_result(run: &RunCtx, ending: &Ending) -> Option<OperationError> {
+/// A backstop: no result ever names a host-reserved tab, and a bound run's result never names a
+/// tab the run may not reach. The engine and the rules keep such tabs out of what a method
+/// returns, so one that slips through is Neo's bug, and the result is withheld rather than shown.
+/// A tab of the family that closed may be named: it was the run's to know.
+fn hidden_in_result(tabs: &TabRegistry, run: &RunCtx, ending: &Ending) -> Option<OperationError> {
     let Ending::Returned(value) = ending else {
         return None;
     };
-    if !run.scope().is_bound() {
-        return None;
-    }
     let mut named = Vec::new();
     tabs_named(value, &mut named);
-    named
-        .into_iter()
-        .any(|tab| matches!(run.sight(tab), Sight::Foreign | Sight::Reserved))
-        .then(|| {
-            OperationError::neo(
-                ErrorCode::INTERNAL_ERROR,
-                "Neo withheld this result: it named a tab outside your task's tabs",
-            )
-        })
+    let hidden = if run.scope().is_bound() {
+        named
+            .into_iter()
+            .any(|tab| matches!(run.sight(tab), Sight::Foreign | Sight::Reserved))
+    } else {
+        named.into_iter().any(|tab| tabs.is_host_reserved(tab))
+    };
+    hidden.then(|| {
+        OperationError::neo(
+            ErrorCode::INTERNAL_ERROR,
+            "Neo withheld this result: it named a tab outside your task's tabs",
+        )
+    })
 }
 
 /// A handle to Neo's blank tab, which keeps the browser open and which no script may use.

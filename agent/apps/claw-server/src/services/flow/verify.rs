@@ -28,6 +28,8 @@ static PLAYWRIGHT_PAUSE: LazyLock<Option<Regex>> =
 static GENERATED_CLASS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"\.(?:css|sc|jsx|emotion)-[a-z0-9]{5,}|\.[a-z]{1,3}-([a-z0-9]{4,})\b").ok()
 });
+static CONNECTOR_METHOD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"\b(?:searchConnectors|callConnector|connectAccount)\b"#).ok());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
     Static,
@@ -205,6 +207,12 @@ fn check_step(n: u32, src: &str) -> Result<(), Failure> {
     let fail = |message: String| Err(Failure::new(Gate::Static, Some(n), message));
     if src.len() > MAX_STEP_BYTES {
         return fail(format!("the step is over {MAX_STEP_BYTES} bytes"));
+    }
+    if let Some(found) = CONNECTOR_METHOD.as_ref().and_then(|re| re.find(src)) {
+        return fail(format!(
+            "connector method `{}` is not available inside saved flows",
+            found.as_str()
+        ));
     }
     if let Some(found) = PLAYWRIGHT_REF.as_ref().and_then(|re| re.find(src)) {
         return fail(format!(

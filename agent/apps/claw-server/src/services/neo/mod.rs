@@ -26,10 +26,19 @@ use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
-pub(crate) use operation::OperationName;
+pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;
 pub use session_tasks::TaskKey;
+
+/// Registered host script method names and their argument layouts, for verification suites.
+#[must_use]
+pub fn host_method_specs() -> Vec<(&'static str, neo_server::hosted::HostArgs)> {
+    methods::METHODS
+        .iter()
+        .map(|method| (method.name, method.handler.args()))
+        .collect()
+}
 
 #[cfg(test)]
 pub(crate) type TestRun = (RunCall, tokio::sync::oneshot::Sender<RunOutcome>);
@@ -68,6 +77,7 @@ pub struct EngineLaunch {
     config_path: PathBuf,
     cdp_port: u16,
     capabilities: browseros_core::NativeCapabilities,
+    downloads_dir: Option<PathBuf>,
 }
 
 impl EngineLaunch {
@@ -79,7 +89,20 @@ impl EngineLaunch {
             config_path: config_path.to_path_buf(),
             cdp_port: config.cdp_port,
             capabilities: config.native.capabilities,
+            downloads_dir: None,
         }
+    }
+
+    /// Overrides the engine's default Downloads folder (`files.readDirs[0]`).
+    #[must_use]
+    pub fn with_downloads_dir(mut self, downloads_dir: PathBuf) -> Self {
+        self.downloads_dir = Some(downloads_dir);
+        self
+    }
+
+    #[must_use]
+    pub fn downloads_dir(&self) -> Option<&Path> {
+        self.downloads_dir.as_deref()
     }
 }
 
@@ -327,6 +350,119 @@ impl NeoEngine {
             .is_some_and(|sdk| sdk.owner_has_control(tab))
     }
 
+    /// Marks an already-open tab as reserved by the host until it closes.
+    pub fn reserve_tab(&self, tab: browseros_core::TabId) {
+        if let Some(sdk) = self.inner.sdk.get() {
+            sdk.reserve_tab(tab);
+        }
+    }
+
+    /// Opens a blank tab, reserves it before any script can observe it, and navigates to `url`.
+    pub async fn open_reserved_tab(
+        &self,
+        url: &str,
+        window_id: Option<i64>,
+        activate: bool,
+    ) -> Result<(browseros_core::TabId, browseros_core::TargetId), EngineUnavailable> {
+        let sdk = self.require_sdk()?;
+        sdk.open_reserved_tab(url, window_id, activate)
+            .await
+            .map_err(|error| EngineUnavailable::new(error.to_string()))
+    }
+
+    /// Opens a host-reserved tab in an explicit window and optional live `browserContextId`.
+    pub async fn open_reserved_tab_in(
+        &self,
+        url: &str,
+        window_id: i64,
+        browser_context_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(browseros_core::TabId, browseros_core::TargetId), EngineUnavailable> {
+        let sdk = self.require_sdk()?;
+        sdk.open_reserved_tab_in(url, window_id, browser_context_id, activate)
+            .await
+            .map_err(|error| EngineUnavailable::new(error.to_string()))
+    }
+
+    fn require_sdk(&self) -> Result<&Arc<EmbeddedEngine>, EngineUnavailable> {
+        self.inner.sdk.get().ok_or_else(|| {
+            EngineUnavailable::new(match self.state() {
+                EngineState::Disabled(why) => why.to_owned(),
+                EngineState::Unavailable { reason } => reason,
+                EngineState::Starting | EngineState::Ready => {
+                    "the Playwright engine is starting".to_owned()
+                }
+            })
+        })
+    }
+
+    /// Closes a host-reserved tab.
+    pub async fn close_reserved_tab(
+        &self,
+        tab: browseros_core::TabId,
+    ) -> Result<(), EngineUnavailable> {
+        let Some(sdk) = self.inner.sdk.get() else {
+            return Err(EngineUnavailable::new(
+                "the Playwright engine is not running",
+            ));
+        };
+        sdk.close_reserved_tab(tab)
+            .await
+            .map_err(|error| EngineUnavailable::new(error.to_string()))
+    }
+
+    /// Live `files.readDirs` roots from the embedded engine (empty while not started).
+    #[must_use]
+    pub fn read_dirs(&self) -> Vec<PathBuf> {
+        self.inner
+            .sdk
+            .get()
+            .map_or_else(Vec::new, |sdk| sdk.read_dirs())
+    }
+
+    /// Whether `tab` is currently reserved by the host (directly or via an opener chain).
+    #[must_use]
+    pub fn is_host_reserved(&self, tab: browseros_core::TabId) -> bool {
+        self.inner
+            .sdk
+            .get()
+            .is_some_and(|sdk| sdk.is_host_reserved(tab))
+    }
+
+    /// Snapshot of all live host-reserved tabs (including popups of reserved tabs).
+    #[must_use]
+    pub fn host_reserved_tabs(&self) -> std::collections::HashSet<browseros_core::TabId> {
+        self.inner
+            .sdk
+            .get()
+            .map_or_else(std::collections::HashSet::new, |sdk| {
+                sdk.host_reserved_tabs()
+            })
+    }
+
+    /// All currently tracked popups opened (directly or transitively) from `root`.
+    #[must_use]
+    pub fn host_reserved_descendants(
+        &self,
+        root: browseros_core::TabId,
+    ) -> Vec<browseros_core::TabId> {
+        self.inner
+            .sdk
+            .get()
+            .map_or_else(Vec::new, |sdk| sdk.host_reserved_descendants(root))
+    }
+
+    /// All non-blank URLs observed on currently open host-reserved tabs and their popups.
+    #[must_use]
+    pub fn host_reserved_urls(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .sdk
+            .get()
+            .map_or_else(std::collections::HashSet::new, |sdk| {
+                sdk.host_reserved_urls()
+            })
+    }
+
     /// Let a host test drive callbacks and finish SDK calls independently, including
     /// a script whose census never replies. Each fixture owns its own engine.
     #[cfg(test)]
@@ -410,6 +546,17 @@ impl NeoEngine {
                 }
                 Err(error) => tracing::warn!(%error, "SDK run metadata projection skipped"),
             }
+        }
+        Vec::new()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub async fn trace_operations_for_test(&self, run_id: &str) -> Vec<neo_trace::OperationRow> {
+        if let Some(sdk) = self.inner.sdk.get()
+            && let Ok(id) = run_id.parse()
+            && let Ok(rows) = sdk.operations(id).await
+        {
+            return rows;
         }
         Vec::new()
     }

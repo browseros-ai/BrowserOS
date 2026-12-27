@@ -1294,6 +1294,9 @@ impl Snapshotter<'_> {
                 Err(ProbeFailure::Broken(_why)) => {
                     return Err(Unread::Failed(ErrorCode::Internal));
                 }
+                Err(ProbeFailure::RefusedPage(_)) => {
+                    return Err(Unread::Failed(ErrorCode::InvalidInput));
+                }
             }
         }
         Err(Unread::Detached)

@@ -161,8 +161,15 @@ impl Membership {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn tabs(&self) -> Vec<TabId> {
         self.0.keys().copied().collect()
+    }
+
+    /// Tabs to hand to `HostOperation::reserve`, keeping `Membership`'s full window/group
+    /// snapshot intact for consistency checks while excluding tabs selected by `include`.
+    pub(super) fn reserve_tabs(&self, mut include: impl FnMut(TabId) -> bool) -> Vec<TabId> {
+        self.0.keys().copied().filter(|&tab| include(tab)).collect()
     }
 
     fn collect(tabs: impl Iterator<Item = TabInfo>) -> Result<Self, HostError> {

@@ -86,6 +86,7 @@ use crate::events::page_event::{
     PageEvent, WindowKind,
 };
 use crate::events::recorded_reports::{RecordedReports, ReportKey};
+use crate::events::refused_tabs::RefusedTabs;
 use crate::events::worker_table::WorkerContext;
 use crate::events::{EventScope, Held, PageEventKind, WatcherProgress, navigation_event};
 use crate::snapshot::SnapshotBaselines;
@@ -384,6 +385,7 @@ impl TargetWatcher {
         progress: Arc<WatcherProgress>,
         baselines: Arc<SnapshotBaselines>,
         crashes: Arc<TargetCrashes>,
+        refused_tabs: Arc<RefusedTabs>,
     ) -> Self {
         let (sender, pending) = mpsc::unbounded_channel();
         let (orders, ordered) = mpsc::unbounded_channel();
@@ -399,8 +401,9 @@ impl TargetWatcher {
                 requests,
             };
         };
-        let (watcher, found) =
+        let (mut watcher, found) =
             Watcher::new(browser, writer, attach_log, progress, baselines, crashes);
+        watcher.refused_tabs = refused_tabs;
         Self {
             task: Some(runtime.spawn(watcher.run(found, pending, ordered))),
             requests,
@@ -420,6 +423,9 @@ struct Watcher {
     baselines: Arc<SnapshotBaselines>,
     progress: Arc<WatcherProgress>,
     crashes: Arc<TargetCrashes>,
+    /// Live person-only (`file:` / cockpit) tab tracking, shared with `Playwright` so in-flight
+    /// ops stop immediately when a tab moves onto a refused document.
+    refused_tabs: Arc<RefusedTabs>,
     /// Proof replies return here; the watcher keeps consuming events through their fences.
     recovering: Option<UnboundedSender<RecoveryTree>>,
     recovery_replies: Vec<RecoveryTree>,
@@ -923,6 +929,7 @@ impl Watcher {
             attaching: HashMap::new(),
             deferred: Vec::new(),
             held_attachments: HashMap::new(),
+            refused_tabs: Arc::default(),
         };
         (watcher, found_rx)
     }
@@ -1124,6 +1131,11 @@ impl Watcher {
             return;
         }
         if let Some(target) = self.wanted(&session, PageEventKind::Binding).await {
+            if self.door_verdict(&target) == Some(true)
+                || self.refused_tabs.of_target(&target).is_some()
+            {
+                return;
+            }
             // The main frame's id is its target's; the pump names it `null`.
             let frame = self
                 .contexts
@@ -1234,7 +1246,7 @@ impl Watcher {
             self.destroyed(&target);
         }
         for (target, url) in listed {
-            let page = self.pages.entry(target).or_insert(KnownPage {
+            let page = self.pages.entry(target.clone()).or_insert(KnownPage {
                 opener: None,
                 tab: None,
                 state: PageState::Reported,
@@ -1244,11 +1256,13 @@ impl Watcher {
             // always one that took its page out of `Pending` (`created`, `info_changed`), so a
             // seeded tab is a reported one, and a removal records its `Closed`.
             if !url.is_empty() && !matches!(page.state, PageState::Pending { .. }) {
+                self.refused_tabs.note(&target, page.tab, &url);
                 page.url = Some(url);
             }
         }
         if changed {
             // Whatever the tabs did while the old socket was down went unseen.
+            self.refused_tabs.clear();
             self.baselines.events_lost();
             self.writer.reset_frame_lists();
             for id in self.worker_sessions.values().cloned().collect::<Vec<_>>() {
@@ -1430,6 +1444,7 @@ impl Watcher {
                 url: (!info.url.is_empty()).then(|| info.url.clone()),
             },
         );
+        self.refused_tabs.note(&target, info.tab_id, &info.url);
         if !info.url.is_empty() {
             self.ready(&target, info.url, info.window_id);
         }
@@ -1446,10 +1461,12 @@ impl Watcher {
             return;
         };
         page.tab = info.tab_id.or(page.tab);
+        let tab = page.tab;
         if !info.url.is_empty() {
             page.url = Some(info.url.clone());
         }
         let pending = matches!(page.state, PageState::Pending { .. });
+        self.refused_tabs.note(&target, tab, &info.url);
         if pending && !info.url.is_empty() {
             self.ready(&target, info.url, info.window_id);
         }
@@ -1550,6 +1567,7 @@ impl Watcher {
     }
 
     fn destroyed(&mut self, target: &TargetId) {
+        self.refused_tabs.forget(target);
         self.root_observers
             .retain(|_, observer| observer.target != *target);
         self.close_worker(target.as_str());
@@ -2020,6 +2038,17 @@ impl Watcher {
             }
             _ => None,
         };
+        if let (Some(target), PageEvent::Navigation(event)) = (&main_of, &navigation)
+            && !event.url.is_empty()
+        {
+            let tab_id = if let Some(page) = self.pages.get_mut(target) {
+                page.url = Some(event.url.clone());
+                page.tab
+            } else {
+                None
+            };
+            self.refused_tabs.note(target, tab_id, &event.url);
+        }
         if let Some(target) = &main_of
             && matches!(&navigation, PageEvent::Navigation(event) if event.new_document)
         {

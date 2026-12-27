@@ -284,6 +284,12 @@ pub(crate) trait TabScript: Send + Sync + 'static {
         false
     }
 
+    /// Current URL reported for the scripted tab's main frame across `Browser.getTabs`,
+    /// `Browser.getTabInfo`, `Target.getTargets`, `Page.getFrameTree`, and world boot.
+    fn main_url(&self) -> String {
+        "https://a.test/".to_owned()
+    }
+
     /// The reply to one call into the page's main world, `function` called on `object`: the
     /// main frame's document as `DOM.resolveNode` names it ([`SCRIPTED_DOCUMENT`]), or an object
     /// an earlier reply handed out, such as a poller. `Err` is the protocol error Chromium fails
@@ -452,7 +458,7 @@ impl<S: TabScript> ScriptedTab<S> {
     /// tab has one.
     fn targets(&self) -> Value {
         let mut listed = vec![json!({ "targetId": SCRIPTED_MAIN, "type": "page",
-            "url": "https://a.test/" })];
+            "url": self.script.main_url() })];
         if self.script.oopif() {
             listed.push(json!({ "targetId": SCRIPTED_OOPIF, "type": "iframe",
                 "url": "https://pay.a.test/", "parentId": SCRIPTED_MAIN }));
@@ -508,8 +514,9 @@ impl<S: TabScript> ScriptedTab<S> {
         // Each frame's world: its context id, and its global's object id, which names it.
         let child = |frame: &Value| frame.as_str() == Some(SCRIPTED_CHILD);
         let oopif = |frame: &Value| frame.as_str() == Some(SCRIPTED_OOPIF);
+        let main_url = self.script.main_url();
         let main_tab = json!({ "tabId": 7, "targetId": SCRIPTED_MAIN, "windowId": 1,
-            "url": "https://a.test/", "title": "A", "isActive": true, "isLoading": false,
+            "url": main_url, "title": "A", "isActive": true, "isLoading": false,
             "loadProgress": 1.0, "isPinned": false, "isHidden": false });
         Ok(match method {
             "Browser.getTabs" => self.tabs(main_tab),
@@ -540,9 +547,10 @@ impl<S: TabScript> ScriptedTab<S> {
                     .into_iter()
                     .collect();
                 json!({ "frameTree": { "frame": { "id": SCRIPTED_MAIN, "loaderId": "L",
-                    "url": "https://a.test/", "domainAndRegistry": "a.test" },
+                    "url": main_url, "domainAndRegistry": "a.test" },
                     "childFrames": children } })
             }
+            "Page.addScriptToEvaluateOnNewDocument" => json!({ "identifier": "script-1" }),
             "Page.createIsolatedWorld" if child(&params["frameId"]) => {
                 json!({ "executionContextId": 8 })
             }
@@ -597,7 +605,7 @@ impl<S: TabScript> ScriptedTab<S> {
             return Ok(
                 json!({ "result": { "type": "string", "value": json!({ "kind": "described",
                 "protocol": PROBE_PROTOCOL, "seq": first["frameSeq"],
-                "url": "https://a.test/" }).to_string() } }),
+                "url": self.script.main_url() }).to_string() } }),
             );
         }
         let function = params["functionDeclaration"].as_str().unwrap_or_default();

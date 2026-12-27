@@ -62,13 +62,29 @@ impl WorkingOverlay for PageHoldService {
             }
             let browser = self.browser.session().await?;
             let page = match browser.pages.get_info_by_tab(tab).await {
-                Some(info) => info.page_id,
-                None => browser
-                    .pages
-                    .resolve_tab_ids(&[tab])
-                    .await
-                    .ok()?
-                    .remove(&tab)?,
+                Some(info) => {
+                    if neo_server::hosted::url_scheme::refuses_page(&info.url) {
+                        return None;
+                    }
+                    info.page_id
+                }
+                None => {
+                    let page = browser
+                        .pages
+                        .resolve_tab_ids(&[tab])
+                        .await
+                        .ok()?
+                        .remove(&tab)?;
+                    if browser
+                        .pages
+                        .get_info(page.clone())
+                        .await
+                        .is_some_and(|info| neo_server::hosted::url_scheme::refuses_page(&info.url))
+                    {
+                        return None;
+                    }
+                    page
+                }
             };
             let hold = if let OverlayOp::Action(method) = action {
                 let hold = HoldGuard {

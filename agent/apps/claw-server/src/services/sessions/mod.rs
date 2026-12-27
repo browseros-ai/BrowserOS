@@ -5,7 +5,9 @@ mod target_bindings;
 mod transport_log;
 mod usage;
 
-pub use manager::{RetainedGroupAction, RetainedGroupHook, RetirementCause, Sessions};
+pub use manager::{
+    RetainedGroupAction, RetainedGroupHook, RetirementCause, SessionStopReason, Sessions,
+};
 pub(crate) use session::ScriptTab;
 pub use session::Session;
 pub(crate) use tab_ownership::ScopedGroupKey;

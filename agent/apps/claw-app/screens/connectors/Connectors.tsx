@@ -1,0 +1,333 @@
+/**
+ * @license
+ * Copyright 2026 BrowserOS
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+import { Search, TriangleAlert } from 'lucide-react'
+import {
+  type ReactNode,
+  type Ref,
+  type RefObject,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
+import { Page } from '@/components/layout/Page'
+import { PageHeader } from '@/components/layout/PageHeader'
+import { Button } from '@/components/motion/button/base'
+import { Card } from '@/components/motion/card'
+import { Skeleton } from '@/components/ui/skeleton'
+import { AccountDialog, type AccountTarget } from './AccountDialog'
+import { ConnectDialog } from './ConnectDialog'
+import {
+  type AccountHandlers,
+  AvailableConnector,
+  ConnectorCard,
+} from './ConnectorCard'
+import { useConnectFlow } from './connect.hooks'
+import { type ConnectorsData, useConnectorsData } from './connectors.data'
+import { RequestCard } from './RequestCard'
+import { SetupSection } from './SetupSection'
+
+/**
+ * Which apps agents can use without opening a page, as whom, and what else can
+ * be connected: one page, with no detail screen behind it.
+ */
+export function Connectors() {
+  const data = useConnectorsData()
+  const { overview } = data
+  const setup = overview?.setup
+  const needsKey = setup === 'not_set_up' || setup === 'key_rejected'
+  const flow = useConnectFlow(overview)
+  const [target, setTarget] = useState<AccountTarget | null>(null)
+  const title = useRef<HTMLHeadingElement>(null)
+  useFocusFallback(flow.step !== null || target !== null, title)
+
+  const handlers: AccountHandlers = {
+    onConnect: flow.connect,
+    onReconnect: flow.reconnect,
+    onRename: (connector, account) =>
+      setTarget({ action: 'rename', connector, account }),
+    onDisconnect: (connector, account) =>
+      setTarget({ action: 'disconnect', connector, account }),
+  }
+
+  return (
+    <Page>
+      <PageHeader
+        title="Connectors"
+        lede="Apps your agents can use without opening a page. You choose the accounts and what agents may do."
+      />
+
+      {data.isError || setup === 'unreachable' ? (
+        <UncheckedCard
+          line={
+            data.isError
+              ? 'Check that BrowserOS is running, then try again.'
+              : 'Your accounts are still saved.'
+          }
+          isRetrying={data.isRetrying}
+          onRetry={data.retry}
+        />
+      ) : null}
+
+      {data.isLoading ? <ListSkeleton /> : null}
+      {overview && needsKey ? <SetupSection overview={overview} /> : null}
+      <RequestCard flow={flow} />
+      {overview && setup !== 'not_set_up' ? (
+        <ConnectorLists
+          data={data}
+          accountLimit={overview.accountLimit}
+          handlers={handlers}
+          titleRef={title}
+        />
+      ) : null}
+      {overview && !needsKey ? <SetupSection overview={overview} /> : null}
+
+      <p role="status" className="sr-only">
+        {flow.announcement}
+      </p>
+      {overview ? (
+        <>
+          <ConnectDialog
+            flow={flow}
+            providerName={overview.providerName}
+            accountLimit={overview.accountLimit}
+          />
+          <AccountDialog
+            target={target}
+            providerName={overview.providerName}
+            onClose={() => setTarget(null)}
+          />
+        </>
+      ) : null}
+    </Page>
+  )
+}
+
+/**
+ * A dialog gives focus back to the button that opened it. That button can be
+ * gone by then: a connected app leaves More apps, a disconnected account takes
+ * its row along. Focus then goes to the list's heading, not to the page's start.
+ */
+function useFocusFallback(
+  isOpen: boolean,
+  fallback: RefObject<HTMLElement | null>,
+) {
+  const wasOpen = useRef(isOpen)
+  useEffect(() => {
+    if (wasOpen.current && !isOpen) {
+      const active = document.activeElement
+      if (!active || active === document.body || active.closest('[inert]')) {
+        fallback.current?.focus()
+      }
+    }
+    wasOpen.current = isOpen
+  }, [isOpen, fallback])
+}
+
+// ---------------------------------------------------------------------------
+
+/** Your apps, then More apps. Finding and connecting apps needs a key that works. */
+function ConnectorLists({
+  data,
+  accountLimit,
+  handlers,
+  titleRef,
+}: {
+  data: ConnectorsData
+  accountLimit: number
+  handlers: AccountHandlers
+  titleRef: Ref<HTMLHeadingElement>
+}) {
+  const { yours, more, search } = data
+  const ready = data.overview?.setup === 'ready'
+  const searching = search.query !== ''
+  const settled = searching && !search.isPending && !search.isError
+  const found = yours.length + more.length
+
+  return (
+    <>
+      {search.isAvailable ? (
+        <AppSearch typed={search.typed} onType={search.setTyped} />
+      ) : null}
+      <p role="status" className="sr-only">
+        {settled
+          ? `${found} ${found === 1 ? 'app matches' : 'apps match'} “${search.query}”`
+          : ''}
+      </p>
+      {search.isError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[14.5px] text-ink-2"
+        >
+          <p>Couldn’t search for “{search.query}”. Try again in a moment.</p>
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-disabled={search.isRetrying || undefined}
+            onClick={search.isRetrying ? undefined : search.retry}
+            className="font-semibold text-[13.5px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Try again
+          </Button>
+        </div>
+      ) : settled && found === 0 ? (
+        <p className="text-[14.5px] text-ink-2">
+          No apps match “{search.query}”.
+        </p>
+      ) : null}
+
+      {yours.length > 0 || !searching ? (
+        <Group title="Your apps" titleRef={titleRef}>
+          {yours.length > 0 ? (
+            <div className="flex flex-col gap-3">
+              {yours.map((connector) => (
+                <ConnectorCard
+                  key={connector.id}
+                  connector={connector}
+                  accountLimit={accountLimit}
+                  canConnect={ready}
+                  handlers={handlers}
+                />
+              ))}
+            </div>
+          ) : (
+            <Card
+              size="compact"
+              className="border-border-2 bg-card px-[18px] py-4 text-[14.5px] text-ink-2 shadow-card"
+            >
+              {more.length > 0
+                ? 'No apps connected yet. Pick one below.'
+                : 'No apps connected yet.'}
+            </Card>
+          )}
+        </Group>
+      ) : null}
+
+      {ready && more.length > 0 ? (
+        <Group title="More apps">
+          <div className="@container">
+            <ul className="grid @min-[606px]:grid-cols-2 gap-3">
+              {more.map((connector) => (
+                <AvailableConnector
+                  key={connector.id}
+                  connector={connector}
+                  onConnect={() => handlers.onConnect(connector)}
+                />
+              ))}
+            </ul>
+          </div>
+        </Group>
+      ) : null}
+    </>
+  )
+}
+
+function AppSearch({
+  typed,
+  onType,
+}: {
+  typed: string
+  onType: (typed: string) => void
+}) {
+  return (
+    <label className="relative block max-w-[380px]">
+      <span className="sr-only">Search apps</span>
+      <Search
+        aria-hidden
+        className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-ink-3"
+      />
+      <input
+        type="search"
+        defaultValue={typed}
+        onInput={(event) => onType(event.currentTarget.value)}
+        placeholder="Search apps"
+        className="h-10 w-full rounded-lg border border-border bg-card pr-3 pl-9 text-[14.5px] text-cyanotype-ink shadow-card outline-none placeholder:text-ink-3 focus-visible:border-primary focus-visible:ring-3 focus-visible:ring-primary/20"
+      />
+    </label>
+  )
+}
+
+function Group({
+  title,
+  titleRef,
+  children,
+}: {
+  title: string
+  titleRef?: Ref<HTMLHeadingElement>
+  children: ReactNode
+}) {
+  return (
+    <section aria-label={title} className="flex flex-col gap-3.5">
+      <h2
+        ref={titleRef}
+        tabIndex={titleRef ? -1 : undefined}
+        className="font-bold text-[19px] text-cyanotype-ink tracking-[-0.015em] outline-none"
+      >
+        {title}
+      </h2>
+      {children}
+    </section>
+  )
+}
+
+function UncheckedCard({
+  line,
+  isRetrying,
+  onRetry,
+}: {
+  line: string
+  isRetrying: boolean
+  onRetry: () => void
+}) {
+  return (
+    <Card
+      size="compact"
+      role="alert"
+      className="flex-row flex-wrap items-center gap-x-4 gap-y-3 border-border-2 bg-card px-[22px] py-5 shadow-card"
+    >
+      <span
+        aria-hidden
+        className="grid size-11 shrink-0 place-items-center rounded-full bg-red-tint text-red-ink"
+      >
+        <TriangleAlert className="size-5" />
+      </span>
+      <span className="flex min-w-0 flex-1 basis-48 flex-col gap-0.5">
+        <span className="font-bold text-[16px] text-cyanotype-ink">
+          Couldn’t check your apps
+        </span>
+        <span className="text-[14.5px] text-ink-2">{line}</span>
+      </span>
+      <Button
+        variant="secondary"
+        size="sm"
+        aria-disabled={isRetrying || undefined}
+        onClick={isRetrying ? undefined : onRetry}
+        className="font-semibold text-[13.5px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        Try again
+      </Button>
+    </Card>
+  )
+}
+
+function ListSkeleton() {
+  return (
+    <Card
+      size="compact"
+      role="status"
+      aria-label="Checking your apps"
+      className="gap-0 divide-y divide-border-2 border-border-2 bg-card py-0 shadow-card"
+    >
+      {['s1', 's2', 's3'].map((id) => (
+        <div key={id} className="flex items-center gap-4 px-[18px] py-4">
+          <Skeleton className="size-9 rounded-md" />
+          <Skeleton className="h-4 w-32" />
+          <Skeleton className="ml-auto h-4 w-24" />
+        </div>
+      ))}
+    </Card>
+  )
+}

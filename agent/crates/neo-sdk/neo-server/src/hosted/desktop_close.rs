@@ -224,7 +224,7 @@ impl ClosePermit {
             if closing(tab) {
                 let id = TabId(tab.tab_id);
                 all_closing.insert(id);
-                if !tab.is_hidden {
+                if !tab.is_hidden && !op.tabs().is_host_reserved(id) {
                     visible_closing.insert(id);
                 }
             }

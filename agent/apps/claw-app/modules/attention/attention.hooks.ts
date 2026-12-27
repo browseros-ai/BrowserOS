@@ -6,10 +6,17 @@
 
 import { useEffect } from 'react'
 import { createQuery } from 'react-query-kit'
-import { attentionTitle } from './attention.helpers'
+import { useConnectors } from '@/modules/api/connectors.hooks'
+import {
+  attentionTitle,
+  type OpenConnectAsk,
+  openConnectAsk,
+} from './attention.helpers'
 import { notificationPermission } from './attention-alerts'
 
 const BASE_TITLE = 'BrowserOS neo'
+/** As often as the sidebar looks for help requests, so both reach the count together. */
+const ASK_POLL_MS = 5000
 
 /** Puts "(1) Needs you" in the neo tab's title while agents are waiting. */
 export function useAttentionTitle(count: number): void {
@@ -20,6 +27,21 @@ export function useAttentionTitle(count: number): void {
       document.title = BASE_TITLE
     }
   }, [count])
+}
+
+/**
+ * The agent's connect ask that waits on the person, or null. Every caller reads
+ * the one cached overview, so the count, the title and the card change at once.
+ */
+export function useWaitingConnectAsk(
+  options: { inBackground?: boolean } = {},
+): OpenConnectAsk | null {
+  const { data } = useConnectors({
+    refetchInterval: ASK_POLL_MS,
+    refetchIntervalInBackground: options.inBackground,
+  })
+  const ask = data ? openConnectAsk(data) : null
+  return ask?.waiting ? ask : null
 }
 
 export const useNotificationPermission = createQuery({

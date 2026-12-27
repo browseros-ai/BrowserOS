@@ -66,6 +66,7 @@ pub(super) struct RunHost {
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
     sensitive: AtomicBool,
+    barrier: Arc<WriteBarrier>,
     flow: Option<FlowRun>,
 }
 
@@ -77,6 +78,9 @@ impl RunHost {
         flow: Option<FlowRun>,
         started_at: i64,
     ) -> Self {
+        let barrier = flow
+            .as_ref()
+            .map_or_else(Arc::default, |flow| flow.barrier.clone());
         Self {
             events: RunEvents::new(actions.clone(), started.clone(), started_at),
             outputs: RunOutputs::new(actions.output_files.begin_call()),
@@ -86,6 +90,7 @@ impl RunHost {
             cancel,
             steps: Mutex::default(),
             sensitive: AtomicBool::new(false),
+            barrier,
             flow,
         }
     }
@@ -127,6 +132,10 @@ impl RunHost {
                     };
                     pursue::not_started_message(tab.ok_or("Pursue needs a Page")?.0, why)
                 }
+                Gate::Connectors => {
+                    "Connectors are not set up yet. Save a provider key on the Connectors page first."
+                        .to_owned()
+                }
             });
         }
 
@@ -137,7 +146,10 @@ impl RunHost {
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
-            Handler::Saved(_) | Handler::Browser(_) | Handler::AnnotatedScreenshot => {
+            Handler::Saved(_)
+            | Handler::Browser(_)
+            | Handler::AnnotatedScreenshot
+            | Handler::Connector(_) => {
                 return Err("Expected a handoff method".into());
             }
             Handler::DescribeTask => {
@@ -444,13 +456,18 @@ impl HostHandler for RunHost {
     }
 
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
-        self.flow.as_ref().map(|flow| flow.barrier.clone())
+        Some(self.barrier.clone())
     }
 
     fn allows_method(&self, name: &'static str) -> bool {
-        // Flows get the SDK built-ins and the single transition. They cannot
-        // recursively invoke or publish another skill through the desktop host.
-        self.flow.is_some() == (name == methods::BEGIN_READ_ONLY)
+        // Flows get only the SDK built-ins and `neo.beginReadOnly`: they cannot
+        // recursively invoke/publish skills or call connector methods through the host.
+        // Ordinary runs get all desktop host methods plus `neo.beginReadOnly`.
+        if self.flow.is_some() {
+            name == methods::BEGIN_READ_ONLY
+        } else {
+            true
+        }
     }
 
     fn task_created_with_name(&self, name: Option<&str>) {
@@ -472,9 +489,14 @@ impl HostHandler for RunHost {
         operation: HostOperation<'a>,
     ) -> BoxFuture<'a, Result<Value, HostError>> {
         Box::pin(async move {
-            if let Some(flow) = &self.flow {
-                flow.barrier.close();
+            if name == methods::BEGIN_READ_ONLY {
+                self.barrier.close();
                 return Ok(Value::Null);
+            }
+            if self.flow.is_some() {
+                return Err(HostError::unavailable(
+                    "this run does not offer that host method".into(),
+                ));
             }
             let method = methods::by_name(name).ok_or("Unknown host method")?;
             let id = operation.id().to_string();
@@ -512,6 +534,20 @@ impl HostHandler for RunHost {
                     )
                     .await
                 }
+                Handler::Connector(action) => {
+                    super::connectors::invoke(
+                        &self.actions.state,
+                        &self.started,
+                        &self.cancel,
+                        &self.steps,
+                        &id,
+                        method,
+                        action,
+                        input,
+                        operation,
+                    )
+                    .await
+                }
                 _ => {
                     let task = operation.task().map(TaskKey::from);
                     let reserved = operation.reserve(&[])?;
@@ -540,11 +576,12 @@ impl HostHandler for RunHost {
                     refusal.map_or(reply, Err)
                 }
             };
-            if let Some(step) = self
-                .steps
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&id)
+            if !matches!(method.handler, Handler::Connector(_))
+                && let Some(step) = self
+                    .steps
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&id)
             {
                 // Native refusals retain the catalog's structured error in JS.
                 step.finish_host(result.as_ref().ok().filter(|data| {

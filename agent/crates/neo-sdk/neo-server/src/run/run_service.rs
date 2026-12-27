@@ -503,6 +503,7 @@ impl RunService {
                         .collect();
                     blank_tab.settle(&listed).await;
                 }
+                self.tabs.wait_host_reserves().await;
                 let pages: Vec<PageRef> = listing
                     .pages
                     .iter()

@@ -6,6 +6,7 @@ import { Page } from '@/components/layout/Page'
 import { Analytics } from '@/modules/analytics/Analytics'
 import { Audit } from '@/screens/audit/Audit'
 import { Cockpit } from '@/screens/cockpit/Cockpit'
+import { Connectors } from '@/screens/connectors/Connectors'
 import { Mcp } from '@/screens/mcp/Mcp'
 import { Pro } from '@/screens/pro/Pro'
 import { Settings } from '@/screens/settings/Settings'
@@ -22,6 +23,14 @@ export function App() {
         <Route element={<AppLayout />}>
           <Route path="/" element={<Cockpit />} />
           <Route path="/mcp" element={<Mcp />} />
+          <Route
+            path="/connectors"
+            element={
+              <SensitiveRouteContent>
+                <Connectors />
+              </SensitiveRouteContent>
+            }
+          />
           <Route
             path="/diagnostics"
             element={
@@ -66,7 +75,7 @@ export function App() {
   )
 }
 
-/** Blocks task-bearing route bodies from PostHog session snapshots. */
+/** Blocks route bodies that show a task or an account from PostHog session snapshots. */
 export function SensitiveRouteContent({ children }: { children: ReactNode }) {
   return <div className="ph-no-capture contents">{children}</div>
 }

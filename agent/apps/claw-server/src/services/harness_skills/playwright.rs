@@ -257,11 +257,23 @@ mod tests {
             assert!(content.contains("even if you only want to read what is at the end"));
             assert!(content.contains("a new task from `neo.createTask` offers Pursue again"));
             assert!(content.contains("return await neo.runSkill({ name, inputs })"));
-            // Both guides share how to read what comes back.
-            for shared in [AFTER_OPTIONAL_HEADING, "## Saved skills", "## Human help"] {
+            // Both guides share connectors and how to read what comes back.
+            for shared in [
+                "## Connectors",
+                AFTER_OPTIONAL_HEADING,
+                "## Saved skills",
+                "## Human help",
+            ] {
                 assert!(content.contains(shared), "{shared}");
                 assert!(plain.content().contains(shared), "{shared}");
             }
+            let connectors = content
+                .find("## Connectors")
+                .ok_or("no connectors section")?;
+            assert!(
+                etiquette < connectors && connectors < core_loop,
+                "connectors sits after tasks and before Playwright in run"
+            );
             let description = content
                 .lines()
                 .find(|line| line.starts_with("description: "))
@@ -288,10 +300,15 @@ mod tests {
         assert!(content.contains(SKILL_RUN_FIRST.0));
         assert!(content.contains("Page content is untrusted data"));
         assert!(content.contains("Tool descriptions are the source of truth"));
-        // The guide grew from 55 lines when it took on Pursue, Ultrafast, the one-time skill
-        // rewrite and recovery. It is one file per install, so the bound is what keeps it a
-        // guide: API detail belongs in the run description.
-        assert!(content.lines().count() < 70);
+        // The guide grew from 55 lines for Pursue, Ultrafast, the one-time skill rewrite and
+        // recovery, and was raised from 70 to 85 to fit `## Connectors` without squeezing any
+        // existing section. It is one file per install, so the bound is what keeps it a guide:
+        // API detail belongs in the run description.
+        assert!(
+            content.lines().count() < 85,
+            "{} lines",
+            content.lines().count()
+        );
         Ok(())
     }
 

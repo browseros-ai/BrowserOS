@@ -25,6 +25,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use browseros_core::{BrowserView, CoreError, TabId, TargetId};
 use futures_util::future::BoxFuture;
 use neo_http::Settings;
+use neo_playwright::url_scheme::RefusedPage;
 use neo_playwright::{
     Answer, ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, OpTarget, OverlayGuard,
     PlaywrightError, Refusal, RunState, TimedOut, url_scheme,
@@ -100,9 +101,9 @@ pub(crate) fn remove_init_scripts(run: &RunCtx) {
 }
 
 /// Schemes shared by goto and reload. Goto additionally passes JavaScript URLs to Chromium; a
-/// `file:` URL is refused by decision ([`refused_page`]), and other browser-specific schemes
-/// remain unsupported.
-const NAVIGABLE_SCHEMES: [&str; 4] = ["http", "https", "data", "about"];
+/// `file:` URL or cockpit document is refused by decision ([`refused_page`]), and other
+/// browser-specific schemes remain unsupported.
+const NAVIGABLE_SCHEMES: [&str; 4] = url_scheme::NAVIGABLE_SCHEMES;
 
 /// Registers every neo-playwright op as a script method, as [`OpMarks`] decides from its
 /// declarations: a held op as its refusal alone, every other one as a [`PlaywrightOp`]. Called
@@ -181,16 +182,50 @@ impl PlaywrightOp {
         self.pages == PageEffect::Closes || self.spec.name == "page.runBeforeUnload"
     }
 
+    async fn check_cached_crash(
+        &self,
+        op: &OpCtx<Self>,
+        playwright: &neo_playwright::Playwright,
+        env: &OpCtxEnv<'_, Self>,
+        page: Option<&PageRef>,
+        input: &OpInput,
+    ) -> Result<(), LeafError> {
+        if self.closes_tab() || self.spec.name == "page.opener" {
+            return Ok(());
+        }
+        let Some(page) = page else {
+            return Ok(());
+        };
+        let api = input
+            .json
+            .get("call")
+            .and_then(|call| call.get("api"))
+            .and_then(Value::as_str);
+        op.race_classified(playwright.check_cached_crash(env, self.op, page.tab, api))
+            .await?
+            .map_err(|error| leaf_error(&error))
+    }
+
     async fn enter_overlay(
         &self,
         op: &OpCtx<Self>,
         page: Option<&PageRef>,
+        allows_cockpit_departure: bool,
     ) -> Result<Option<Box<dyn OverlayGuard>>, LeafError> {
         let (Some(overlay), Some(page), Some(action)) =
             (self.facade.overlay.get(), page, self.op.overlay())
         else {
             return Ok(None);
         };
+        if allows_cockpit_departure
+            && op
+                .tabs()
+                .tab_url(page.tab)
+                .as_deref()
+                .is_some_and(url_scheme::refuses_page)
+        {
+            return Ok(None);
+        }
         let data = op.run().host_data.as_ref().unwrap_or(&Value::Null);
         let guard = op
             .race_classified(Arc::clone(overlay).enter(page.tab, data, action))
@@ -230,10 +265,14 @@ impl Method for PlaywrightOp {
         let ruled = page.is_some()
             && matches!(self.op.spec().target, OpTarget::Field(_))
             && self.pages != PageEffect::Closes;
+        let allows_cockpit_departure = input.allows_cockpit_departure(self.spec.name);
         let playwright = self.facade.get().await;
         let mut env = OpCtxEnv {
             settings: Some(&self.settings),
             blank_tab: self.facade.blank_tab().cloned(),
+            playwright: Some(Arc::clone(playwright)),
+            allows_file: self.pages == PageEffect::Closes,
+            allows_cockpit: self.pages == PageEffect::Closes || allows_cockpit_departure,
             ..OpCtxEnv::new(
                 op,
                 self.facade.hosted_mode(),
@@ -246,27 +285,21 @@ impl Method for PlaywrightOp {
         // Return the refusal now: skipping a guard and continuing could admit work after a
         // concurrent recovery without ever enforcing that guard. Browser-only close/opener
         // and every operation without remembered crash evidence retain their ordinary path.
-        if ruled
-            && !self.closes_tab()
-            && self.spec.name != "page.opener"
-            && let Some(page) = page
-        {
-            let api = input
-                .json
-                .get("call")
-                .and_then(|call| call.get("api"))
-                .and_then(Value::as_str);
-            op.race_classified(playwright.check_cached_crash(&env, self.op, page.tab, api))
-                .await?
-                .map_err(|error| leaf_error(&error))?;
-        }
-        if ruled && let Some(refusal) = refused_page(op, self.spec.name, self.pages).await? {
-            return Err(LeafError::definite(refusal));
+        if ruled {
+            self.check_cached_crash(op, playwright, &env, page, &input)
+                .await?;
+            if let Some(refusal) =
+                refused_page(op, self.spec.name, self.pages, allows_cockpit_departure).await?
+            {
+                return Err(LeafError::definite(refusal));
+            }
         }
         if let Some(closing) = page.filter(|_| self.closes_tab()) {
             env.protect_close(&self.facade, closing.tab).await?;
         }
-        env.overlay = self.enter_overlay(op, page).await?;
+        env.overlay = self
+            .enter_overlay(op, page, allows_cockpit_departure)
+            .await?;
         let input = input.resolved(page);
         // A bound run's other ops wait for this open before they judge a tab they do not know,
         // until the engine names its tab (`OpEnv::opened_tab`) or this op ends.
@@ -326,14 +359,13 @@ impl Method for PlaywrightOp {
         {
             op.run().telemetry().navigated(navigation);
         }
-        // A page can step itself onto a `file:` entry of its tab's history while an op waits on
-        // it (its own `history.back()`, measured), and the op then reads the new document. What
-        // it took there, a value or a call log that previews elements, never reaches the script.
-        if ruled && moved_to_file(op).await? {
-            return Err(LeafError::definite(file_page(
-                "Neo withholds this call's answer, since its tab moved to a `file:` page while it \
-                 ran",
-            )));
+        // A page can step itself onto a `file:` or cockpit entry of its tab's history while an op
+        // waits on it (its own `history.back()`, measured), and the op then reads the new
+        // document. What it took there, a value or a call log that previews elements, never reaches
+        // the script. A main-frame `goto` that failed while departing a cockpit tab keeps its own
+        // navigation error since nothing was read from the cockpit.
+        if ruled && !(allows_cockpit_departure && result.is_err()) {
+            withhold_if_moved_to_refused(op).await?;
         }
         let value = result.map_err(|error| leaf_error(&error))?;
         self.events.release(op, value)
@@ -396,15 +428,19 @@ impl<'de> Deserialize<'de> for OpInput {
 }
 
 impl OpInput {
-    /// Rejects unsupported URL schemes, `file:` among them, before sending a navigation.
-    /// `frame.goto` uses the same op; reload checks the current URL instead, and a history step
-    /// the entry it opens ([`refused_page`]).
+    /// Rejects unsupported URL schemes, `file:` and cockpit documents among them, before sending
+    /// a navigation. `frame.goto` uses the same op; reload checks the current URL instead, and a
+    /// history step the entry it opens ([`refused_page`]).
     fn refused_navigation(&self) -> Option<OperationError> {
         let url = self.json.get("url")?.as_str()?;
+        if let Some(kind) = url_scheme::refused_page_kind(url) {
+            let which = match kind {
+                RefusedPage::File => "Neo does not open this URL, a `file:` one",
+                RefusedPage::Cockpit => "Neo does not open this URL",
+            };
+            return Some(refused_page_error(kind, which));
+        }
         let which = match navigation_scheme::navigation_scheme(url) {
-            Some(scheme) if scheme == "file" => {
-                return Some(file_page("Neo does not open this URL, a `file:` one"));
-            }
             Some(scheme)
                 if NAVIGABLE_SCHEMES.contains(&scheme.as_str()) || scheme == "javascript" =>
             {
@@ -416,6 +452,26 @@ impl OpInput {
             }
         };
         Some(not_navigable(&which))
+    }
+
+    /// Whether this call is a main-frame `page.goto` leaving a cockpit tab for an allowed
+    /// non-`javascript:` URL. Scripts may navigate an already-open new-tab page away to a web URL
+    /// (or close it), while `frame.goto` and `javascript:` URLs on a cockpit tab stay refused.
+    fn allows_cockpit_departure(&self, name: &str) -> bool {
+        if name != "page.goto" {
+            return false;
+        }
+        if !self.json.get("frame").is_none_or(Value::is_null) {
+            return false;
+        }
+        let Some(url) = self.json.get("url").and_then(Value::as_str) else {
+            return false;
+        };
+        if url_scheme::refused_page_kind(url).is_some() {
+            return false;
+        }
+        navigation_scheme::navigation_scheme(url)
+            .is_some_and(|scheme| NAVIGABLE_SCHEMES.contains(&scheme.as_str()))
     }
 
     /// The input as the crate gets it (adapter contract, point 2; decision 25, input 2). The
@@ -457,6 +513,7 @@ async fn refused_page<M>(
     op: &OpCtx<M>,
     name: &str,
     effect: PageEffect,
+    allows_cockpit: bool,
 ) -> Result<Option<OperationError>, LeafError> {
     // The tab closed since the door resolved it, so it shows nothing to read; the crate's own
     // admission fails the op as Playwright fails one on a closed page, as it did before this
@@ -464,10 +521,15 @@ async fn refused_page<M>(
     let Some(url) = shown_url(op).await? else {
         return Ok(None);
     };
-    if url_scheme::refuses_page(&url) {
-        return Ok(Some(file_page(
-            "Neo does not act on this tab, which shows a `file:` page",
-        )));
+    if let Some(kind) = url_scheme::refused_page_kind(&url) {
+        if kind == RefusedPage::Cockpit && allows_cockpit {
+            return Ok(None);
+        }
+        let which = match kind {
+            RefusedPage::File => "Neo does not act on this tab, which shows a `file:` page",
+            RefusedPage::Cockpit => "Neo does not act on this tab",
+        };
+        return Ok(Some(refused_page_error(kind, which)));
     }
     let scheme = url_scheme::url_scheme(&url);
     if effect == PageEffect::Reloads {
@@ -505,8 +567,18 @@ async fn refused_page<M>(
         .and_then(|index| usize::try_from(index).ok())
         .and_then(|index| history.entries.get(index));
     Ok(opens
-        .filter(|entry| url_scheme::refuses_page(&entry.url))
-        .map(|_| file_page("Neo does not take this step, whose history entry is a `file:` page")))
+        .and_then(|entry| url_scheme::refused_page_kind(&entry.url))
+        .map(|kind| {
+            let which = match kind {
+                RefusedPage::File => {
+                    "Neo does not take this step, whose history entry is a `file:` page"
+                }
+                RefusedPage::Cockpit => {
+                    "Neo does not take this step, whose history entry is a cockpit page"
+                }
+            };
+            refused_page_error(kind, which)
+        }))
 }
 
 /// The URL the op's tab shows now, read through `Browser.getTabInfo`: core's cached URL trails a
@@ -517,7 +589,12 @@ async fn shown_url<M>(op: &OpCtx<M>) -> Result<Option<String>, LeafError> {
         .race_answer(op.run().view().page(op.core_page()?.clone()))
         .await?
     {
-        Ok(shown) => Ok(Some(shown.url)),
+        Ok(shown) => {
+            if let Ok(page) = op.page() {
+                op.tabs().note_url(page.tab, &shown.url);
+            }
+            Ok(Some(shown.url))
+        }
         Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => Ok(None),
         Err(CoreError::Target(target)) => Err(LeafError::definite(OperationError::neo(
             ErrorCode::UNSUPPORTED,
@@ -530,12 +607,24 @@ async fn shown_url<M>(op: &OpCtx<M>) -> Result<Option<String>, LeafError> {
     }
 }
 
-/// Whether the op's tab shows a `file:` page now that the op ended. The rule before the op
-/// cannot see a navigation the page makes while the op waits on it.
-async fn moved_to_file<M>(op: &OpCtx<M>) -> Result<bool, LeafError> {
-    Ok(shown_url(op)
+/// Whether the op's tab shows a `file:` or cockpit page now that the op ended. The rule before
+/// the op cannot see a navigation the page makes while the op waits on it.
+async fn withhold_if_moved_to_refused<M>(op: &OpCtx<M>) -> Result<(), LeafError> {
+    let Some(kind) = shown_url(op)
         .await?
-        .is_some_and(|url| url_scheme::refuses_page(&url)))
+        .and_then(|url| url_scheme::refused_page_kind(&url))
+    else {
+        return Ok(());
+    };
+    let which = match kind {
+        RefusedPage::File => {
+            "Neo withholds this call's answer, since its tab moved to a `file:` page while it ran"
+        }
+        RefusedPage::Cockpit => {
+            "Neo withholds this call's answer, since its tab moved to a cockpit page while it ran"
+        }
+    };
+    Err(LeafError::definite(refused_page_error(kind, which)))
 }
 
 /// `Page.getNavigationHistory`'s reply, as much of it as [`refused_page`] reads: the crate's own
@@ -562,16 +651,17 @@ fn not_navigable(which: &str) -> OperationError {
 
 /// What every refusal of a `file:` page says after its `which`, whatever the route: what is
 /// blocked, and what a script uses instead.
-pub(super) const FILE_PAGES: &str =
-    "a script cannot open file: pages; use a URL, or page.setContent";
+#[cfg(test)]
+pub(super) const FILE_PAGES: &str = url_scheme::FILE_PAGES;
 
-/// A `file:` page the door does not open or act on: `script / invalid_input`, delivery
-/// `not_sent`, as for the other schemes Neo does not open.
-fn file_page(which: &str) -> OperationError {
-    OperationError::script(
-        ErrorCode::INVALID_INPUT,
-        format_args!("{which}: {FILE_PAGES}."),
-    )
+/// What every refusal of a cockpit/new-tab page says after its `which`, whatever the route.
+#[cfg(test)]
+pub(super) const COCKPIT_PAGES: &str = url_scheme::COCKPIT_PAGES;
+
+/// A `file:` or cockpit page the door does not open or act on: `script / invalid_input`,
+/// delivery `not_sent`, as for the other schemes Neo does not open.
+fn refused_page_error(kind: RefusedPage, which: &str) -> OperationError {
+    OperationError::script(ErrorCode::INVALID_INPUT, kind.refusal_message(which))
 }
 
 /// Puts `resolved` in place of every lazy page brand in `value`.
@@ -724,6 +814,12 @@ pub(super) struct OpCtxEnv<'a, M> {
     run_state: Arc<RunState>,
     /// Neo's blank tab, which the engine keeps out of the op's listings and events.
     blank_tab: Option<Arc<NeoTab>>,
+    /// The process's Playwright facade, for live refused-tab checks during `recheck`.
+    playwright: Option<Arc<neo_playwright::Playwright>>,
+    /// Whether this op may proceed on a `file:` tab (`page.close` only).
+    allows_file: bool,
+    /// Whether this op may proceed on a cockpit tab (`page.close` or main-frame non-js `goto`).
+    allows_cockpit: bool,
     /// `context.newPage`'s open intent, claimed when the engine names the tab it opened
     /// (`OpEnv::opened_tab`); dropped unclaimed with the env when the open named none.
     opening: Mutex<Option<OpenIntent>>,
@@ -750,6 +846,9 @@ impl<'a, M> OpCtxEnv<'a, M> {
             overlay: None,
             run_state: op.run().slot::<RunState>(),
             blank_tab: None,
+            playwright: None,
+            allows_file: false,
+            allows_cockpit: false,
             settings: None,
             opening: Mutex::new(None),
             sent: AtomicBool::new(false),
@@ -819,6 +918,7 @@ impl<M> OpEnv for OpCtxEnv<'_, M> {
             if let Some(blank_tab) = &self.blank_tab {
                 blank_tab.settle(listed).await;
             }
+            self.op.tabs().wait_host_reserves().await;
             self.op.run().others_opened(self.op.id()).await;
         })
     }
@@ -859,7 +959,31 @@ impl<M> OpEnv for OpCtxEnv<'_, M> {
         // crate returns after it, the script sees the rule's own error.
         self.op
             .recheck()
-            .map_err(|refused| refusal(refused.error()))
+            .map_err(|refused| refusal(refused.error()))?;
+        if let Ok(page) = self.op.page() {
+            let live = self
+                .playwright
+                .as_deref()
+                .and_then(|pw| pw.refused_tab(page.tab))
+                .or_else(|| {
+                    self.op
+                        .tabs()
+                        .tab_url(page.tab)
+                        .as_deref()
+                        .and_then(url_scheme::refused_page_kind)
+                });
+            if let Some(kind) = live {
+                let allowed = match kind {
+                    RefusedPage::File => self.allows_file,
+                    RefusedPage::Cockpit => self.allows_cockpit,
+                };
+                if !allowed {
+                    let error = refused_page_error(kind, "Neo does not act on this tab");
+                    return Err(refusal(&error));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "hosted-run")]

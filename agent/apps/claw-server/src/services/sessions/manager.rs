@@ -42,7 +42,23 @@ pub type RetainedGroupHook = Arc<
 /// taking over the predecessor's tab group.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(5);
 
-pub type SessionStopHook = Arc<dyn Fn(SessionId) -> BoxFuture<'static, ()> + Send + Sync>;
+/// Why a session teardown invoked the stop hook.
+///
+/// Human help ends on every teardown, whereas a connector `asked` request outlives a quiet
+/// completion and ends early only when the person explicitly stops the task or the server shuts
+/// down (design 7.4).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SessionStopReason {
+    /// The person explicitly stopped the agent's task (e.g. Stop in the cockpit).
+    OperatorStop,
+    /// The server is shutting down.
+    Shutdown,
+    /// Quiet completion, idle timeout, transport close, or session replacement.
+    Other,
+}
+
+pub type SessionStopHook =
+    Arc<dyn Fn(SessionId, SessionStopReason) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Receives a session only after its end audit row is durable.
 pub type SessionCompletionHook = Arc<dyn Fn(String) + Send + Sync>;
@@ -557,6 +573,7 @@ impl Sessions {
                 session.clone(),
                 "cancelled",
                 Some("operator requested stop"),
+                SessionStopReason::OperatorStop,
             )
             .await
         {
@@ -618,7 +635,14 @@ impl Sessions {
             removed
         };
         if let Some((session, _teardown)) = session {
-            let result = self.teardown(session.clone(), kind, reason).await;
+            let stop_reason = if session.operator_stop_requested() || kind == "cancelled" {
+                SessionStopReason::OperatorStop
+            } else {
+                SessionStopReason::Other
+            };
+            let result = self
+                .teardown(session.clone(), kind, reason, stop_reason)
+                .await;
             if let Some(ending) = self.ending.lock().await.remove(session.convo_id()) {
                 ending.notify_waiters();
             }
@@ -703,7 +727,12 @@ impl Sessions {
             std::mem::take(&mut *guard)
         };
         let result = teardown_all(sessions.into_values(), |session| {
-            self.teardown(session, "closed", Some("server shutdown"))
+            self.teardown(
+                session,
+                "closed",
+                Some("server shutdown"),
+                SessionStopReason::Shutdown,
+            )
         })
         .await;
         self.teardowns.wait_until_idle().await;
@@ -734,16 +763,21 @@ impl Sessions {
         session: Arc<Session>,
         kind: &str,
         reason: Option<&str>,
+        stop_reason: SessionStopReason,
     ) -> AppResult<usize> {
         let operator_stop_requested = session.operator_stop_requested();
-        let (kind, reason) = if operator_stop_requested {
-            ("cancelled", Some("operator requested stop"))
+        let (kind, reason, stop_reason) = if operator_stop_requested {
+            (
+                "cancelled",
+                Some("operator requested stop"),
+                SessionStopReason::OperatorStop,
+            )
         } else {
-            (kind, reason)
+            (kind, reason, stop_reason)
         };
         let cancelled_dispatches = session.stop_dispatches().await;
         if let Some(hook) = self.stop_hook.get() {
-            hook(session.id().clone()).await;
+            hook(session.id().clone(), stop_reason).await;
         }
         session.wait_for_dispatches().await;
         if let Some(hook) = self.audit_flush_hook.get() {

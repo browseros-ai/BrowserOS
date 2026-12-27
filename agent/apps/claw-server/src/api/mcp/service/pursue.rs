@@ -144,6 +144,9 @@ impl super::PageActions {
         let Some((profile, url)) = writes::site(&view, host_page.clone()).await else {
             return not_started(page, "the browser profile or page could not be verified");
         };
+        if let Some(kind) = neo_server::hosted::url_scheme::refused_page_kind(&url) {
+            return ToolResult::error(kind.refusal_message("Neo does not act on this tab"));
+        }
         let driver = PageDriver::new(
             browser_session,
             host_page.0,

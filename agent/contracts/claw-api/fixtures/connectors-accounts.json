@@ -1,0 +1,66 @@
+{
+  "setup": "ready",
+  "keySource": "page",
+  "providerName": "Composio",
+  "accountLimit": 5,
+  "connectors": [
+    {
+      "id": "gmail",
+      "name": "Gmail",
+      "summary": "Read mail, search threads, and send messages.",
+      "logoUrl": "https://assets.example.test/connectors/gmail.svg",
+      "category": "Email",
+      "addAccount": "allowed",
+      "accounts": [
+        {
+          "id": "acc_gmail_work",
+          "label": "work",
+          "address": "work@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read_and_change",
+          "connectedAt": "2026-12-03T14:30:00Z"
+        },
+        {
+          "id": "acc_gmail_personal",
+          "label": "personal",
+          "address": "personal@example.test",
+          "addressConfirmed": true,
+          "status": "expired",
+          "access": "read",
+          "connectedAt": "2026-12-10T09:15:00Z"
+        }
+      ]
+    },
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "summary": "Check availability and manage events.",
+      "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
+      "category": "Calendar",
+      "addAccount": "allowed",
+      "accounts": [
+        {
+          "id": "acc_gcal_work",
+          "label": "work",
+          "address": "work@example.test",
+          "addressConfirmed": true,
+          "status": "connected",
+          "access": "read_and_change",
+          "connectedAt": "2026-12-05T16:45:00Z"
+        }
+      ]
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "summary": "Read channels and post workspace messages.",
+      "logoUrl": "https://assets.example.test/connectors/slack.svg",
+      "category": "Communication",
+      "addAccount": "allowed",
+      "accounts": []
+    }
+  ],
+  "request": null,
+  "ended": null
+}

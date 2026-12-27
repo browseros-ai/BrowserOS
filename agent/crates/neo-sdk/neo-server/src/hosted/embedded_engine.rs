@@ -1,16 +1,19 @@
 //! The SDK's own JavaScript executor for a Rust host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fmt, mem};
 
-use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
+use browseros_cdp::browser::CreateTabResult;
+use browseros_core::{NativeCapabilities, SessionId, TabId, TargetId, WithheldFeatures};
 use neo_trace::{
     BlobId, KeptFile, OperationFilter, OperationId, OperationRow, PageState, ReplayRun, RunAccess,
     RunId, TaskId,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
@@ -101,6 +104,12 @@ impl EmbeddedEngine {
         self.tool.clone()
     }
 
+    /// Live `files.readDirs` roots enforced by the upload gateway (Downloads by default).
+    #[must_use]
+    pub fn read_dirs(&self) -> Vec<PathBuf> {
+        self.runtime.stack.settings.read_dirs()
+    }
+
     fn ensure_running(&self) -> Result<(), HostedError> {
         if self.runtime.stack.shutdown.is_cancelled() {
             return Err(HostedError(
@@ -132,6 +141,160 @@ impl EmbeddedEngine {
     #[must_use]
     pub fn owner_has_control(&self, tab: TabId) -> bool {
         self.runtime.stack.locks.is_locked(tab)
+    }
+
+    /// Marks an already-open tab as reserved by the embedding host until it closes.
+    /// Popups opened from it (recursively) inherit the reservation.
+    pub fn reserve_tab(&self, tab: TabId) {
+        self.runtime.stack.dispatcher.tabs().reserve_for_host(tab);
+    }
+
+    /// Opens a blank tab behind the listing settle barrier, reserves it before any script can
+    /// observe it, and only then navigates it to `url`.
+    pub async fn open_reserved_tab(
+        &self,
+        url: &str,
+        window_id: Option<i64>,
+        activate: bool,
+    ) -> Result<(TabId, TargetId), HostedError> {
+        self.open_reserved_tab_scoped(url, window_id, None, activate)
+            .await
+    }
+
+    /// Opens a host-reserved tab in an explicit window (and optional live `browserContextId` so
+    /// the browser enforces profile agreement and never picks a window in another profile).
+    pub async fn open_reserved_tab_in(
+        &self,
+        url: &str,
+        window_id: i64,
+        browser_context_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(TabId, TargetId), HostedError> {
+        self.open_reserved_tab_scoped(url, Some(window_id), browser_context_id, activate)
+            .await
+    }
+
+    async fn open_reserved_tab_scoped(
+        &self,
+        url: &str,
+        window_id: Option<i64>,
+        browser_context_id: Option<&str>,
+        activate: bool,
+    ) -> Result<(TabId, TargetId), HostedError> {
+        self.ensure_running()?;
+        let stack = Arc::clone(&self.runtime.stack);
+        let url = url.to_owned();
+        let browser_context_id = browser_context_id.map(str::to_owned);
+        let waiter = self.runtime.handle().spawn(async move {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Attached {
+                session_id: String,
+            }
+            let session = stack.browser.linked().await;
+            let connection = session.connection();
+            let tabs = stack.dispatcher.tabs();
+            let mut create_params = json!({
+                "url": "about:blank",
+                "background": !activate,
+            });
+            if let Some(map) = create_params.as_object_mut() {
+                if let Some(window_id) = window_id {
+                    map.insert("windowId".to_owned(), json!(window_id));
+                }
+                if let Some(context_id) = browser_context_id {
+                    map.insert("browserContextId".to_owned(), json!(context_id));
+                }
+            }
+            let (tab, target) = {
+                let _guard = tabs.begin_host_reserve();
+                let raw = connection
+                    .send("Browser.createTab", create_params, None)
+                    .await
+                    .map_err(HostedError::from_error)?;
+                let created: CreateTabResult =
+                    serde_json::from_value(raw).map_err(HostedError::from_error)?;
+                let tab = TabId(created.tab.tab_id);
+                let target = TargetId(created.tab.target_id);
+                tabs.reserve_for_host(tab);
+                (tab, target)
+            };
+            if !url.is_empty() && url != "about:blank" {
+                tabs.note_url(tab, &url);
+                let attached_raw = connection
+                    .send(
+                        "Target.attachToTarget",
+                        json!({ "targetId": target.as_str(), "flatten": true }),
+                        None,
+                    )
+                    .await
+                    .map_err(HostedError::from_error)?;
+                let attached: Attached =
+                    serde_json::from_value(attached_raw).map_err(HostedError::from_error)?;
+                let session_id = SessionId::from(attached.session_id);
+                let nav = connection
+                    .send("Page.navigate", json!({ "url": url }), Some(&session_id))
+                    .await;
+                let _ = connection
+                    .send(
+                        "Target.detachFromTarget",
+                        json!({ "sessionId": session_id.as_str() }),
+                        None,
+                    )
+                    .await;
+                nav.map_err(HostedError::from_error)?;
+            }
+            Ok((tab, target))
+        });
+        AbortOnDropHandle::new(waiter)
+            .await
+            .map_err(HostedError::from_error)?
+    }
+
+    /// Closes a host-reserved tab.
+    pub async fn close_reserved_tab(&self, tab: TabId) -> Result<(), HostedError> {
+        self.ensure_running()?;
+        let stack = Arc::clone(&self.runtime.stack);
+        let waiter = self.runtime.handle().spawn(async move {
+            let session = stack.browser.linked().await;
+            session
+                .connection()
+                .send("Browser.closeTab", json!({ "tabId": tab.0 }), None)
+                .await
+                .map_err(HostedError::from_error)?;
+            Ok(())
+        });
+        AbortOnDropHandle::new(waiter)
+            .await
+            .map_err(HostedError::from_error)?
+    }
+
+    /// Whether `tab` is currently reserved by the host (directly or via an opener chain).
+    #[must_use]
+    pub fn is_host_reserved(&self, tab: TabId) -> bool {
+        self.runtime.stack.dispatcher.tabs().is_host_reserved(tab)
+    }
+
+    /// Snapshot of all live host-reserved tabs (including popups of reserved tabs).
+    #[must_use]
+    pub fn host_reserved_tabs(&self) -> HashSet<TabId> {
+        self.runtime.stack.dispatcher.tabs().host_reserved_tabs()
+    }
+
+    /// All currently tracked popups opened (directly or transitively) from `root`.
+    #[must_use]
+    pub fn host_reserved_descendants(&self, root: TabId) -> Vec<TabId> {
+        self.runtime
+            .stack
+            .dispatcher
+            .tabs()
+            .host_reserved_descendants(root)
+    }
+
+    /// All non-blank URLs observed on currently open host-reserved tabs and their popups.
+    #[must_use]
+    pub fn host_reserved_urls(&self) -> HashSet<String> {
+        self.runtime.stack.dispatcher.tabs().host_reserved_urls()
     }
 
     /// If the browser is offline before execution, the SDK returns an MCP tool error

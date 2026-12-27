@@ -31,7 +31,11 @@ import {
 import { useLiveSessions } from '@/modules/api/audit.hooks'
 import { useConnections } from '@/modules/api/connections.hooks'
 import { usePlan, usePlanPricing } from '@/modules/api/plan.hooks'
-import { useAttentionTitle } from '@/modules/attention/attention.hooks'
+import { needsYouCount } from '@/modules/attention/attention.helpers'
+import {
+  useAttentionTitle,
+  useWaitingConnectAsk,
+} from '@/modules/attention/attention.hooks'
 import { trialOfferDays } from '@/modules/plan/trial.helpers'
 import {
   isNavItemActive,
@@ -191,12 +195,12 @@ export function AppSidebar() {
 
 // ---------------------------------------------------------------------------
 
-/** How many agents are waiting on a person right now, shown on Home. */
+/** How many things wait on a person right now, shown on Home, where each has a card. */
 function NeedsYouCount() {
   // Same query key as Home's live view, so this adds no extra request there.
   const live = useLiveSessions({ refetchInterval: 5000 })
-  const count =
-    live.data?.items.filter((session) => session.live?.helpRequest).length ?? 0
+  const ask = useWaitingConnectAsk()
+  const count = needsYouCount(live.data?.items ?? [], ask)
   useAttentionTitle(count)
   if (count === 0) return null
   return (

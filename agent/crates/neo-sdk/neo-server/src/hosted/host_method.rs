@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use browseros_cdp::CdpError;
 use browseros_core::{BrowserProfileId, BrowserView, CoreError, LoadProfileOutcome, TabId};
 use futures_util::future::BoxFuture;
+use neo_playwright::url_scheme;
 use neo_trace::{Effect, OperationId, OperationKind, TaskId};
 use serde::Deserialize;
 use serde_json::Value;
@@ -246,21 +247,130 @@ impl Method for Callback {
         for page in &arg.pages {
             tabs.push(op.resolve_member(page).await?);
         }
+        let direct_tabs = tabs.clone();
         let operation = HostOperation {
             op,
             scope: &host.scope,
             claims: &self.claims,
             close: &self.close,
             method: self.method,
+            direct_tabs: direct_tabs.clone(),
             tabs: tabs.clone(),
             task: op.run().current_task(),
         };
         operation.check()?;
-        host.handler
+        check_direct_pages(op, &direct_tabs, false).await?;
+        let value = host
+            .handler
             .call(self.method.name, arg.input, tabs, operation)
             .await
-            .map_err(|error| error.0)
+            .map_err(|error| error.0)?;
+        check_direct_pages(op, &direct_tabs, true).await?;
+        Ok(value)
     }
+}
+
+/// Checks the fresh browser URL of every direct `Page` target of a host method, refusing `file:`
+/// and BrowserOS cockpit/new-tab documents before the handler runs (`after = false`) and
+/// withholding any answer if the tab moved onto one while the handler ran (`after = true`).
+async fn check_direct_pages(
+    op: &OpCtx<Callback>,
+    tabs: &[TabId],
+    after: bool,
+) -> Result<(), LeafError> {
+    if tabs.is_empty() {
+        return Ok(());
+    }
+    let view = op.run().view();
+    let urls: Vec<String> = if let [tab] = tabs {
+        let page = op.core_page()?.clone();
+        match op.race_answer(view.page(page)).await? {
+            Ok(info) => {
+                op.tabs().note_url(*tab, &info.url);
+                vec![info.url]
+            }
+            Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => Vec::new(),
+            Err(CoreError::Target(target)) => {
+                return Err(LeafError::definite(OperationError::neo(
+                    ErrorCode::UNSUPPORTED,
+                    neo_playwright::format_target_error(&target),
+                )));
+            }
+            Err(error) => {
+                return Err(LeafError::definite(OperationError::neo(
+                    ErrorCode::CDP_ERROR,
+                    error,
+                )));
+            }
+        }
+    } else {
+        let resolved = match op.race_answer(view.resolve_tab_ids(tabs)).await? {
+            Ok(resolved) => resolved,
+            Err(CoreError::Target(target)) => {
+                return Err(LeafError::definite(OperationError::neo(
+                    ErrorCode::UNSUPPORTED,
+                    neo_playwright::format_target_error(&target),
+                )));
+            }
+            Err(error) => {
+                return Err(LeafError::definite(OperationError::neo(
+                    ErrorCode::CDP_ERROR,
+                    error,
+                )));
+            }
+        };
+        let mut collected = Vec::with_capacity(tabs.len());
+        for tab in tabs {
+            if let Some(page) = resolved.get(tab) {
+                match op.race_answer(view.page(page.clone())).await? {
+                    Ok(info) => {
+                        op.tabs().note_url(*tab, &info.url);
+                        collected.push(info.url);
+                    }
+                    Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => {}
+                    Err(CoreError::Target(target)) => {
+                        return Err(LeafError::definite(OperationError::neo(
+                            ErrorCode::UNSUPPORTED,
+                            neo_playwright::format_target_error(&target),
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(LeafError::definite(OperationError::neo(
+                            ErrorCode::CDP_ERROR,
+                            error,
+                        )));
+                    }
+                }
+            }
+        }
+        collected
+    };
+    for url in urls {
+        if let Some(kind) = url_scheme::refused_page_kind(&url) {
+            let which = if after {
+                match kind {
+                    url_scheme::RefusedPage::File => {
+                        "Neo withholds this call's answer, since its tab moved to a `file:` page while it ran"
+                    }
+                    url_scheme::RefusedPage::Cockpit => {
+                        "Neo withholds this call's answer, since its tab moved to a cockpit page while it ran"
+                    }
+                }
+            } else {
+                match kind {
+                    url_scheme::RefusedPage::File => {
+                        "Neo does not act on this tab, which shows a `file:` page"
+                    }
+                    url_scheme::RefusedPage::Cockpit => "Neo does not act on this tab",
+                }
+            };
+            return Err(LeafError::definite(OperationError::script(
+                ErrorCode::INVALID_INPUT,
+                kind.refusal_message(which),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The run's authority for one host callback. Its direct targets come only from
@@ -271,6 +381,10 @@ pub struct HostOperation<'a> {
     claims: &'a Arc<PageClaims>,
     close: &'a DesktopClose,
     method: HostMethod,
+    /// Tabs passed directly as `Page` arguments; refused on `file:` and cockpit documents.
+    /// Indirect window/group members added through `reserve` are excluded from the cockpit URL
+    /// check so a normal window containing a new-tab page stays usable.
+    direct_tabs: Vec<TabId>,
     tabs: Vec<TabId>,
     task: Option<TaskId>,
 }
@@ -311,6 +425,22 @@ impl<'a> HostOperation<'a> {
                 ErrorCode::UNSUPPORTED,
                 "Leave Neo's reserved blank tab and its window open.",
             )));
+        }
+        for &tab in &self.direct_tabs {
+            if let Some(url) = self.op.tabs().tab_url(tab)
+                && let Some(kind) = url_scheme::refused_page_kind(&url)
+            {
+                let which = match kind {
+                    url_scheme::RefusedPage::File => {
+                        "Neo does not act on this tab, which shows a `file:` page"
+                    }
+                    url_scheme::RefusedPage::Cockpit => "Neo does not act on this tab",
+                };
+                return Err(LeafError::definite(OperationError::script(
+                    ErrorCode::INVALID_INPUT,
+                    kind.refusal_message(which),
+                )));
+            }
         }
         for &tab in &self.tabs {
             if self.op.tabs().sight(self.scope, tab) != Sight::Shown {

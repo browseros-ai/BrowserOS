@@ -8,6 +8,7 @@ use browseros_core::{TabId, TargetId};
 use neo_takeover::TabHold;
 use neo_telemetry::Telemetry;
 use neo_trace::{RunId, TaskId};
+use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 
 use super::tab_life::TabLife;
@@ -49,6 +50,25 @@ pub(crate) struct TabRegistry {
     /// born with, kept apart from the admission map above under its own lock. The tab watch
     /// tells it what the browser did; the ops, the janitor and `NeoTab` what Neo is about to do.
     life: Arc<TabLife>,
+    /// Number of host-reserved tab opens currently in flight before their tab id is recorded.
+    /// Listings and event settle points wait until this reaches zero so a newly created blank
+    /// consent tab is never visible to scripts in the window before reservation lands.
+    reserving: watch::Sender<usize>,
+}
+
+/// Keeps concurrent script listings waiting while the host creates and reserves a blank tab.
+#[cfg(feature = "hosted-run")]
+pub(crate) struct HostReserveGuard<'a> {
+    reserving: &'a watch::Sender<usize>,
+}
+
+#[cfg(feature = "hosted-run")]
+impl Drop for HostReserveGuard<'_> {
+    fn drop(&mut self) {
+        self.reserving.send_modify(|count| {
+            *count = count.saturating_sub(1);
+        });
+    }
 }
 
 /// Takes each tab the tab watch sees open and the tab that opened it, synchronously, before the
@@ -69,6 +89,10 @@ pub(crate) enum TabOrigin {
     /// Neo's own blank tab (`NeoTab`), which keeps the browser open when every other tab closes.
     /// No script sees or reaches it, no task takes it, and the janitor never closes it.
     Neo,
+    /// A tab the embedding host reserved for the person (for example a consent tab), plus any
+    /// popup opened from it recursively. Invisible to every run until it closes, without marking
+    /// its browser window as Neo's protected blank-tab window.
+    HostReserved,
 }
 
 #[derive(Default)]
@@ -91,6 +115,16 @@ struct TabState {
     closed_at: VecDeque<(TabId, u64)>,
     /// Newest evicted close: tickets below this cannot prove that a tab stayed open.
     forgotten: u64,
+    /// Live host-reserved tabs and every popup opened from them (recursively). Kept separately
+    /// from `open` so a temporary navigation to a core-excluded URL never drops the reservation;
+    /// entries leave only when the tab genuinely closes or the browser socket resets.
+    host_reserved: HashSet<TabId>,
+    /// URLs observed on each live host-reserved tab (or popup) while reserved, omitted from
+    /// `neo.recentHistory` until that tab closes.
+    host_reserved_urls: HashMap<TabId, HashSet<String>>,
+    /// Latest URL reported by the tab watch or host for each tab, used to refuse in-flight ops
+    /// whose tab navigated onto a person-only document.
+    tab_urls: HashMap<TabId, String>,
 }
 
 struct TabEntry {
@@ -118,6 +152,7 @@ impl TabRegistry {
             // Registers itself as the telemetry's open-tab source, the one registration.
             life: TabLife::new(telemetry.clone()),
             telemetry,
+            reserving: watch::channel(0).0,
         }
     }
 
@@ -168,7 +203,7 @@ impl TabRegistry {
     pub(crate) fn opened_by_agent(&self, page: &PageRef, seen: Seen) {
         let now = Instant::now();
         let mut state = self.lock();
-        if !state.proves_open(page.tab, seen) {
+        if !state.proves_open(page.tab, seen) || state.is_host_reserved(page.tab) {
             return;
         }
         state.mark_agent_open(page, now);
@@ -196,6 +231,7 @@ impl TabRegistry {
                 .open
                 .get(&page.tab)
                 .is_some_and(|entry| entry.origin == TabOrigin::Neo)
+            || state.is_host_reserved(page.tab)
         {
             return Ok(false);
         }
@@ -335,16 +371,143 @@ impl TabRegistry {
             .is_some_and(|entry| entry.origin == TabOrigin::Neo)
     }
 
-    /// Whether `tab` may become Neo's blank tab by adoption: it is not the agent's and no task
-    /// Neo remembers owns it. The trace's own task links are the caller's to check: after a
-    /// server restart the book holds its saved tabs only once the tab-holders file is restored.
+    /// Holds concurrent script listings until the returned guard drops, used while the host
+    /// creates a blank tab and calls [`Self::reserve_for_host`] before navigating it.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn begin_host_reserve(&self) -> HostReserveGuard<'_> {
+        self.reserving.send_modify(|count| *count += 1);
+        HostReserveGuard {
+            reserving: &self.reserving,
+        }
+    }
+
+    /// Waits until no host-reserved tab creation is between `Browser.createTab` and
+    /// [`Self::reserve_for_host`].
+    pub(crate) async fn wait_host_reserves(&self) {
+        let mut rx = self.reserving.subscribe();
+        let _ = rx.wait_for(|&count| count == 0).await;
+    }
+
+    /// Marks `tab` as reserved by the embedding host until it closes: detaches it from any task,
+    /// propagates reservation to any popups already opened from it, and records any known URL.
+    #[cfg(any(feature = "hosted-run", test))]
+    pub(crate) fn reserve_for_host(&self, tab: TabId) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        state.host_reserved.insert(tab);
+        state.tasks.detach(tab);
+        let entry = state.entry(&PageRef { tab }, now);
+        entry.origin = TabOrigin::HostReserved;
+        if let Some(url) = state.tab_urls.get(&tab).cloned()
+            && !url.is_empty()
+            && url != "about:blank"
+        {
+            state.host_reserved_urls.entry(tab).or_default().insert(url);
+        }
+        state.inherit_host_reserved();
+    }
+
+    /// Whether `tab` is reserved by the host (directly or by inheriting from a reserved opener).
     #[must_use]
-    pub(crate) fn adoptable(&self, tab: TabId) -> bool {
+    pub(crate) fn is_host_reserved(&self, tab: TabId) -> bool {
+        self.lock().is_host_reserved(tab)
+    }
+
+    /// Whether `tab` is reserved either as Neo's blank tab or by the host.
+    #[must_use]
+    pub(crate) fn is_reserved(&self, tab: TabId) -> bool {
         let state = self.lock();
         state
             .open
             .get(&tab)
-            .is_none_or(|entry| entry.origin != TabOrigin::Agent)
+            .is_some_and(|entry| entry.origin == TabOrigin::Neo)
+            || state.is_host_reserved(tab)
+    }
+
+    /// Confirmed close of `tab`: forgets host reservation and any URLs recorded for it while open.
+    pub(crate) fn host_reserved_closed(&self, tab: TabId) {
+        let mut state = self.lock();
+        state.host_reserved.remove(&tab);
+        state.host_reserved_urls.remove(&tab);
+        state.tab_urls.remove(&tab);
+    }
+
+    /// Snapshot of every currently live host-reserved tab (including inherited popups).
+    #[cfg(feature = "hosted-run")]
+    #[must_use]
+    pub(crate) fn host_reserved_tabs(&self) -> HashSet<TabId> {
+        self.lock().host_reserved.clone()
+    }
+
+    /// All currently tracked tabs opened (directly or transitively) from `root`.
+    #[cfg(feature = "hosted-run")]
+    #[must_use]
+    pub(crate) fn host_reserved_descendants(&self, root: TabId) -> Vec<TabId> {
+        let state = self.lock();
+        let mut visited = HashSet::from([root]);
+        let mut descendants = Vec::new();
+        loop {
+            let mut added = false;
+            for (&popup, &opener) in state.popups.iter().chain(state.announced.openers.iter()) {
+                if visited.contains(&opener) && visited.insert(popup) {
+                    descendants.push(popup);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        descendants
+    }
+
+    /// Every URL observed on any currently open host-reserved tab or its popups.
+    #[cfg(feature = "hosted-run")]
+    #[must_use]
+    pub(crate) fn host_reserved_urls(&self) -> HashSet<String> {
+        self.lock()
+            .host_reserved_urls
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Records the latest URL reported for `tab`. If `tab` is host-reserved (or a popup of one),
+    /// remembers every non-blank URL it visits while reserved so `neo.recentHistory` omits them.
+    pub(crate) fn note_url(&self, tab: TabId, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        state.tab_urls.insert(tab, url.to_owned());
+        if state.is_host_reserved(tab) && url != "about:blank" {
+            state
+                .host_reserved_urls
+                .entry(tab)
+                .or_default()
+                .insert(url.to_owned());
+        }
+    }
+
+    /// The latest URL observed for `tab`, if any.
+    #[must_use]
+    pub(crate) fn tab_url(&self, tab: TabId) -> Option<String> {
+        self.lock().tab_urls.get(&tab).cloned()
+    }
+
+    /// Whether `tab` may become Neo's blank tab by adoption: it is not the agent's, not reserved
+    /// by the host, and no task Neo remembers owns it. The trace's own task links are the
+    /// caller's to check: after a server restart the book holds its saved tabs only once the
+    /// tab-holders file is restored.
+    #[must_use]
+    pub(crate) fn adoptable(&self, tab: TabId) -> bool {
+        let state = self.lock();
+        !state.is_host_reserved(tab)
+            && state
+                .open
+                .get(&tab)
+                .is_none_or(|entry| entry.origin != TabOrigin::Agent)
             && state.tasks.owner(tab).is_none()
     }
 
@@ -468,6 +631,7 @@ impl TabRegistry {
             .open
             .get(&tab)
             .is_some_and(|entry| entry.origin == TabOrigin::Neo)
+            || state.is_host_reserved(tab)
         {
             return Sight::Reserved;
         }
@@ -493,7 +657,9 @@ impl TabRegistry {
     /// nothing for a note to follow.
     pub(crate) fn note_opener(&self, popup: TabId, opener: TabId) {
         if popup != opener {
-            self.lock().announced.note(popup, opener);
+            let mut state = self.lock();
+            state.announced.note(popup, opener);
+            state.inherit_host_reserved();
         }
     }
 
@@ -504,11 +670,15 @@ impl TabRegistry {
         self.lock().announced.forget(tab);
     }
 
-    /// The tab watch follows a new socket. Announced openers go: a restarted browser numbers
-    /// its tabs anew, so an old note could tie a new tab to an old family. The new socket's
-    /// discovery announces every live popup again.
+    /// The tab watch follows a new socket. Announced openers and host reservations go: a restarted
+    /// browser numbers its tabs anew, so an old note could tie a new tab to an old family or
+    /// reservation. The new socket's discovery announces every live popup again.
     pub(crate) fn forget_openers(&self) {
-        self.lock().announced.clear();
+        let mut state = self.lock();
+        state.announced.clear();
+        state.host_reserved.clear();
+        state.host_reserved_urls.clear();
+        state.tab_urls.clear();
     }
 
     /// Where the tab watch reports each tab it sees open ([`OpenSink`]), once: false when one is
@@ -543,12 +713,19 @@ impl TabRegistry {
     pub(crate) fn restore_book(&self, tasks: Vec<SavedTask>) -> Result<(), TaskError> {
         let mut guard = self.lock();
         let state = &mut *guard;
+        state.inherit_host_reserved();
+        let TabState {
+            tasks: book,
+            open,
+            host_reserved,
+            ..
+        } = state;
         for task in tasks {
-            state.tasks.restore_saved(task, |tab| {
-                state
-                    .open
-                    .get(&tab)
-                    .is_some_and(|entry| entry.origin != TabOrigin::Neo)
+            book.restore_saved(task, |tab| {
+                !host_reserved.contains(&tab)
+                    && open.get(&tab).is_some_and(|entry| {
+                        !matches!(entry.origin, TabOrigin::Neo | TabOrigin::HostReserved)
+                    })
             })?;
         }
         state.inherit_popups();
@@ -574,7 +751,7 @@ impl TabRegistry {
         scope: &RunScope,
     ) -> Result<bool, TaskError> {
         let mut state = self.lock();
-        if !scope.may_use(state.tasks.get(id)?) {
+        if !scope.may_use(state.tasks.get(id)?) || state.is_host_reserved(page.tab) {
             return Ok(false);
         }
         if state.open.contains_key(&page.tab) {
@@ -585,6 +762,7 @@ impl TabRegistry {
     }
 
     /// A popup inherits its opener, even if its event preceded the opener's task assignment.
+    /// Popups of a host-reserved tab inherit [`TabOrigin::HostReserved`] and join no task.
     pub(crate) fn popup(&self, page: &PageRef, opener: TabId, seen: Seen) {
         let mut state = self.lock();
         if !state.proves_open(page.tab, seen) || !state.proves_open(opener, seen) {
@@ -592,6 +770,7 @@ impl TabRegistry {
         }
         state.entry(page, Instant::now());
         state.popups.insert(page.tab, opener);
+        state.inherit_host_reserved();
         state.inherit_popups();
         state.inherit_agent_origin();
     }
@@ -672,6 +851,68 @@ impl TabRegistry {
 }
 
 impl TabState {
+    /// Whether `tab` is host-reserved directly or via an opener chain (popups of popups).
+    fn is_host_reserved(&self, tab: TabId) -> bool {
+        let mut current = tab;
+        for _ in 0..OPENER_HOPS {
+            if self.host_reserved.contains(&current)
+                || self
+                    .open
+                    .get(&current)
+                    .is_some_and(|entry| entry.origin == TabOrigin::HostReserved)
+            {
+                return true;
+            }
+            let Some(opener) = self
+                .popups
+                .get(&current)
+                .copied()
+                .or_else(|| self.announced.opener(current))
+            else {
+                return false;
+            };
+            current = opener;
+        }
+        false
+    }
+
+    /// Propagates host reservation across registered and announced popup chains so popups (and
+    /// popups of popups) stay reserved even if their opener later closes.
+    fn inherit_host_reserved(&mut self) {
+        loop {
+            let mut newly_reserved = Vec::new();
+            for (&popup, &opener) in &self.popups {
+                if !self.host_reserved.contains(&popup) && self.host_reserved.contains(&opener) {
+                    newly_reserved.push(popup);
+                }
+            }
+            for (&popup, &opener) in &self.announced.openers {
+                if !self.host_reserved.contains(&popup) && self.host_reserved.contains(&opener) {
+                    newly_reserved.push(popup);
+                }
+            }
+            if newly_reserved.is_empty() {
+                return;
+            }
+            for popup in newly_reserved {
+                self.host_reserved.insert(popup);
+                self.tasks.detach(popup);
+                if let Some(entry) = self.open.get_mut(&popup) {
+                    entry.origin = TabOrigin::HostReserved;
+                }
+                if let Some(url) = self.tab_urls.get(&popup).cloned()
+                    && !url.is_empty()
+                    && url != "about:blank"
+                {
+                    self.host_reserved_urls
+                        .entry(popup)
+                        .or_default()
+                        .insert(url);
+                }
+            }
+        }
+    }
+
     /// The family `tab` belongs to: its holder's, else, for a popup no task holds yet, its
     /// opener's, through popups of popups.
     fn family_of(&self, tab: TabId) -> Option<&TaskId> {
@@ -695,7 +936,10 @@ impl TabState {
                 .popups
                 .iter()
                 .filter_map(|(tab, opener)| {
-                    if self.tasks.owner(*tab).is_some() {
+                    if self.host_reserved.contains(tab)
+                        || self.host_reserved.contains(opener)
+                        || self.tasks.owner(*tab).is_some()
+                    {
                         return None;
                     }
                     self.tasks.owner(*opener).map(|id| (*tab, id.clone()))
@@ -719,13 +963,17 @@ impl TabState {
                 .popups
                 .iter()
                 .filter(|(popup, opener)| {
-                    self.open
-                        .get(opener)
-                        .is_some_and(|entry| entry.origin == TabOrigin::Agent)
+                    !self.host_reserved.contains(popup)
                         && self
                             .open
-                            .get(popup)
-                            .is_some_and(|entry| entry.origin != TabOrigin::Agent)
+                            .get(opener)
+                            .is_some_and(|entry| entry.origin == TabOrigin::Agent)
+                        && self.open.get(popup).is_some_and(|entry| {
+                            !matches!(
+                                entry.origin,
+                                TabOrigin::Agent | TabOrigin::Neo | TabOrigin::HostReserved
+                            )
+                        })
                 })
                 .map(|(popup, _)| *popup)
                 .collect();
@@ -757,8 +1005,13 @@ impl TabState {
     }
 
     fn entry(&mut self, page: &PageRef, now: Instant) -> &mut TabEntry {
+        let origin = if self.host_reserved.contains(&page.tab) {
+            TabOrigin::HostReserved
+        } else {
+            TabOrigin::Found
+        };
         self.open.entry(page.tab).or_insert_with(|| TabEntry {
-            origin: TabOrigin::Found,
+            origin,
             touched: now,
             slots: HashMap::new(),
         })

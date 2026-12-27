@@ -3,6 +3,8 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type {
   CockpitStats,
+  ConnectorsOverview,
+  ConnectorsSetupConflictError,
   Plan,
   PlanKey,
   PlanKeyFullError,
@@ -153,6 +155,7 @@ describe('skills API fixtures', () => {
 interface ContractSchema {
   $ref?: string
   allOf?: ContractSchema[]
+  oneOf?: ContractSchema[]
   nullable?: boolean
   type?: string
   enum?: unknown[]
@@ -160,6 +163,7 @@ interface ContractSchema {
   minLength?: number
   maxLength?: number
   minimum?: number
+  minProperties?: number
   required?: string[]
   properties?: Record<string, ContractSchema>
   items?: ContractSchema
@@ -170,6 +174,7 @@ type SchemaFile = Record<string, ContractSchema>
 function schemaFiles(): Record<string, SchemaFile> {
   return {
     'plan.yaml': yaml('schemas/plan.yaml') as SchemaFile,
+    'connectors.yaml': yaml('schemas/connectors.yaml') as SchemaFile,
     'common.yaml': yaml('schemas/common.yaml') as SchemaFile,
   }
 }
@@ -212,6 +217,18 @@ function shapeErrors(
     return schema.allOf.flatMap((part) =>
       shapeErrors(value, part, context, path),
     )
+  }
+  if (schema.oneOf) {
+    const branchErrors = schema.oneOf.map((branch) =>
+      shapeErrors(value, branch, context, path),
+    )
+    const matches = branchErrors.filter((errors) => errors.length === 0).length
+    if (matches === 1) return []
+    return [
+      matches === 0
+        ? `${path} matches no oneOf schema`
+        : `${path} matches ${matches} oneOf schemas`,
+    ]
   }
   if (schema.enum && !schema.enum.includes(value)) {
     return [`${path} is not one of ${schema.enum.join(', ')}`]
@@ -263,6 +280,10 @@ function objectErrors(
   const record = value as Record<string, unknown>
   const properties = schema.properties ?? {}
   return [
+    ...(schema.minProperties !== undefined &&
+    Object.keys(record).length < schema.minProperties
+      ? [`${path} has fewer than ${schema.minProperties} properties`]
+      : []),
     ...(schema.required ?? [])
       .filter((key) => !(key in record))
       .map((key) => `${path}.${key} is missing`),
@@ -330,5 +351,193 @@ describe('plan API fixtures', () => {
     expect(full.computers).toHaveLength(
       (fixture('plan-key.json') as PlanKey).cap,
     )
+  })
+})
+
+describe('connectors API fixtures', () => {
+  const connectorFixtures = {
+    'connectors-not-set-up.json': 'ConnectorsOverview',
+    'connectors-key-rejected.json': 'ConnectorsOverview',
+    'connectors-unreachable.json': 'ConnectorsOverview',
+    'connectors-environment-key.json': 'ConnectorsOverview',
+    'connectors-ready-empty.json': 'ConnectorsOverview',
+    'connectors-accounts.json': 'ConnectorsOverview',
+    'connectors-addresses.json': 'ConnectorsOverview',
+    'connectors-duplicate-address.json': 'ConnectorsOverview',
+    'connectors-removing.json': 'ConnectorsOverview',
+    'connectors-plan-required.json': 'ConnectorsOverview',
+    'connectors-limit-reached.json': 'ConnectorsOverview',
+    'connectors-request-asked.json': 'ConnectorsOverview',
+    'connectors-request-paused-closed.json': 'ConnectorsOverview',
+    'connectors-request-paused-no-window.json': 'ConnectorsOverview',
+    'connectors-request-authorizing.json': 'ConnectorsOverview',
+    'connectors-request-confirm-different.json': 'ConnectorsOverview',
+    'connectors-request-confirm-same.json': 'ConnectorsOverview',
+    'connectors-ended-cancelled.json': 'ConnectorsOverview',
+    'connectors-ended-timed-out.json': 'ConnectorsOverview',
+    'connectors-ended-failed.json': 'ConnectorsOverview',
+    'connectors-error-not-set-up.json': 'ApiError',
+    'connectors-error-different-project.json': 'ConnectorsSetupConflictError',
+    'connectors-error-label-taken.json': 'ApiError',
+  } as const
+
+  test('every connector fixture matches its schema', () => {
+    const files = schemaFiles()
+    for (const [name, model] of Object.entries(connectorFixtures)) {
+      const file = model === 'ApiError' ? 'common.yaml' : 'connectors.yaml'
+      const schema = files[file]?.[model] ?? {}
+      expect({
+        name,
+        errors: shapeErrors(fixture(name), schema, { file, files }),
+      }).toEqual({ name, errors: [] })
+    }
+  })
+
+  test('no connector fixture leaks redirect, link_token, ca_, or ak_', () => {
+    const forbidden = ['redirect', 'link_token', 'ca_', 'ak_'] as const
+    for (const name of Object.keys(connectorFixtures)) {
+      const serialized = JSON.stringify(fixture(name))
+      for (const marker of forbidden) {
+        expect(
+          { name, marker, leaked: serialized.includes(marker) },
+          `${name} must not contain ${marker}`,
+        ).toEqual({ name, marker, leaked: false })
+      }
+    }
+  })
+
+  test('connector fixtures cover the required states and omit cause on failed ended requests', () => {
+    const empty = fixture('connectors-ready-empty.json') as ConnectorsOverview
+    const accounts = fixture('connectors-accounts.json') as ConnectorsOverview
+    const addresses = fixture('connectors-addresses.json') as ConnectorsOverview
+    const duplicate = fixture(
+      'connectors-duplicate-address.json',
+    ) as ConnectorsOverview
+    const removing = fixture('connectors-removing.json') as ConnectorsOverview
+    const limit = fixture('connectors-limit-reached.json') as ConnectorsOverview
+    const planRequired = fixture(
+      'connectors-plan-required.json',
+    ) as ConnectorsOverview
+    const failed = fixture('connectors-ended-failed.json') as ConnectorsOverview
+    const conflict = fixture(
+      'connectors-error-different-project.json',
+    ) as ConnectorsSetupConflictError
+
+    expect(empty.setup).toBe('ready')
+    expect(empty.connectors.every((c) => c.accounts.length === 0)).toBe(true)
+
+    expect(accounts.connectors[0]?.accounts).toHaveLength(2)
+    expect(accounts.connectors[0]?.accounts[1]?.status).toBe('expired')
+    expect(accounts.connectors[1]?.accounts).toHaveLength(1)
+
+    const addressAccounts = addresses.connectors[0]?.accounts ?? []
+    expect(addressAccounts[0]).toMatchObject({
+      address: 'work@example.test',
+      addressConfirmed: true,
+    })
+    expect(addressAccounts[1]).toMatchObject({
+      address: 'personal@example.test',
+      addressConfirmed: false,
+    })
+    expect(addressAccounts[2]?.address).toBeUndefined()
+    expect(addressAccounts[2]?.addressConfirmed).toBe(false)
+
+    expect(duplicate.connectors[0]?.accounts[0]?.address).toBe(
+      duplicate.connectors[0]?.accounts[1]?.address,
+    )
+    expect(
+      removing.connectors[0]?.accounts.some((a) => a.status === 'removing'),
+    ).toBe(true)
+    expect(limit.connectors[0]?.accounts).toHaveLength(limit.accountLimit)
+    expect(limit.connectors[0]?.addAccount).toBe('limit_reached')
+    expect(planRequired.connectors[0]?.addAccount).toBe('plan_required')
+
+    expect(failed.ended?.status).toBe('failed')
+    expect(failed.ended).not.toHaveProperty('cause')
+    expect(conflict.code).toBe('different_project')
+    expect(conflict.accountCount).toBe(3)
+    expect(jsonRoundTrip(accounts)).toEqual(accounts)
+  })
+
+  test('confirm request schema requires access on identity confirmation and rejects ended cause', () => {
+    const files = schemaFiles()
+    const confirmSchema =
+      files['connectors.yaml']?.ConfirmConnectorRequest ?? {}
+    const createSchema = files['connectors.yaml']?.CreateConnectorRequest ?? {}
+    const endedSchema = files['connectors.yaml']?.ConnectorEndedRequest ?? {}
+    const ctx = { file: 'connectors.yaml', files }
+
+    expect(
+      shapeErrors({ access: 'read_and_change', tabId: 42 }, confirmSchema, ctx),
+    ).toEqual([])
+    expect(
+      shapeErrors({ sameAccount: true, access: 'read' }, confirmSchema, ctx),
+    ).toEqual([])
+    expect(
+      shapeErrors(
+        { sameAccount: false, access: 'read_and_change' },
+        confirmSchema,
+        ctx,
+      ),
+    ).toEqual([])
+    expect(shapeErrors({ sameAccount: true }, confirmSchema, ctx)).not.toEqual(
+      [],
+    )
+    expect(shapeErrors({ sameAccount: false }, confirmSchema, ctx)).not.toEqual(
+      [],
+    )
+    expect(
+      shapeErrors(
+        { sameAccount: true, access: 'read', tabId: 42 },
+        confirmSchema,
+        ctx,
+      ),
+    ).not.toEqual([])
+
+    expect(
+      shapeErrors(
+        {
+          connector: 'gmail',
+          label: 'work',
+          access: 'read_and_change',
+          tabId: 12,
+        },
+        createSchema,
+        ctx,
+      ),
+    ).toEqual([])
+    expect(
+      shapeErrors(
+        { accountId: 'acc_gmail_work', access: 'read', tabId: 12 },
+        createSchema,
+        ctx,
+      ),
+    ).toEqual([])
+    expect(
+      shapeErrors(
+        {
+          connector: 'gmail',
+          label: 'Bad Label!',
+          access: 'read',
+          tabId: 12,
+        },
+        createSchema,
+        ctx,
+      ),
+    ).not.toEqual([])
+
+    expect(
+      shapeErrors(
+        {
+          id: 'req_1',
+          connector: 'gmail',
+          label: 'work',
+          status: 'failed',
+          cause: 'user_denied',
+        },
+        endedSchema,
+        ctx,
+      ),
+    ).not.toEqual([])
   })
 })

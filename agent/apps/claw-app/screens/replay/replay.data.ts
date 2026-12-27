@@ -7,7 +7,7 @@
 import type { RecordingMetadata } from '@browseros/claw-api'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RunStatus } from '@/lib/status'
-import { describeStep, verbForCall } from '@/lib/step-sentences'
+import { describeStep, isFailedCall, verbForCall } from '@/lib/step-sentences'
 import {
   type TaskDetail,
   type ToolDispatchRow,
@@ -321,7 +321,7 @@ export function mapDispatchToFrame(
 ): ReplayFrame {
   const t = Math.max(0, (row.createdAt - sessionStartMs) / 1000)
   const meta = row.resultMeta ? safeParse(row.resultMeta) : null
-  const isError = meta?.isError === true
+  const isError = isFailedCall(meta)
   const cancellationKind = meta?.cancellationKind
   const cancelled =
     meta?.cancelled === true ||

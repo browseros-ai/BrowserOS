@@ -991,6 +991,7 @@ mod tests {
         pursue_op.name = OperationName::Host {
             tool: "pursue".to_owned(),
             browser_method: None,
+            connector_method: None,
         };
         assert!(pursue_op.page_url().is_some());
         assert!(pursue_op.page_title().is_some());
@@ -1010,6 +1011,7 @@ mod tests {
         browser_host_op.name = OperationName::Host {
             tool: "windows".to_owned(),
             browser_method: Some("neo.openWindow".to_owned()),
+            connector_method: None,
         };
 
         prepare(
@@ -1060,6 +1062,7 @@ mod tests {
             OperationName::Host {
                 tool: "pursue".to_owned(),
                 browser_method: None,
+                connector_method: None,
             },
             OperationName::Navigate,
             OperationName::NewPage,

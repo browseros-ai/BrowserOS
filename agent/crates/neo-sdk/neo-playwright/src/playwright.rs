@@ -13,20 +13,21 @@ use tokio::time;
 use crate::action::action_op;
 use crate::events::tab_frames::TabFrameList;
 use crate::events::{
-    BINDING_CALLED, EventFence, EventHub, EventScope, Fence, TargetWatcher, WatcherHandle,
-    WatcherProgress, event_op,
+    BINDING_CALLED, EventFence, EventHub, EventScope, Fence, RefusedTabs, TargetWatcher,
+    WatcherHandle, WatcherProgress, event_op,
 };
 use crate::expect::expect_op;
 use crate::input::input_op;
 use crate::op::{Op, OpKind};
 use crate::op_input::OpInput;
-use crate::op_scope::OpScope;
+use crate::op_scope::{OpScope, RefusedAllowance};
 use crate::page::{PageRegistry, RemovalFences, RendererSessions, context_op, page_op};
 use crate::private_entry::PrivateTabs;
 use crate::read::read_op;
 use crate::snapshot::{SnapshotBaselines, snapshot_op};
 use crate::target::CallHeader;
 use crate::target_crashes::TargetCrashes;
+use crate::url_scheme::{self, RefusedPage};
 use crate::world::{Epoch, FrameAttachLog};
 use crate::{OpEnv, PlaywrightError, TimedOut, locator_handler};
 
@@ -70,6 +71,8 @@ pub struct Playwright {
     replay_protection: AtomicBool,
     /// Admission facts survive individual runs and eviction of public crash events.
     crashes: Arc<TargetCrashes>,
+    /// Live person-only (`file:` / cockpit) tab tracking updated by the watcher.
+    refused_tabs: Arc<RefusedTabs>,
     /// The tabs with an ended run's init-script removal still in flight, which every op's
     /// admission on such a tab waits out. Here, not in a run's state, because the next run's op
     /// is the one that waits.
@@ -94,6 +97,7 @@ impl Playwright {
         let progress = Arc::new(WatcherProgress::default());
         let snapshot_baselines = Arc::new(SnapshotBaselines::default());
         let crashes = Arc::new(TargetCrashes::observed(Arc::clone(&progress)));
+        let refused_tabs = Arc::new(RefusedTabs::default());
         let watcher = TargetWatcher::spawn(
             Arc::clone(&browser),
             writer,
@@ -101,6 +105,7 @@ impl Playwright {
             Arc::clone(&progress),
             Arc::clone(&snapshot_baselines),
             Arc::clone(&crashes),
+            Arc::clone(&refused_tabs),
         );
         let pages = Arc::new(PageRegistry::new(attach_log));
         let (registry, reader) = (Arc::clone(&pages), Arc::clone(&browser));
@@ -121,6 +126,7 @@ impl Playwright {
             private_tabs: PrivateTabs::default(),
             replay_protection: AtomicBool::new(false),
             crashes,
+            refused_tabs,
             removals,
         })
     }
@@ -309,6 +315,16 @@ impl Playwright {
         &self.crashes
     }
 
+    pub(crate) fn refused_tabs(&self) -> &RefusedTabs {
+        &self.refused_tabs
+    }
+
+    /// Whether the target watcher currently observes `tab` showing a refused person-only page.
+    #[must_use]
+    pub fn refused_tab(&self, tab: TabId) -> Option<RefusedPage> {
+        self.refused_tabs.of_tab(tab)
+    }
+
     pub(crate) fn removal_fences(&self) -> &Arc<RemovalFences> {
         &self.removals
     }
@@ -358,9 +374,17 @@ impl Playwright {
         input: Value,
     ) -> Result<Value, PlaywrightError> {
         let unordered = ends_unordered(op, &input);
+        let allowance = if op.spec().name == "page.close" {
+            RefusedAllowance::All
+        } else if allows_cockpit_departure(op, &input) {
+            RefusedAllowance::CockpitOnly
+        } else {
+            RefusedAllowance::None
+        };
         let OpInput { call, args } = OpInput::decode(op, input)?;
-        let scope =
-            OpScope::new(env, op, call).tracking(&self.crashes, &self.browser, &self.removals);
+        let scope = OpScope::new(env, op, call)
+            .tracking(&self.crashes, &self.browser, &self.removals)
+            .refusing_tabs(&self.refused_tabs, allowance);
         let answered = match op.kind() {
             OpKind::Action(op) => action_op::invoke(self, &scope, op, args).await,
             OpKind::Read(op) => read_op::invoke(self, &scope, op, args).await,
@@ -440,6 +464,27 @@ impl Playwright {
         };
         let _bounded = time::timeout(bound, ordered).await;
     }
+}
+
+/// Whether `op` with `input` is a main-frame `page.goto` leaving a cockpit tab for an allowed
+/// non-`javascript:` URL (`http`, `https`, `data`, `about`, or raw `localhost`/`127.0.0.1`).
+fn allows_cockpit_departure(op: Op, input: &Value) -> bool {
+    if op.spec().name != "page.goto" {
+        return false;
+    }
+    if !input.get("frame").is_none_or(Value::is_null) {
+        return false;
+    }
+    let Some(url) = input.get("url").and_then(Value::as_str) else {
+        return false;
+    };
+    if url_scheme::refused_page_kind(url).is_some() {
+        return false;
+    }
+    if url.starts_with("localhost") || url.starts_with("127.0.0.1") {
+        return true;
+    }
+    url_scheme::url_scheme(url).is_some_and(|scheme| url_scheme::is_navigable_scheme(&scheme))
 }
 
 /// Whether `op` can end with no answer from its tab's renderer after its effect, so the frame

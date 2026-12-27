@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { Plan } from '@browseros/claw-api'
+import { Cable, Plug } from 'lucide-react'
 import {
   isNavItemActive,
   planTagFor,
@@ -9,13 +10,21 @@ import {
 import { pageKeyFor } from './PageTransition'
 
 describe('primaryNavItems', () => {
-  it('lists Skills right after Home', () => {
+  it('lists the daily destinations in order, Connectors right after History', () => {
     expect(primaryNavItems.map((item) => item.name)).toEqual([
       'Home',
       'Skills',
       'Connected agents',
       'History',
+      'Connectors',
     ])
+  })
+
+  it('tests that Connectors opens its own page and Connected agents keeps its own', () => {
+    const item = (name: string) =>
+      primaryNavItems.find((candidate) => candidate.name === name)
+    expect(item('Connectors')).toMatchObject({ to: '/connectors', icon: Cable })
+    expect(item('Connected agents')).toMatchObject({ to: '/mcp', icon: Plug })
   })
 })
 

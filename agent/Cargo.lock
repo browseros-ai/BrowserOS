@@ -538,6 +538,7 @@ name = "claw-server"
 version = "0.0.116"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "browseros-cdp",

@@ -138,6 +138,13 @@ impl PlaywrightFacade {
     /// Publication follows recovery, but the entry's setting copy arrives afterward, so the
     /// camera reads this facade's setting and the entry's membership separately, without waiting.
     pub(crate) fn withholds_picture(&self, tab: TabId) -> bool {
+        if self
+            .playwright
+            .get()
+            .is_some_and(|playwright| playwright.refused_tab(tab).is_some())
+        {
+            return true;
+        }
         self.pictures_never.load(Ordering::Acquire)
             && self
                 .playwright
@@ -291,8 +298,8 @@ impl EventLog for PlaywrightFacade {
     }
 
     fn withholds_page_metadata(&self, tab: TabId) -> bool {
-        self.playwright
-            .get()
-            .is_none_or(|pw| pw.took_private_text(tab) || pw.withholds_replay(tab))
+        self.playwright.get().is_none_or(|pw| {
+            pw.took_private_text(tab) || pw.withholds_replay(tab) || pw.refused_tab(tab).is_some()
+        })
     }
 }

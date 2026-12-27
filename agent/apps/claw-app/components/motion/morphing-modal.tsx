@@ -31,6 +31,12 @@ export interface MorphingModalProps {
    * first heading in the current view.
    */
   ariaLabel?: string;
+  /**
+   * What just changed, for screen readers to say once. It sits outside the
+   * keyed views: a live region only speaks when it was there before its text
+   * changed, and a view is mounted anew each time.
+   */
+  announcement?: string;
   className?: string;
 }
 
@@ -40,6 +46,7 @@ export function MorphingModal({
   children,
   placement = "bottom",
   ariaLabel,
+  announcement,
   className,
 }: MorphingModalProps) {
   const open = viewId !== null;
@@ -160,6 +167,11 @@ export function MorphingModal({
                   className,
                 )}
               >
+                {announcement !== undefined ? (
+                  <p role="status" className="sr-only">
+                    {announcement}
+                  </p>
+                ) : null}
                 <motion.div layout="position" className="p-5">
                   <AnimatePresence mode="popLayout" initial={false}>
                     <PresenceGate key={viewId}>

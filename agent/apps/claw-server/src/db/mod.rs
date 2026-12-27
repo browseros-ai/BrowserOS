@@ -1,4 +1,5 @@
 pub mod audit_log;
+pub mod connectors;
 pub mod entities;
 pub mod feedback_invite;
 mod migration;

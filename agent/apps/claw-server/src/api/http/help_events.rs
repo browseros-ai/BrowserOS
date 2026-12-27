@@ -1,7 +1,8 @@
-//! Help-request change stream (Server-Sent Events). Tells a listener, the extension's background
-//! worker, the moment the open help requests change, so it can alert the person without polling.
-//! Events carry no request details: the listener re-reads `GET /api/v1/sessions?status=live`,
-//! which stays the one place a help request is shaped.
+//! Help- and connector-request change stream (Server-Sent Events). Tells a listener, the
+//! extension's background worker, the moment open human-help requests or connector connect
+//! requests change, so it can alert the person without polling. Events carry no request details:
+//! the listener re-reads `GET /api/v1/sessions?status=live` and `GET /api/v1/connectors`, which
+//! stay the one place each request is shaped.
 
 use crate::AppState;
 use axum::{
@@ -19,18 +20,33 @@ const HELP_EVENT: &str = "help";
 pub(super) async fn events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let changes = state.help.subscribe();
+    let help = state.help.subscribe();
+    let connectors = state.connectors.subscribe_requests();
     // The first event goes out at once, so a listener that connects mid-request reads straight
-    // away; later events follow each change.
-    let stream = futures_util::stream::unfold((changes, true), |(mut changes, first)| async move {
-        if !first && changes.changed().await.is_err() {
-            return None;
-        }
-        let version = *changes.borrow_and_update();
-        let event = Event::default()
-            .event(HELP_EVENT)
-            .data(json!({ "version": version }).to_string());
-        Some((Ok(event), (changes, false)))
-    });
+    // away; later events follow each change in either human help or connector connect requests.
+    let stream = futures_util::stream::unfold(
+        (help, connectors, true),
+        |(mut help, mut connectors, first)| async move {
+            if !first {
+                tokio::select! {
+                    res = help.changed() => {
+                        if res.is_err() {
+                            return None;
+                        }
+                    }
+                    res = connectors.changed() => {
+                        if res.is_err() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            let version = (*help.borrow_and_update()).wrapping_add(*connectors.borrow_and_update());
+            let event = Event::default()
+                .event(HELP_EVENT)
+                .data(json!({ "version": version }).to_string());
+            Some((Ok(event), (help, connectors, false)))
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

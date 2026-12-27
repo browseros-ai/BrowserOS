@@ -33,6 +33,9 @@ export function ToastHost() {
       onDismiss={dismissToast}
       position="bottom-center"
       fixed
+      // Portaled outside every page's ph-no-capture wrapper, and a toast can
+      // name an account or a task, so it blocks session recording by itself.
+      className="ph-no-capture"
     />
   )
 }

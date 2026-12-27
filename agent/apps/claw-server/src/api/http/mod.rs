@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
 };
 use std::time::Instant;
 use tracing::{Instrument, info, info_span};
@@ -23,6 +23,7 @@ pub(crate) mod audit;
 mod claude_desktop;
 mod cockpit;
 mod connections;
+mod connectors;
 mod feedback;
 mod help_events;
 mod live;
@@ -160,6 +161,31 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/v1/plan/resume", post(plan::resume))
         .route("/api/v1/plan/portal", post(plan::portal))
         .route("/api/v1/plan/refresh", post(plan::refresh))
+        .route("/api/v1/connectors", get(connectors::overview))
+        .route(
+            "/api/v1/connectors/setup",
+            put(connectors::save_setup).delete(connectors::remove_setup),
+        )
+        .route(
+            "/api/v1/connectors/requests",
+            post(connectors::create_request),
+        )
+        .route(
+            "/api/v1/connectors/requests/{id}/confirm",
+            post(connectors::confirm_request),
+        )
+        .route(
+            "/api/v1/connectors/requests/{id}/cancel",
+            post(connectors::cancel_request),
+        )
+        .route(
+            "/api/v1/connectors/accounts/{id}",
+            patch(connectors::update_account).delete(connectors::disconnect_account),
+        )
+        .route(
+            "/api/v1/connectors/accounts/{id}/address",
+            post(connectors::check_account_address),
+        )
         .merge(dev_routes())
         .route("/api/v1/skills/{name}/flow", get(skills::flow))
         .route(
@@ -294,10 +320,15 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(request_id.clone());
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    // These POSTs require the actual extension Origin. A headerless native
-    // client or an opaque origin cannot request Watch metadata or focus.
+    let is_connectors = is_connectors_path(&path);
+    let connectors_read = is_connectors && matches!(method, Method::GET | Method::HEAD);
+    let connectors_write = is_connectors && !connectors_read;
+    // These routes require the actual extension Origin. A headerless native
+    // client or an opaque origin cannot request Watch metadata, focus, or any
+    // state-changing connectors route (setup routes included).
     let cockpit_only = path == "/api/v1/cockpit/live"
-        || (path.starts_with("/api/v1/sessions/") && path.ends_with("/watch"));
+        || (path.starts_with("/api/v1/sessions/") && path.ends_with("/watch"))
+        || connectors_write;
     let reject_origin = (cockpit_only
         && !req
             .headers()
@@ -308,7 +339,8 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
         || (path == "/api/v1/recordings/events" && !trusted_recording_origin(req.headers()))
         || ((path == "/api/v1/extension/update-ready"
             || path == "/api/v1/screencasts"
-            || is_plan_path(&path))
+            || is_plan_path(&path)
+            || connectors_read)
             && !trusted_extension_origin(req.headers()));
     let span = info_span!("http_request", request_id = %request_id.0, %method, %path);
     async move {
@@ -348,7 +380,7 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
                 HeaderValue::from_static(
-                    "accept,content-type,authorization,mcp-session-id,mcp-protocol-version,last-event-id,x-recording-batch-id,x-recording-tab-id,x-recording-document-id,x-recording-has-gap",
+                    "accept,cache-control,content-type,authorization,mcp-session-id,mcp-protocol-version,last-event-id,x-recording-batch-id,x-recording-tab-id,x-recording-document-id,x-recording-has-gap",
                 ),
             );
         }
@@ -365,6 +397,13 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
 /// the computers on the key, so no web page may reach them.
 fn is_plan_path(path: &str) -> bool {
     path == "/api/v1/plan" || path.starts_with("/api/v1/plan/")
+}
+
+/// Connectors routes manage provider keys, sign-in requests, and per-account access.
+/// State-changing methods require the exact cockpit extension Origin; GET joins the
+/// trusted-origin group beside `/api/v1/plan`.
+fn is_connectors_path(path: &str) -> bool {
+    path == "/api/v1/connectors" || path.starts_with("/api/v1/connectors/")
 }
 
 /// Stable origin derived from claw-app's manifest signing key.

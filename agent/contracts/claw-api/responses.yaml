@@ -66,3 +66,15 @@ BillingUnreachable:
     application/json:
       schema:
         $ref: ./schemas/common.yaml#/ApiError
+ConnectorsForbidden:
+  description: forbidden, when the request does not satisfy the connectors origin rule.
+  content:
+    application/json:
+      schema:
+        $ref: ./schemas/common.yaml#/ApiError
+ConnectorsNotSetUp:
+  description: not_set_up, when no provider key is configured on this computer.
+  content:
+    application/json:
+      schema:
+        $ref: ./schemas/common.yaml#/ApiError

@@ -11,6 +11,7 @@ use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_captcha::config::{CAPSOLVER_KEY_FILE_ENV, TWOCAPTCHA_KEY_FILE_ENV};
 use neo_http::Settings;
+use neo_playwright::url_scheme;
 use neo_telemetry::{Telemetry, Vocabulary};
 use neo_trace::{RedactionLimits, Redactor, ShotJobs, TraceSink, TraceStore, WriterConfig};
 use tokio::net::TcpListener;
@@ -45,6 +46,7 @@ use crate::test_support::FakeCdp;
 struct PrivateTypingParts<'a> {
     dispatcher: &'a Arc<Dispatcher>,
     browser: &'a Arc<BrowserLink>,
+    tabs: &'a Arc<TabRegistry>,
     takeover: &'a Arc<TakeoverLock>,
     playwright: &'a Arc<PlaywrightFacade>,
     filled: Arc<FilledTabs>,
@@ -60,6 +62,7 @@ async fn private_typing(
     let PrivateTypingParts {
         dispatcher,
         browser,
+        tabs,
         takeover,
         playwright,
         filled,
@@ -68,6 +71,7 @@ async fn private_typing(
     let retention = settings.clone();
     let pictures = settings.clone();
     let entry = Arc::clone(playwright);
+    let camera_tabs = Arc::clone(tabs);
     // The entry's own set refuses a script's picture of a filled tab only under `fill.pictures:
     // never` (ruling R58): it gets the setting now and after every change, before the change
     // answers, so a picture reads it as it stands when it is asked for.
@@ -82,7 +86,14 @@ async fn private_typing(
         filled,
         pictures_never: Arc::new(move || pictures.fill_pictures_never()),
         shutdown: shutdown.clone(),
-        took: Arc::new(move |tab| entry.withholds_picture(tab)),
+        took: Arc::new(move |tab| {
+            entry.withholds_picture(tab)
+                || camera_tabs.is_reserved(tab)
+                || camera_tabs
+                    .tab_url(tab)
+                    .as_deref()
+                    .is_some_and(url_scheme::refuses_page)
+        }),
         telemetry: telemetry.clone(),
     })
 }
@@ -321,6 +332,7 @@ impl App {
             PrivateTypingParts {
                 dispatcher: &dispatcher,
                 browser: &browser,
+                tabs: &tabs,
                 takeover: &takeover,
                 playwright: &playwright,
                 filled,

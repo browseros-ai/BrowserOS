@@ -714,6 +714,7 @@ pub(crate) fn failed(scope: &OpScope<'_>, failure: ProbeFailure) -> PlaywrightEr
         }
         ProbeFailure::Cdp(error) => scope.core_error(&error),
         ProbeFailure::Broken(why) => scope.fail(ErrorCode::Internal, &why),
+        ProbeFailure::RefusedPage(kind) => scope.refused_page(kind),
     }
 }
 

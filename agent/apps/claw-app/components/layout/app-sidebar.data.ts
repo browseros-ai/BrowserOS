@@ -7,6 +7,7 @@
 import type { Plan } from '@browseros/claw-api'
 import {
   Bookmark,
+  Cable,
   History,
   House,
   type LucideIcon,
@@ -29,6 +30,7 @@ export const primaryNavItems: NavItem[] = [
   { name: 'Skills', to: '/skills', icon: Bookmark },
   { name: 'Connected agents', to: '/mcp', icon: Plug },
   { name: 'History', to: '/audit', icon: History },
+  { name: 'Connectors', to: '/connectors', icon: Cable },
 ]
 
 export const secondaryNavItems: NavItem[] = [

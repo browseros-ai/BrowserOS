@@ -1,24 +1,21 @@
 import type { HelpRequest } from '@browseros/claw-api'
 import { CircleCheck, Hand, KeyRound, ShieldCheck } from 'lucide-react'
-import {
-  Alert,
-  AlertAction,
-  AlertContent,
-  AlertDescription,
-  AlertTitle,
-} from '@/components/motion/alert'
 import { Button } from '@/components/motion/button/base'
+import type { OpenConnectAsk } from '@/modules/attention/attention.helpers'
 import type { LiveSessionCardRecord } from '@/screens/cockpit/cockpit.helpers'
 import {
   helpRequestSite,
   helpRequestTitle,
   tabProfileClause,
-  waitingLabel,
 } from '@/screens/cockpit/cockpit.helpers'
+import { ConnectAskAlert } from './ConnectAskAlert'
+import { NeedsYouAlert } from './NeedsYouAlert'
 
 interface NeedsYouBannerProps {
   /** Every live session; the banner picks out the ones waiting on a human. */
   sessions: LiveSessionCardRecord[]
+  /** An agent's ask to connect an account, on pages that are not about one task. */
+  connectAsk?: OpenConnectAsk | null
   onTakeOver: (sessionId: string, browserTabId: number) => void
   onStop: (sessionId: string) => void
   pendingTakeOverSessionId?: string
@@ -45,19 +42,48 @@ const KIND_HINT = {
  */
 export function NeedsYouBanner({
   sessions,
+  connectAsk,
   onTakeOver,
   onStop,
   pendingTakeOverSessionId,
   cancelPendingSessionId,
 }: NeedsYouBannerProps) {
-  const pending = sessions
-    .flatMap((session) =>
-      session.helpRequest ? [{ session, help: session.helpRequest }] : [],
-    )
-    .sort((left, right) => left.help.requestedAt - right.help.requestedAt)
-
-  if (pending.length === 0) return null
   const now = Date.now()
+  const pending = sessions.flatMap((session) => {
+    const help = session.helpRequest
+    if (!help) return []
+    return [
+      {
+        requestedAt: help.requestedAt,
+        card: (
+          <HelpRequestAlert
+            key={session.sessionId}
+            session={session}
+            help={help}
+            now={now}
+            onTakeOver={onTakeOver}
+            onStop={onStop}
+            isTakeOverPending={pendingTakeOverSessionId === session.sessionId}
+            isStopPending={cancelPendingSessionId === session.sessionId}
+          />
+        ),
+      },
+    ]
+  })
+  if (connectAsk) {
+    pending.push({
+      requestedAt: connectAsk.requestedAt,
+      card: (
+        <ConnectAskAlert
+          key={connectAsk.requestId}
+          ask={connectAsk}
+          now={now}
+        />
+      ),
+    })
+  }
+  if (pending.length === 0) return null
+  pending.sort((left, right) => left.requestedAt - right.requestedAt)
 
   return (
     <section
@@ -65,18 +91,7 @@ export function NeedsYouBanner({
       aria-label="Waiting for you"
       className="ph-no-capture flex flex-col gap-3"
     >
-      {pending.map(({ session, help }) => (
-        <HelpRequestAlert
-          key={session.sessionId}
-          session={session}
-          help={help}
-          now={now}
-          onTakeOver={onTakeOver}
-          onStop={onStop}
-          isTakeOverPending={pendingTakeOverSessionId === session.sessionId}
-          isStopPending={cancelPendingSessionId === session.sessionId}
-        />
-      ))}
+      {pending.map(({ card }) => card)}
     </section>
   )
 }
@@ -103,61 +118,43 @@ function HelpRequestAlert({
   isStopPending,
 }: HelpRequestAlertProps) {
   const kind = help.kind ?? 'other'
-  const Icon = KIND_ICON[kind]
   const site = helpRequestSite(help)
   const tab = session.browserTabs.find(
     (tab) => tab.browserTabId === help.browserTabId,
   )
 
   return (
-    <Alert
-      variant="warning"
-      className="rounded-2xl px-5 py-5 md:px-6"
-      contentClassName="gap-4 md:gap-[18px]"
+    <NeedsYouAlert
+      icon={KIND_ICON[kind]}
+      title={helpRequestTitle(session.agentName, help)}
+      requestedAt={help.requestedAt}
+      now={now}
+      reason={help.reason}
+      hint={
+        <>
+          We’ll bring the {site} page to the front{tabProfileClause(tab)}.{' '}
+          {KIND_HINT[kind]}
+        </>
+      }
     >
-      <span
-        aria-hidden
-        className="grid size-11 shrink-0 place-items-center rounded-full border border-amber/40 bg-card text-amber-ink"
+      <Button
+        data-take-over={session.sessionId}
+        onClick={() => onTakeOver(session.sessionId, help.browserTabId)}
+        disabled={isTakeOverPending}
+        className="font-semibold"
       >
-        <Icon className="size-[22px]" strokeWidth={1.75} />
-      </span>
-      <AlertContent className="flex min-w-0 flex-col gap-2.5 space-y-0">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-          <AlertTitle className="font-bold text-[19px] text-cyanotype-ink leading-snug tracking-[-0.015em]">
-            {helpRequestTitle(session.agentName, help)}
-          </AlertTitle>
-          <span className="whitespace-nowrap font-semibold text-[13.5px] text-amber-ink">
-            {waitingLabel(help.requestedAt, now)}
-          </span>
-        </div>
-        <AlertDescription className="max-w-[64ch] text-[15px] text-ink-2">
-          “{help.reason}”
-        </AlertDescription>
-        <AlertAction className="gap-2.5 pt-0.5">
-          <Button
-            data-take-over={session.sessionId}
-            onClick={() => onTakeOver(session.sessionId, help.browserTabId)}
-            disabled={isTakeOverPending}
-            className="font-semibold"
-          >
-            <Hand aria-hidden className="size-4" />
-            Help now
-          </Button>
-          <Button
-            variant="ghost"
-            data-stop-session={session.sessionId}
-            onClick={() => onStop(session.sessionId)}
-            disabled={isStopPending}
-            className="font-semibold"
-          >
-            Stop task
-          </Button>
-          <span className="wrap-anywhere text-[13.5px] text-ink-3">
-            We’ll bring the {site} page to the front{tabProfileClause(tab)}.{' '}
-            {KIND_HINT[kind]}
-          </span>
-        </AlertAction>
-      </AlertContent>
-    </Alert>
+        <Hand aria-hidden className="size-4" />
+        Help now
+      </Button>
+      <Button
+        variant="ghost"
+        data-stop-session={session.sessionId}
+        onClick={() => onStop(session.sessionId)}
+        disabled={isStopPending}
+        className="font-semibold"
+      >
+        Stop task
+      </Button>
+    </NeedsYouAlert>
   )
 }
