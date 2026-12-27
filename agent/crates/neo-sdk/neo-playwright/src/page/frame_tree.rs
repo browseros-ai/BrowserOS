@@ -306,12 +306,14 @@ pub(crate) async fn frames(
         {
             return Err(scope.timed_out(ErrorCode::WaitTimeout));
         }
-        // Even a previously whole tree can be missing a queued commit. Keep
-        // the prelude's retry signal and never populate frame routes here.
-        let mut list = pw.event_hub().tab_frames(&target);
-        if let Some(list) = &mut list {
-            list.whole &= caught_up;
-        }
+        // A stale list, even marked incomplete, would detach children the
+        // prelude has already learned from a fresher navigation snapshot.
+        // An absent tree keeps that cache and asks for a new read.
+        let list = if caught_up {
+            pw.event_hub().tab_frames(&target)
+        } else {
+            None
+        };
         let (answer, own_tree) = answer(scope, &target, list);
         if answer.incomplete.is_some() || answer.frames.is_none() {
             pw.reseed_frames(target, own_tree);
@@ -347,9 +349,10 @@ async fn synchronize_frames(pw: &Playwright, scope: &OpScope<'_>, target: &Targe
     let budget = scope.deadline().map_or(MAX_SYNC, |end| {
         MAX_SYNC.min(end.saturating_duration_since(Instant::now()) / 2)
     });
-    if time::timeout(budget, &mut reply).await.is_ok() {
+    if let Ok(acknowledgment) = time::timeout(budget, &mut reply).await {
         stalled().remove(target);
-        true
+        // A stopped watcher drops the sender without validating the cache.
+        acknowledgment.is_ok()
     } else {
         stalled().insert(target.clone(), reply);
         false

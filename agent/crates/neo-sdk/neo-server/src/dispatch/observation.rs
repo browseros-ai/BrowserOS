@@ -141,6 +141,9 @@ pub(crate) struct Claim {
 
 /// The operation's admitted payload source, private to the host.
 pub(crate) struct ActedTarget {
+    /// A bounded frame read already tried to synchronize. Its fact batch
+    /// still needs binding checks and a serial, but must not wait a second time.
+    pub(crate) frames_incomplete: bool,
     pub(crate) tab: TabId,
     pub(crate) target: TargetId,
 }
@@ -255,7 +258,7 @@ impl Observer {
         let scope = self.log.scope(tabs).await;
         let mut turn = self.turn.lock().await;
         let queued = started.elapsed();
-        let waited = self.catch_up(&mut turn, fence, &scope).await;
+        let waited = self.catch_up(&mut turn, fence, &scope, acted).await;
         let synchronized = waited == Waited::Reached || self.log.handled_through(fence, &scope);
         let caught_up = started.elapsed();
         turn.serial += 1;
@@ -358,7 +361,19 @@ impl Observer {
     /// that gave up always published, facts the log has not caught up with: a close still
     /// reaches the script in log order (a live fact with an older head cannot reopen a page the
     /// log closed later), and the batch carries no worker list.
-    async fn catch_up(&self, turn: &mut Turn, fence: EventFence, scope: &EventScope) -> Waited {
+    async fn catch_up(
+        &self,
+        turn: &mut Turn,
+        fence: EventFence,
+        scope: &EventScope,
+        acted: Option<&ActedTarget>,
+    ) -> Waited {
+        // A short frame enumeration has already spent its synchronization
+        // budget. Preserve serial order and the live binding check without
+        // paying the ordinary two-second wait again on release.
+        if acted.is_some_and(|source| source.frames_incomplete) {
+            return Waited::Stalled;
+        }
         if let Some((stalled, stalled_scope)) = &turn.stalled_at {
             if self.log.handled_through(*stalled, stalled_scope) {
                 turn.stalled_at = None;
@@ -467,6 +482,32 @@ mod tests {
         fn closed(&self, _target: &TargetId) -> Option<u64> {
             None
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_frame_read_does_not_wait_for_the_same_watcher_again() {
+        let log = Arc::new(Behind::default());
+        let observer = Observer::new(Arc::clone(&log) as _);
+        let registry = TabRegistry::new();
+        let acted = ActedTarget {
+            tab: TabId(51),
+            target: TargetId("T".into()),
+            frames_incomplete: true,
+        };
+        let started = time::Instant::now();
+        let pages = observer
+            .read(
+                &registry,
+                &[acted.tab],
+                &HashMap::new(),
+                Some(&acted),
+                |_| async { Some(info("T")) },
+            )
+            .await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(log.waits.load(Ordering::SeqCst), 0);
+        assert!(pages.workers[0].is_none());
+        assert_eq!(pages.observed.payload_current, Some(true));
     }
 
     /// A run's start observes once per open tab, all queued on the one turn. Behind a watcher
@@ -762,6 +803,7 @@ mod tests {
         let acted = ActedTarget {
             tab,
             target: TargetId("T1".into()),
+            frames_incomplete: false,
         };
         for (target, dead, expected) in [
             (Some("T1"), false, true),

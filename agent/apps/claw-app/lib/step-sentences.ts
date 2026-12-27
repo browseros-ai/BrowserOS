@@ -404,7 +404,7 @@ function describeNavigation(tool: string, args: Args, page?: string): string {
 const SCRIPT_FAILURES = {
   invalidProfile: {
     script:
-      'Invalid profile selection. Check the profile ID or use an exact, unique name.',
+      'Invalid profile selection. Check the profile ID, exact unique name or window options.',
     step: 'Profile selection failed in this script',
     matches: isProfileSelection,
   },
@@ -697,6 +697,25 @@ function indexRunParents(dispatches: readonly ToolDispatchRow[]) {
   return { sdkParents, parentsWithChildren }
 }
 
+/** A successful script with visible children is a wrapper. Keep a failed
+ * script visible even when all of its individual operations succeeded. */
+function isRunWrapper(
+  row: ToolDispatchRow,
+  next: ToolDispatchRow | undefined,
+  runKey: StepContext['runKey'] | undefined,
+  failed: boolean,
+  { sdkParents, parentsWithChildren }: ReturnType<typeof indexRunParents>,
+) {
+  if (row.toolName !== 'run') return false
+  if (runKey === undefined)
+    return isScriptCall(next) && sdkRunKey(next, sdkParents) === undefined
+  return (
+    !failed &&
+    row.dispatchKey !== undefined &&
+    parentsWithChildren.has(row.dispatchKey)
+  )
+}
+
 /** Catalog rows retain their sentence-based folding. SDK rows also need a shared run and tab. */
 function canFoldStep(
   previous: DescribedStep,
@@ -754,7 +773,7 @@ export function describeSteps(
   dispatches: readonly ToolDispatchRow[],
   options: { includeHidden?: boolean } = {},
 ): DescribedSteps {
-  const { sdkParents, parentsWithChildren } = indexRunParents(dispatches)
+  const runs = indexRunParents(dispatches)
   const repeated = repeatedScriptFailures(dispatches)
   const steps: DescribedStep[] = []
   let hiddenCount = 0
@@ -768,19 +787,14 @@ export function describeSteps(
     const cancelled =
       meta.cancelled === true ||
       meta.cancellationKind === 'cockpit.operator-cancelled'
-    const runKey = sdkRunKey(dispatch, sdkParents)
-    const next = dispatches[index + 1]
-    // The SDK parent carries the failure even when all its operations succeeded.
-    const hidden =
-      repeated.has(dispatch) ||
+    const runKey = sdkRunKey(dispatch, runs.sdkParents)
+    const background =
       isBehindTheScenes(dispatch) ||
-      (dispatch.toolName === 'run' &&
-        (runKey === undefined
-          ? isScriptCall(next) && sdkRunKey(next, sdkParents) === undefined
-          : !isError &&
-            dispatch.dispatchKey !== undefined &&
-            parentsWithChildren.has(dispatch.dispatchKey)))
-    hiddenCount += Number(hidden)
+      isRunWrapper(dispatch, dispatches[index + 1], runKey, isError, runs)
+    // The script already explains this failed step. It remains a visible
+    // action in All steps and does not count as background work.
+    hiddenCount += Number(background)
+    const hidden = background || repeated.has(dispatch)
     if (hidden && !options.includeHidden) continue
     const runMark = trackRun(dispatch, hidden)
     // pursue is stamped with its start, so the calls it made sort after it.

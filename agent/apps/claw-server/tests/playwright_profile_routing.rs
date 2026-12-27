@@ -3183,6 +3183,20 @@ async fn history_links_only_the_failure_that_escaped_the_script() -> anyhow::Res
             "a rejected selection keeps the binding"
         );
     }
+    // These fail before the host call or on window options alone. Both
+    // still have a profile method, but neither proves a bad name or ID.
+    for input in ["() => true", "{name:'Personal',strict:true}"] {
+        let reply = h
+            .run(
+                &session,
+                &format!("return await neo.selectProfile({input})"),
+            )
+            .await?;
+        assert_eq!(
+            reply["_meta"]["com.browseros.neo/run"]["error"]["code"],
+            "invalid_input"
+        );
+    }
     let wait = "await Promise.all([page.waitForEvent('download',{timeout:100}), neo.getProfile()])";
     let timeout = h.run(&session, wait).await?;
     assert_eq!(
@@ -3264,10 +3278,10 @@ async fn history_links_only_the_failure_that_escaped_the_script() -> anyhow::Res
     }
     assert_eq!(
         (failed_runs, failed_steps),
-        (5, 5),
+        (7, 7),
         "retain caught and parent-only errors"
     );
-    assert_eq!((parents.len(), children.len()), (3, 3));
+    assert_eq!((parents.len(), children.len()), (5, 5));
     for (parent, reason) in children {
         assert_eq!(parents.remove(&parent), Some(reason));
     }

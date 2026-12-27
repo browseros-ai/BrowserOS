@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
-pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName};
+pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName, ScriptFailure};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;
 pub use session_tasks::TaskKey;

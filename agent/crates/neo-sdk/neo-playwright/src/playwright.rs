@@ -547,13 +547,14 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::time;
 
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use browseros_core::{TabId, TargetId};
 
     use super::Playwright;
-    use crate::events::EventScope;
+    use crate::events::{EventHub, EventScope};
     use crate::test_env::{self, EnvCall, TestEnv};
     use crate::test_support::{
         ProbeAnswer, SCRIPTED_MAIN, ScriptedRun, ScriptedTab, TabScript, TestResult,
@@ -674,7 +675,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn page_frames_reuses_an_unanswered_sync_even_with_no_new_events() -> TestResult {
         let tab = ScriptedTab::new(DelayedMethod("Target.getTargets", Duration::from_secs(4)));
-        let run = ScriptedRun::over(&tab).await?;
+        let mut run = ScriptedRun::over(&tab).await?;
+        // Give the reader a complete, older main-only snapshot while the
+        // real watcher is stuck. Returning it would detach a newer iframe.
+        let (hub, mut writer) = EventHub::new();
+        let target = TargetId(SCRIPTED_MAIN.to_owned());
+        writer.seed_frames(
+            &target,
+            json!({"frameTree":{"frame":{
+                "id":SCRIPTED_MAIN, "loaderId":"old", "url":"https://old.test/"
+            }}}),
+        );
+        assert!(hub.tab_frames(&target).is_some_and(|list| list.whole));
+        Arc::get_mut(&mut run.playwright)
+            .ok_or("sole reader")?
+            .events = hub;
         time::sleep(Duration::from_millis(10)).await;
         let op = Op::from_name("page.frames").ok_or("page.frames is an op")?;
         let frames = || {

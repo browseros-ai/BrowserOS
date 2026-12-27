@@ -1145,13 +1145,18 @@ impl Watcher {
     }
 
     async fn ingest(&mut self, event: Arc<CdpEvent>) {
-        // An unacknowledged observer has neither Page nor auto-attach enabled.
+        // An unacknowledged observer has no Page, Runtime or auto-attach.
         // These reports therefore identify a concurrent foreground session,
         // even before core finishes enabling its domains and caches the session.
-        if (event.method.starts_with("Page.") || event.method == "Target.attachedToTarget")
+        if (event.method.starts_with("Page.")
+            || event.method.starts_with("Runtime.")
+            || event.method == "Target.attachedToTarget")
             && let Some(session) = &event.session_id
         {
             self.promote_candidate(session).await;
+        }
+        if event.method == "Browser.downloadWillBegin" && !self.observing.is_empty() {
+            self.seed_download_candidates().await;
         }
         if let Some(event) = self.hold(event) {
             self.handle(&event).await;
@@ -2220,6 +2225,26 @@ impl Watcher {
         }
     }
 
+    /// A browser-level download can precede every domain event on its
+    /// foreground session. Consult only core's local registry before placing
+    /// the begin, so a seed can name a pre-existing same-process child.
+    async fn seed_download_candidates(&mut self) {
+        let candidates: Vec<_> = self
+            .observing
+            .values()
+            .flat_map(|pending| &pending.early)
+            .filter(|session| {
+                !self.page_sessions.contains(*session) && self.sessions.contains_key(*session)
+            })
+            .cloned()
+            .collect();
+        for session in candidates {
+            if self.view.page_for_session(&session).await.is_some() {
+                self.promote_candidate(&session).await;
+            }
+        }
+    }
+
     /// A foreground domain event or core's own registry proves this is
     /// not the unarmed observer. A passive attach notification alone cannot.
     async fn promote_candidate(&mut self, session: &SessionId) {
@@ -2476,10 +2501,6 @@ impl Watcher {
         }
         self.root_observers.insert(session_id.clone(), observer);
         self.sessions.insert(session_id.clone(), target.clone());
-        if self.crashes.is_crashed(&target) {
-            self.enable_recovery(&target, session_id).await;
-            return;
-        }
         let session = self
             .browser
             .protocol_session(session_id.clone())
@@ -2502,7 +2523,11 @@ impl Watcher {
             .await;
         };
         drop(tokio::spawn(arm));
-        if self.door_verdict(&target) == Some(false) {
+        // A recovery observer survives the external reload. Its children
+        // need auto-attach too, even if the crash preceded this reply.
+        if self.crashes.is_crashed(&target) {
+            self.enable_recovery(&target, session_id).await;
+        } else if self.door_verdict(&target) == Some(false) {
             self.seed_observer(&target, &session_id).await;
         }
     }
@@ -5116,6 +5141,13 @@ mod crash_tests {
             "an external reload can clear remembered refusal after reconnect"
         );
         assert!(
+            connection
+                .calls()?
+                .iter()
+                .any(|call| call.method == "Target.setAutoAttach"),
+            "the recovered observer must follow workers and child frames"
+        );
+        assert!(
             !connection
                 .calls()?
                 .iter()
@@ -6628,6 +6660,74 @@ mod seed_tests {
             "only the primary publishes"
         );
         assert!(!watcher.page_sessions.contains(&SessionId::from("passive")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_early_core_session_s_console_harvest_is_never_live() -> TestResult {
+        let connection = TestConnection::new([]);
+        let (_, mut watcher, _trees) = watcher(&connection);
+        let (tx, _replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        watcher.ingest(Arc::new(page_attached("core", "tab"))).await;
+        watcher
+            .ingest(Arc::new(on(
+                "core",
+                "Runtime.consoleAPICalled",
+                json!({"type":"log","args":[]}),
+            )))
+            .await;
+        assert!(watcher.replayed(&SessionId::from("core"), None, &json!({})));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_early_core_session_seeds_an_existing_child_before_its_download() -> TestResult {
+        let connection = TestConnection::new([]);
+        connection.always(
+            "Browser.getTabs",
+            json!({ "tabs": [{ "tabId": 7, "targetId": "tab", "windowId": 1,
+            "url": "https://a.test/", "title": "A", "isActive": false,
+            "isLoading": false, "loadProgress": 1.0, "isPinned": false, "isHidden": false }] }),
+        )?;
+        for method in [
+            "Page.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+            "Target.setAutoAttach",
+            "Runtime.runIfWaitingForDebugger",
+        ] {
+            connection.always(method, json!({}))?;
+        }
+        connection.always("Page.getFrameTree", tree_with("tab", Some("child")))?;
+        let (hub, mut watcher, mut trees) = watcher(&connection);
+        let (tx, _replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        read(&mut watcher, target_created("tab", "https://a.test/")).await;
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        let page = watcher
+            .view
+            .list_pages()
+            .await?
+            .pages
+            .into_iter()
+            .next()
+            .ok_or("missing page")?;
+        let core = watcher.browser.pages.get_session(page.page_id).await?;
+        watcher
+            .ingest(Arc::new(page_attached(core.session_id.as_str(), "tab")))
+            .await;
+        for event in download("child") {
+            watcher.ingest(Arc::new(event)).await;
+        }
+        assert!(
+            download_pages(&hub).is_empty(),
+            "the seed should hold the begin"
+        );
+        answer_next(&mut watcher, &mut trees).await?;
+        assert_eq!(download_pages(&hub), [Some("tab".to_owned())]);
+        assert!(completed(&hub));
         Ok(())
     }
 

@@ -400,7 +400,8 @@ describe('SDK run audit rows', () => {
       resultMeta: JSON.stringify({ isError: true }),
     }
     const rows = [parent, second, caught, child, wait]
-    expect(describeStep(parent)).toContain('exact, unique name')
+    expect(describeSteps(rows).hiddenCount).toBe(0)
+    expect(describeStep(parent)).toContain('window options')
     expect(describeStep(second)).toContain('waiting for a browser event')
     expect(describeSteps(rows).steps.map((step) => step.dispatchIds)).toEqual([
       [parent.dispatchId],

@@ -1160,6 +1160,7 @@ impl Dispatcher {
                 }
                 PageChange::Acted { target } => {
                     acted = Some(ActedTarget {
+                        frames_incomplete: state.frames_incomplete(),
                         tab: page.tab,
                         target: target.clone(),
                     });

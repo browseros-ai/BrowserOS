@@ -11,7 +11,7 @@ use crate::{
     ids::DispatchId,
     services::{
         audit::AuditEvent,
-        neo::{OperationName, OperationOutcome, RunOperation, RunOutcome},
+        neo::{OperationName, OperationOutcome, RunOperation, RunOutcome, ScriptFailure},
         screenshots::{PendingJpeg, StepPicture},
         skill_draft::redact::sanitize_page,
     },
@@ -205,10 +205,10 @@ fn step_meta(operation: &RunOperation, site_host: Option<&str>) -> String {
         if operation.script_failure.is_none() {
             return raw.clone();
         }
-        let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(raw) else {
+        let Ok(object @ serde_json::Value::Object(_)) = serde_json::from_str(raw) else {
             return raw.clone();
         };
-        serde_json::Value::Object(fields)
+        object
     } else {
         let mut meta = json!({
             "isError": matches!(operation.outcome, Some(OperationOutcome::Error)),
@@ -221,6 +221,11 @@ fn step_meta(operation: &RunOperation, site_host: Option<&str>) -> String {
         meta
     };
     if let Some(reason) = operation.script_failure {
+        // Encoding invalid input can fail before the host records its
+        // allow-listed method. The exact trace match proves that method too.
+        if matches!(reason, ScriptFailure::InvalidProfile) {
+            meta["browserMethod"] = json!("neo.selectProfile");
+        }
         meta["scriptFailure"] = json!(reason);
     }
     meta.to_string()
