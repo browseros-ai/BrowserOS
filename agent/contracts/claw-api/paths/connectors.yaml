@@ -23,6 +23,26 @@ overview:
         $ref: ../responses.yaml#/ConnectorsForbidden
       '500':
         $ref: ../responses.yaml#/InternalError
+catalog:
+  get:
+    operationId: getConnectorsCatalog
+    summary: Full list of apps available from the provider catalog.
+    description: >-
+      Joins the trusted-origin group beside the overview and plan paths. Honors the same
+      Cache-Control freshness hints as the overview: none reads from cache, max-age refreshes
+      past 6 hours on a foreground read, and no-cache forces a manual retry. Carries no
+      accounts, request state, or key metadata.
+    responses:
+      '200':
+        description: The current connectors catalog.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/connectors.yaml#/ConnectorsCatalog
+      '403':
+        $ref: ../responses.yaml#/ConnectorsForbidden
+      '500':
+        $ref: ../responses.yaml#/InternalError
 setup:
   put:
     operationId: saveConnectorsSetup

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type {
   CockpitStats,
+  ConnectorsCatalog,
   ConnectorsOverview,
   ConnectorsSetupConflictError,
   Plan,
@@ -379,6 +380,10 @@ describe('connectors API fixtures', () => {
     'connectors-error-not-set-up.json': 'ApiError',
     'connectors-error-different-project.json': 'ConnectorsSetupConflictError',
     'connectors-error-label-taken.json': 'ApiError',
+    'connectors-catalog-ready.json': 'ConnectorsCatalog',
+    'connectors-catalog-plan-required.json': 'ConnectorsCatalog',
+    'connectors-catalog-unreachable.json': 'ConnectorsCatalog',
+    'connectors-catalog-not-set-up.json': 'ConnectorsCatalog',
   } as const
 
   test('every connector fixture matches its schema', () => {
@@ -457,6 +462,59 @@ describe('connectors API fixtures', () => {
     expect(conflict.code).toBe('different_project')
     expect(conflict.accountCount).toBe(3)
     expect(jsonRoundTrip(accounts)).toEqual(accounts)
+  })
+
+  test('connector catalog fixtures cover ready 150-app list, plan_required, unreachable cache, and not_set_up', () => {
+    const ready = fixture('connectors-catalog-ready.json') as ConnectorsCatalog
+    const planRequired = fixture(
+      'connectors-catalog-plan-required.json',
+    ) as ConnectorsCatalog
+    const unreachable = fixture(
+      'connectors-catalog-unreachable.json',
+    ) as ConnectorsCatalog
+    const notSetUp = fixture(
+      'connectors-catalog-not-set-up.json',
+    ) as ConnectorsCatalog
+
+    expect(ready.setup).toBe('ready')
+    expect(ready.connect).toBe('allowed')
+    expect(ready.apps).toHaveLength(150)
+    expect(ready.apps.slice(0, 7).map((app) => app.id)).toEqual([
+      'gmail',
+      'googlecalendar',
+      'slack',
+      'googledrive',
+      'github',
+      'linear',
+      'notion',
+    ])
+    expect(new Set(ready.apps.map((app) => app.id.toLowerCase())).size).toBe(
+      150,
+    )
+    expect(ready.apps.some((app) => app.logoUrl === undefined)).toBe(true)
+    expect(ready.apps.some((app) => app.category === undefined)).toBe(true)
+    expect(ready.apps.some((app) => app.summary.length >= 400)).toBe(true)
+    expect(ready.apps.findIndex((app) => app.id === 'jira')).toBeGreaterThan(
+      119,
+    )
+    expect(ready).not.toHaveProperty('request')
+    expect(ready).not.toHaveProperty('ended')
+    expect(ready).not.toHaveProperty('keySource')
+    expect(ready).not.toHaveProperty('providerName')
+    expect(
+      ready.apps.every((app) => !('accounts' in app) && !('addAccount' in app)),
+    ).toBe(true)
+    expect(jsonRoundTrip(ready)).toEqual(ready)
+
+    expect(planRequired.setup).toBe('ready')
+    expect(planRequired.connect).toBe('plan_required')
+    expect(planRequired.apps.length).toBeGreaterThan(0)
+
+    expect(unreachable.setup).toBe('unreachable')
+    expect(unreachable.apps.length).toBeGreaterThan(0)
+
+    expect(notSetUp.setup).toBe('not_set_up')
+    expect(notSetUp.apps).toEqual([])
   })
 
   test('confirm request schema requires access on identity confirmation and rejects ended cause', () => {

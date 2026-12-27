@@ -1,0 +1,1046 @@
+{
+  "setup": "ready",
+  "connect": "allowed",
+  "apps": [
+    {
+      "id": "gmail",
+      "name": "Gmail",
+      "summary": "Read mail, search threads, and send messages.",
+      "logoUrl": "https://assets.example.test/connectors/gmail.svg",
+      "category": "Email"
+    },
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "summary": "Check availability and manage events.",
+      "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
+      "category": "Calendar"
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "summary": "Read channels and post workspace messages.",
+      "logoUrl": "https://assets.example.test/connectors/slack.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "googledrive",
+      "name": "Google Drive",
+      "summary": "Search files, read documents, and organize shared folders.",
+      "logoUrl": "https://assets.example.test/connectors/googledrive.svg",
+      "category": "Files"
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "summary": "Inspect pull requests, issues, commits, and repository code.",
+      "logoUrl": "https://assets.example.test/connectors/github.svg",
+      "category": "Code"
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "summary": "Track engineering issues, cycles, projects, and team roadmaps.",
+      "logoUrl": "https://assets.example.test/connectors/linear.svg",
+      "category": "Issues"
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "summary": "Search pages, read wikis, and update structured databases.",
+      "logoUrl": "https://assets.example.test/connectors/notion.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "hubspot",
+      "name": "HubSpot",
+      "summary": "Manage contacts, deals, support tickets, marketing lists, and lifecycle stages across your entire revenue workspace. Agents can look up company records, review recent email touchpoints, inspect pipeline forecasts, check renewal dates, update deal notes, and log call outcomes without leaving the browser. Built for teams that coordinate sales, onboarding, customer success, and account renewal daily.",
+      "logoUrl": "https://assets.example.test/connectors/hubspot.svg",
+      "category": "CRM"
+    },
+    {
+      "id": "asana",
+      "name": "Asana",
+      "summary": "Organize team tasks, milestones, and project timelines.",
+      "logoUrl": "https://assets.example.test/connectors/asana.svg",
+      "category": "Tasks"
+    },
+    {
+      "id": "trello",
+      "name": "Trello",
+      "summary": "Manage kanban boards, lists, cards, and checklists.",
+      "category": "Tasks"
+    },
+    {
+      "id": "airtable",
+      "name": "Airtable",
+      "summary": "Query bases, inspect tables, and update structured records.",
+      "logoUrl": "https://assets.example.test/connectors/airtable.svg"
+    },
+    {
+      "id": "figma",
+      "name": "Figma",
+      "summary": "Browse design files, comments, and shared component libraries."
+    },
+    {
+      "id": "zendesk",
+      "name": "Zendesk",
+      "summary": "Read customer support tickets, macros, and help articles.",
+      "logoUrl": "https://assets.example.test/connectors/zendesk.svg",
+      "category": "Support"
+    },
+    {
+      "id": "intercom",
+      "name": "Intercom",
+      "summary": "Review user conversations, segments, and support tags.",
+      "logoUrl": "https://assets.example.test/connectors/intercom.svg",
+      "category": "Support"
+    },
+    {
+      "id": "salesforce",
+      "name": "Salesforce",
+      "summary": "Look up accounts, opportunities, leads, and case notes.",
+      "logoUrl": "https://assets.example.test/connectors/salesforce.svg",
+      "category": "CRM"
+    },
+    {
+      "id": "dropbox",
+      "name": "Dropbox",
+      "summary": "Browse synced folders, shared links, and document revisions.",
+      "logoUrl": "https://assets.example.test/connectors/dropbox.svg",
+      "category": "Files"
+    },
+    {
+      "id": "box",
+      "name": "Box",
+      "summary": "Access enterprise cloud folders, metadata, and file comments.",
+      "logoUrl": "https://assets.example.test/connectors/box.svg",
+      "category": "Files"
+    },
+    {
+      "id": "confluence",
+      "name": "Confluence",
+      "summary": "Read engineering spaces, design specs, and meeting notes.",
+      "logoUrl": "https://assets.example.test/connectors/confluence.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "stripe",
+      "name": "Stripe",
+      "summary": "Inspect invoices, subscriptions, payouts, and customer records.",
+      "logoUrl": "https://assets.example.test/connectors/stripe.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "shopify",
+      "name": "Shopify",
+      "summary": "Check orders, inventory counts, products, and fulfillment status.",
+      "logoUrl": "https://assets.example.test/connectors/shopify.svg",
+      "category": "Commerce"
+    },
+    {
+      "id": "twilio",
+      "name": "Twilio",
+      "summary": "Review message logs, phone numbers, and delivery events.",
+      "logoUrl": "https://assets.example.test/connectors/twilio.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "sendgrid",
+      "name": "SendGrid",
+      "summary": "Inspect email templates, lists, and delivery statistics.",
+      "logoUrl": "https://assets.example.test/connectors/sendgrid.svg",
+      "category": "Email"
+    },
+    {
+      "id": "mailchimp",
+      "name": "Mailchimp",
+      "summary": "Review campaigns, audience segments, and open metrics.",
+      "logoUrl": "https://assets.example.test/connectors/mailchimp.svg",
+      "category": "Marketing"
+    },
+    {
+      "id": "calendly",
+      "name": "Calendly",
+      "summary": "Read scheduled events, invitees, and booking availability.",
+      "logoUrl": "https://assets.example.test/connectors/calendly.svg",
+      "category": "Calendar"
+    },
+    {
+      "id": "zoom",
+      "name": "Zoom",
+      "summary": "List upcoming meetings, recordings, and participant rosters.",
+      "logoUrl": "https://assets.example.test/connectors/zoom.svg",
+      "category": "Video"
+    },
+    {
+      "id": "outlook",
+      "name": "Outlook",
+      "summary": "Read mailbox folders, calendar invites, and contact lists.",
+      "category": "Email"
+    },
+    {
+      "id": "onedrive",
+      "name": "OneDrive",
+      "summary": "Browse personal and shared Microsoft cloud documents.",
+      "logoUrl": "https://assets.example.test/connectors/onedrive.svg",
+      "category": "Files"
+    },
+    {
+      "id": "sharepoint",
+      "name": "SharePoint",
+      "summary": "Search intranet sites, document libraries, and team lists.",
+      "logoUrl": "https://assets.example.test/connectors/sharepoint.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "teams",
+      "name": "Microsoft Teams",
+      "summary": "Read team channels, threads, and scheduled meetings.",
+      "logoUrl": "https://assets.example.test/connectors/teams.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "summary": "Read server channels, threads, and community announcements.",
+      "logoUrl": "https://assets.example.test/connectors/discord.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "gitlab",
+      "name": "GitLab",
+      "summary": "Inspect merge requests, pipelines, issues, and snippets.",
+      "logoUrl": "https://assets.example.test/connectors/gitlab.svg",
+      "category": "Code"
+    },
+    {
+      "id": "bitbucket",
+      "name": "Bitbucket",
+      "summary": "Browse repositories, pull requests, and build statuses.",
+      "logoUrl": "https://assets.example.test/connectors/bitbucket.svg",
+      "category": "Code"
+    },
+    {
+      "id": "pagerduty",
+      "name": "PagerDuty",
+      "summary": "Check active incidents, escalation policies, and schedules.",
+      "logoUrl": "https://assets.example.test/connectors/pagerduty.svg",
+      "category": "Operations"
+    },
+    {
+      "id": "datadog",
+      "name": "Datadog",
+      "summary": "Inspect monitors, dashboards, incidents, and service logs.",
+      "logoUrl": "https://assets.example.test/connectors/datadog.svg",
+      "category": "Operations"
+    },
+    {
+      "id": "sentry",
+      "name": "Sentry",
+      "summary": "Review error issues, stack traces, and release health.",
+      "logoUrl": "https://assets.example.test/connectors/sentry.svg",
+      "category": "Operations"
+    },
+    {
+      "id": "grafana",
+      "name": "Grafana",
+      "summary": "Inspect alert rules, dashboards, and metric annotations.",
+      "logoUrl": "https://assets.example.test/connectors/grafana.svg"
+    },
+    {
+      "id": "amplitude",
+      "name": "Amplitude",
+      "summary": "Read product funnels, retention charts, and cohort lists.",
+      "logoUrl": "https://assets.example.test/connectors/amplitude.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "mixpanel",
+      "name": "Mixpanel",
+      "summary": "Query event reports, user profiles, and conversion trends.",
+      "logoUrl": "https://assets.example.test/connectors/mixpanel.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "posthog",
+      "name": "PostHog",
+      "summary": "Check feature flags, insights, experiments, and cohorts.",
+      "logoUrl": "https://assets.example.test/connectors/posthog.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "segment",
+      "name": "Segment",
+      "summary": "Inspect tracking sources, schemas, and destination pipelines.",
+      "logoUrl": "https://assets.example.test/connectors/segment.svg",
+      "category": "Data"
+    },
+    {
+      "id": "snowflake",
+      "name": "Snowflake",
+      "summary": "Run warehouse queries and inspect schemas and tables.",
+      "logoUrl": "https://assets.example.test/connectors/snowflake.svg",
+      "category": "Data"
+    },
+    {
+      "id": "bigquery",
+      "name": "BigQuery",
+      "summary": "Query datasets, inspect table metadata, and check jobs.",
+      "logoUrl": "https://assets.example.test/connectors/bigquery.svg",
+      "category": "Data"
+    },
+    {
+      "id": "postgres",
+      "name": "PostgreSQL",
+      "summary": "Inspect database tables, indexes, and read-only views.",
+      "logoUrl": "https://assets.example.test/connectors/postgres.svg",
+      "category": "Data"
+    },
+    {
+      "id": "supabase",
+      "name": "Supabase",
+      "summary": "Query project tables, storage buckets, and edge logs.",
+      "logoUrl": "https://assets.example.test/connectors/supabase.svg",
+      "category": "Data"
+    },
+    {
+      "id": "firebase",
+      "name": "Firebase",
+      "summary": "Inspect collections, hosting releases, and crash reports.",
+      "logoUrl": "https://assets.example.test/connectors/firebase.svg",
+      "category": "Data"
+    },
+    {
+      "id": "vercel",
+      "name": "Vercel",
+      "summary": "Review deployments, build logs, domains, and preview URLs.",
+      "logoUrl": "https://assets.example.test/connectors/vercel.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "netlify",
+      "name": "Netlify",
+      "summary": "Check site builds, form submissions, and deploy previews.",
+      "logoUrl": "https://assets.example.test/connectors/netlify.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "cloudflare",
+      "name": "Cloudflare",
+      "summary": "Inspect DNS records, worker routes, and zone analytics.",
+      "logoUrl": "https://assets.example.test/connectors/cloudflare.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "render",
+      "name": "Render",
+      "summary": "Review web services, deploy history, and runtime logs.",
+      "logoUrl": "https://assets.example.test/connectors/render.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "railway",
+      "name": "Railway",
+      "summary": "Inspect project services, environments, and build logs.",
+      "logoUrl": "https://assets.example.test/connectors/railway.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "flyio",
+      "name": "Fly.io",
+      "summary": "Check machine states, regions, releases, and app metrics.",
+      "logoUrl": "https://assets.example.test/connectors/flyio.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "clickup",
+      "name": "ClickUp",
+      "summary": "Track spaces, lists, sprints, and task assignments.",
+      "logoUrl": "https://assets.example.test/connectors/clickup.svg",
+      "category": "Tasks"
+    },
+    {
+      "id": "monday",
+      "name": "Monday.com",
+      "summary": "Read work boards, status columns, and project updates.",
+      "logoUrl": "https://assets.example.test/connectors/monday.svg",
+      "category": "Tasks"
+    },
+    {
+      "id": "basecamp",
+      "name": "Basecamp",
+      "summary": "Browse project message boards, to-dos, and schedules.",
+      "logoUrl": "https://assets.example.test/connectors/basecamp.svg",
+      "category": "Tasks"
+    },
+    {
+      "id": "shortcut",
+      "name": "Shortcut",
+      "summary": "Track stories, epics, iterations, and release milestones.",
+      "logoUrl": "https://assets.example.test/connectors/shortcut.svg",
+      "category": "Issues"
+    },
+    {
+      "id": "height",
+      "name": "Height",
+      "summary": "Read lists, attributes, and collaborative task threads.",
+      "logoUrl": "https://assets.example.test/connectors/height.svg",
+      "category": "Tasks"
+    },
+    {
+      "id": "coda",
+      "name": "Coda",
+      "summary": "Query docs, tables, packs, and structured workspace pages.",
+      "logoUrl": "https://assets.example.test/connectors/coda.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "miro",
+      "name": "Miro",
+      "summary": "Browse whiteboard frames, sticky notes, and comments.",
+      "logoUrl": "https://assets.example.test/connectors/miro.svg",
+      "category": "Design"
+    },
+    {
+      "id": "loom",
+      "name": "Loom",
+      "summary": "Search recorded videos, transcripts, and folder shares.",
+      "logoUrl": "https://assets.example.test/connectors/loom.svg",
+      "category": "Video"
+    },
+    {
+      "id": "gong",
+      "name": "Gong",
+      "summary": "Review call transcripts, trackers, and deal summaries.",
+      "logoUrl": "https://assets.example.test/connectors/gong.svg",
+      "category": "Sales"
+    },
+    {
+      "id": "pipedrive",
+      "name": "Pipedrive",
+      "summary": "Inspect sales pipelines, contacts, activities, and notes.",
+      "category": "CRM"
+    },
+    {
+      "id": "close",
+      "name": "Close",
+      "summary": "Search leads, call logs, email threads, and opportunities.",
+      "logoUrl": "https://assets.example.test/connectors/close.svg",
+      "category": "CRM"
+    },
+    {
+      "id": "attio",
+      "name": "Attio",
+      "summary": "Query workspace objects, lists, notes, and relationships.",
+      "logoUrl": "https://assets.example.test/connectors/attio.svg",
+      "category": "CRM"
+    },
+    {
+      "id": "front",
+      "name": "Front",
+      "summary": "Read shared inbox conversations, tags, and assignments.",
+      "logoUrl": "https://assets.example.test/connectors/front.svg",
+      "category": "Support"
+    },
+    {
+      "id": "helpscout",
+      "name": "Help Scout",
+      "summary": "Inspect customer mailboxes, conversations, and docs.",
+      "logoUrl": "https://assets.example.test/connectors/helpscout.svg",
+      "category": "Support"
+    },
+    {
+      "id": "freshdesk",
+      "name": "Freshdesk",
+      "summary": "Review support tickets, contacts, and SLA timelines.",
+      "logoUrl": "https://assets.example.test/connectors/freshdesk.svg",
+      "category": "Support"
+    },
+    {
+      "id": "docusign",
+      "name": "DocuSign",
+      "summary": "Check envelope status, signers, and completed agreements.",
+      "logoUrl": "https://assets.example.test/connectors/docusign.svg",
+      "category": "Legal"
+    },
+    {
+      "id": "pandadoc",
+      "name": "PandaDoc",
+      "summary": "Review proposals, templates, and signature progress.",
+      "logoUrl": "https://assets.example.test/connectors/pandadoc.svg",
+      "category": "Legal"
+    },
+    {
+      "id": "quickbooks",
+      "name": "QuickBooks",
+      "summary": "Inspect invoices, expenses, customers, and ledgers.",
+      "logoUrl": "https://assets.example.test/connectors/quickbooks.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "xero",
+      "name": "Xero",
+      "summary": "Review accounting invoices, bank feeds, and contacts.",
+      "logoUrl": "https://assets.example.test/connectors/xero.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "brex",
+      "name": "Brex",
+      "summary": "Check card transactions, budgets, and expense memos.",
+      "logoUrl": "https://assets.example.test/connectors/brex.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "ramp",
+      "name": "Ramp",
+      "summary": "Review spend limits, receipts, vendors, and bills.",
+      "logoUrl": "https://assets.example.test/connectors/ramp.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "gusto",
+      "name": "Gusto",
+      "summary": "Inspect team directories, time off requests, and schedules.",
+      "logoUrl": "https://assets.example.test/connectors/gusto.svg",
+      "category": "HR"
+    },
+    {
+      "id": "rippling",
+      "name": "Rippling",
+      "summary": "Check employee directory entries, groups, and approvals.",
+      "logoUrl": "https://assets.example.test/connectors/rippling.svg",
+      "category": "HR"
+    },
+    {
+      "id": "greenhouse",
+      "name": "Greenhouse",
+      "summary": "Review open roles, candidate stages, and interview plans.",
+      "logoUrl": "https://assets.example.test/connectors/greenhouse.svg",
+      "category": "HR"
+    },
+    {
+      "id": "lever",
+      "name": "Lever",
+      "summary": "Inspect job postings, applicant pipelines, and feedback.",
+      "logoUrl": "https://assets.example.test/connectors/lever.svg"
+    },
+    {
+      "id": "ashby",
+      "name": "Ashby",
+      "summary": "Browse recruiting pipelines, scorecards, and schedules.",
+      "logoUrl": "https://assets.example.test/connectors/ashby.svg",
+      "category": "HR"
+    },
+    {
+      "id": "workday",
+      "name": "Workday",
+      "summary": "Look up organization charts, leave balances, and teams.",
+      "logoUrl": "https://assets.example.test/connectors/workday.svg",
+      "category": "HR"
+    },
+    {
+      "id": "okta",
+      "name": "Okta",
+      "summary": "Inspect directory groups, app assignments, and audit events.",
+      "logoUrl": "https://assets.example.test/connectors/okta.svg",
+      "category": "Security"
+    },
+    {
+      "id": "onepassword",
+      "name": "1Password",
+      "summary": "Check vault metadata, group access, and audit events.",
+      "logoUrl": "https://assets.example.test/connectors/onepassword.svg",
+      "category": "Security"
+    },
+    {
+      "id": "snyk",
+      "name": "Snyk",
+      "summary": "Review dependency vulnerabilities and license reports.",
+      "logoUrl": "https://assets.example.test/connectors/snyk.svg",
+      "category": "Security"
+    },
+    {
+      "id": "vanta",
+      "name": "Vanta",
+      "summary": "Inspect compliance controls, evidence checks, and tests.",
+      "logoUrl": "https://assets.example.test/connectors/vanta.svg",
+      "category": "Security"
+    },
+    {
+      "id": "drata",
+      "name": "Drata",
+      "summary": "Check security monitors, policies, and audit readiness.",
+      "logoUrl": "https://assets.example.test/connectors/drata.svg",
+      "category": "Security"
+    },
+    {
+      "id": "webflow",
+      "name": "Webflow",
+      "summary": "Browse CMS collections, items, and site publish status.",
+      "logoUrl": "https://assets.example.test/connectors/webflow.svg",
+      "category": "Web"
+    },
+    {
+      "id": "wordpress",
+      "name": "WordPress",
+      "summary": "Read posts, drafts, categories, and media library items.",
+      "logoUrl": "https://assets.example.test/connectors/wordpress.svg",
+      "category": "Web"
+    },
+    {
+      "id": "contentful",
+      "name": "Contentful",
+      "summary": "Query content entries, assets, and localized models.",
+      "logoUrl": "https://assets.example.test/connectors/contentful.svg",
+      "category": "Web"
+    },
+    {
+      "id": "sanity",
+      "name": "Sanity",
+      "summary": "Query structured content documents and dataset revisions.",
+      "logoUrl": "https://assets.example.test/connectors/sanity.svg",
+      "category": "Web"
+    },
+    {
+      "id": "ghost",
+      "name": "Ghost",
+      "summary": "Review newsletter posts, members, and publishing drafts.",
+      "logoUrl": "https://assets.example.test/connectors/ghost.svg",
+      "category": "Web"
+    },
+    {
+      "id": "substack",
+      "name": "Substack",
+      "summary": "Inspect published posts, drafts, and subscriber metrics.",
+      "logoUrl": "https://assets.example.test/connectors/substack.svg",
+      "category": "Web"
+    },
+    {
+      "id": "youtube",
+      "name": "YouTube",
+      "summary": "Check channel videos, playlists, comments, and stats.",
+      "logoUrl": "https://assets.example.test/connectors/youtube.svg",
+      "category": "Media"
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "summary": "Browse playlists, saved episodes, and library metadata.",
+      "logoUrl": "https://assets.example.test/connectors/spotify.svg",
+      "category": "Media"
+    },
+    {
+      "id": "reddit",
+      "name": "Reddit",
+      "summary": "Search subreddits, posts, threads, and saved items.",
+      "logoUrl": "https://assets.example.test/connectors/reddit.svg",
+      "category": "Social"
+    },
+    {
+      "id": "linkedin",
+      "name": "LinkedIn",
+      "summary": "Review company page updates, posts, and engagement.",
+      "logoUrl": "https://assets.example.test/connectors/linkedin.svg",
+      "category": "Social"
+    },
+    {
+      "id": "bluesky",
+      "name": "Bluesky",
+      "summary": "Read feeds, threads, lists, and profile timelines.",
+      "logoUrl": "https://assets.example.test/connectors/bluesky.svg",
+      "category": "Social"
+    },
+    {
+      "id": "typeform",
+      "name": "Typeform",
+      "summary": "Inspect forms, response counts, and survey answers.",
+      "logoUrl": "https://assets.example.test/connectors/typeform.svg",
+      "category": "Forms"
+    },
+    {
+      "id": "tally",
+      "name": "Tally",
+      "summary": "Read form definitions, submissions, and field summaries.",
+      "logoUrl": "https://assets.example.test/connectors/tally.svg",
+      "category": "Forms"
+    },
+    {
+      "id": "surveymonkey",
+      "name": "SurveyMonkey",
+      "summary": "Review active surveys, collectors, and response trends.",
+      "logoUrl": "https://assets.example.test/connectors/surveymonkey.svg",
+      "category": "Forms"
+    },
+    {
+      "id": "zapier",
+      "name": "Zapier",
+      "summary": "Inspect workflow triggers, runs, and task history.",
+      "logoUrl": "https://assets.example.test/connectors/zapier.svg",
+      "category": "Automation"
+    },
+    {
+      "id": "make",
+      "name": "Make",
+      "summary": "Review scenario schedules, modules, and execution logs.",
+      "logoUrl": "https://assets.example.test/connectors/make.svg",
+      "category": "Automation"
+    },
+    {
+      "id": "n8n",
+      "name": "n8n",
+      "summary": "Check workflow definitions, active triggers, and runs.",
+      "logoUrl": "https://assets.example.test/connectors/n8n.svg",
+      "category": "Automation"
+    },
+    {
+      "id": "retool",
+      "name": "Retool",
+      "summary": "Browse internal tools, queries, and release versions.",
+      "logoUrl": "https://assets.example.test/connectors/retool.svg",
+      "category": "Internal"
+    },
+    {
+      "id": "metabase",
+      "name": "Metabase",
+      "summary": "Query saved questions, collections, and dashboards.",
+      "logoUrl": "https://assets.example.test/connectors/metabase.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "looker",
+      "name": "Looker",
+      "summary": "Read looks, dashboards, explores, and scheduled reports.",
+      "logoUrl": "https://assets.example.test/connectors/looker.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "tableau",
+      "name": "Tableau",
+      "summary": "Browse workbooks, views, data sources, and extracts.",
+      "logoUrl": "https://assets.example.test/connectors/tableau.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "hex",
+      "name": "Hex",
+      "summary": "Inspect notebook projects, published apps, and schedules.",
+      "logoUrl": "https://assets.example.test/connectors/hex.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "dbt",
+      "name": "dbt Cloud",
+      "summary": "Check model runs, test statuses, and documentation nodes.",
+      "logoUrl": "https://assets.example.test/connectors/dbt.svg",
+      "category": "Data"
+    },
+    {
+      "id": "fivetran",
+      "name": "Fivetran",
+      "summary": "Inspect sync connectors, schema changes, and run logs.",
+      "logoUrl": "https://assets.example.test/connectors/fivetran.svg",
+      "category": "Data"
+    },
+    {
+      "id": "airbyte",
+      "name": "Airbyte",
+      "summary": "Review sync jobs, source catalogs, and stream status.",
+      "logoUrl": "https://assets.example.test/connectors/airbyte.svg",
+      "category": "Data"
+    },
+    {
+      "id": "kafka",
+      "name": "Kafka",
+      "summary": "Inspect topic metadata, partitions, and consumer lag.",
+      "logoUrl": "https://assets.example.test/connectors/kafka.svg",
+      "category": "Data"
+    },
+    {
+      "id": "redis",
+      "name": "Redis",
+      "summary": "Check keyspace metrics, slow logs, and cluster health.",
+      "logoUrl": "https://assets.example.test/connectors/redis.svg",
+      "category": "Data"
+    },
+    {
+      "id": "mongodb",
+      "name": "MongoDB",
+      "summary": "Query collections, indexes, and aggregation pipelines.",
+      "logoUrl": "https://assets.example.test/connectors/mongodb.svg",
+      "category": "Data"
+    },
+    {
+      "id": "elasticsearch",
+      "name": "Elasticsearch",
+      "summary": "Search indices, mappings, and cluster health status.",
+      "logoUrl": "https://assets.example.test/connectors/elasticsearch.svg",
+      "category": "Data"
+    },
+    {
+      "id": "algolia",
+      "name": "Algolia",
+      "summary": "Inspect search indices, synonyms, rules, and analytics.",
+      "logoUrl": "https://assets.example.test/connectors/algolia.svg",
+      "category": "Search"
+    },
+    {
+      "id": "pinecone",
+      "name": "Pinecone",
+      "summary": "Check vector index stats, namespaces, and metadata.",
+      "logoUrl": "https://assets.example.test/connectors/pinecone.svg",
+      "category": "Search"
+    },
+    {
+      "id": "huggingface",
+      "name": "Hugging Face",
+      "summary": "Browse model cards, datasets, spaces, and discussions.",
+      "logoUrl": "https://assets.example.test/connectors/huggingface.svg",
+      "category": "AI"
+    },
+    {
+      "id": "weightsbiases",
+      "name": "Weights & Biases",
+      "summary": "Inspect training runs, sweeps, artifacts, and metrics.",
+      "logoUrl": "https://assets.example.test/connectors/weightsbiases.svg",
+      "category": "AI"
+    },
+    {
+      "id": "langsmith",
+      "name": "LangSmith",
+      "summary": "Review trace runs, datasets, and evaluation scores.",
+      "logoUrl": "https://assets.example.test/connectors/langsmith.svg",
+      "category": "AI"
+    },
+    {
+      "id": "aws",
+      "name": "AWS",
+      "summary": "Inspect cloud accounts, buckets, alarms, and deployments.",
+      "logoUrl": "https://assets.example.test/connectors/aws.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "gcp",
+      "name": "Google Cloud",
+      "summary": "Check projects, services, buckets, and runtime logs.",
+      "logoUrl": "https://assets.example.test/connectors/gcp.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "azure",
+      "name": "Azure",
+      "summary": "Browse resource groups, deployments, and monitor alerts.",
+      "logoUrl": "https://assets.example.test/connectors/azure.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "caferoster",
+      "name": "Café Roster",
+      "summary": "Coordinate shift rosters, store coverage, and daily notes.",
+      "logoUrl": "https://assets.example.test/connectors/caferoster.svg",
+      "category": "Scheduling"
+    },
+    {
+      "id": "resumevault",
+      "name": "Résumé Vault",
+      "summary": "Organize candidate profiles, portfolios, and review notes.",
+      "logoUrl": "https://assets.example.test/connectors/resumevault.svg",
+      "category": "HR"
+    },
+    {
+      "id": "workspace-tool-01",
+      "name": "Workspace Tool 01",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 01.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-01.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "workspace-tool-02",
+      "name": "Workspace Tool 02",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 02.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-02.svg",
+      "category": "Support"
+    },
+    {
+      "id": "workspace-tool-03",
+      "name": "Workspace Tool 03",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 03.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-03.svg",
+      "category": "Design"
+    },
+    {
+      "id": "workspace-tool-04",
+      "name": "Workspace Tool 04",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 04.",
+      "category": "Tasks"
+    },
+    {
+      "id": "workspace-tool-05",
+      "name": "Workspace Tool 05",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 05.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-05.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "workspace-tool-06",
+      "name": "Workspace Tool 06",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 06.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-06.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "workspace-tool-07",
+      "name": "Workspace Tool 07",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 07.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-07.svg",
+      "category": "Data"
+    },
+    {
+      "id": "workspace-tool-08",
+      "name": "Workspace Tool 08",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 08.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-08.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "jira",
+      "name": "Jira",
+      "summary": "Track software issues, sprints, boards, and release backlogs.",
+      "logoUrl": "https://assets.example.test/connectors/jira.svg",
+      "category": "Issues"
+    },
+    {
+      "id": "workspace-tool-09",
+      "name": "Workspace Tool 09",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 09.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-09.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "workspace-tool-10",
+      "name": "Workspace Tool 10",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 10.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-10.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "workspace-tool-11",
+      "name": "Workspace Tool 11",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 11.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-11.svg",
+      "category": "Support"
+    },
+    {
+      "id": "workspace-tool-12",
+      "name": "Workspace Tool 12",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 12.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-12.svg",
+      "category": "Design"
+    },
+    {
+      "id": "workspace-tool-13",
+      "name": "Workspace Tool 13",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 13.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-13.svg"
+    },
+    {
+      "id": "workspace-tool-14",
+      "name": "Workspace Tool 14",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 14.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-14.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "workspace-tool-15",
+      "name": "Workspace Tool 15",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 15.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-15.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "workspace-tool-16",
+      "name": "Workspace Tool 16",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 16.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-16.svg",
+      "category": "Data"
+    },
+    {
+      "id": "workspace-tool-17",
+      "name": "Workspace Tool 17",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 17.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-17.svg",
+      "category": "Communication"
+    },
+    {
+      "id": "workspace-tool-18",
+      "name": "Workspace Tool 18",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 18.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-18.svg",
+      "category": "Operations"
+    },
+    {
+      "id": "workspace-tool-19",
+      "name": "Workspace Tool 19",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 19.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-19.svg",
+      "category": "Finance"
+    },
+    {
+      "id": "workspace-tool-20",
+      "name": "Workspace Tool 20",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 20.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-20.svg",
+      "category": "Analytics"
+    },
+    {
+      "id": "workspace-tool-21",
+      "name": "Workspace Tool 21",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 21.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-21.svg",
+      "category": "Support"
+    },
+    {
+      "id": "workspace-tool-22",
+      "name": "Workspace Tool 22",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 22.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-22.svg",
+      "category": "Design"
+    },
+    {
+      "id": "workspace-tool-23",
+      "name": "Workspace Tool 23",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 23.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-23.svg",
+      "category": "Tasks"
+    },
+    {
+      "id": "workspace-tool-24",
+      "name": "Workspace Tool 24",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 24.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-24.svg",
+      "category": "Docs"
+    },
+    {
+      "id": "workspace-tool-25",
+      "name": "Workspace Tool 25",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 25.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-25.svg",
+      "category": "Cloud"
+    },
+    {
+      "id": "workspace-tool-26",
+      "name": "Workspace Tool 26",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 26.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-26.svg",
+      "category": "Data"
+    },
+    {
+      "id": "workspace-tool-27",
+      "name": "Workspace Tool 27",
+      "summary": "Inspect records, run status checks, and organize items in Workspace Tool 27.",
+      "logoUrl": "https://assets.example.test/connectors/workspace-tool-27.svg",
+      "category": "Communication"
+    }
+  ]
+}

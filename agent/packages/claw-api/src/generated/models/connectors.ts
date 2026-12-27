@@ -192,6 +192,54 @@ export const ConnectorAddAccountPolicy = {
 export type ConnectorAddAccountPolicy = typeof ConnectorAddAccountPolicy[keyof typeof ConnectorAddAccountPolicy];
 
 /**
+ * One app available from the provider catalog, without local accounts, request state, or key metadata.
+ * @export
+ * @interface ConnectorApp
+ */
+export interface ConnectorApp {
+    /**
+     * Stable connector slug matching the overview, such as "googlecalendar".
+     * @type {string}
+     * @memberof ConnectorApp
+     */
+    id: string;
+    /**
+     * Display name for the app, such as "Google Calendar".
+     * @type {string}
+     * @memberof ConnectorApp
+     */
+    name: string;
+    /**
+     * Description of what the app does; the page clamps long summaries.
+     * @type {string}
+     * @memberof ConnectorApp
+     */
+    summary: string;
+    /**
+     * Optional app icon URL.
+     * @type {string}
+     * @memberof ConnectorApp
+     */
+    logoUrl?: string;
+    /**
+     * Optional category label, such as "Calendar".
+     * @type {string}
+     * @memberof ConnectorApp
+     */
+    category?: string;
+}
+
+/**
+ * Whether a first account may be connected on this computer's plan. plan_required when PlanRules refuses UseConnectors.
+ * @export
+ */
+export const ConnectorConnectPolicy = {
+    Allowed: 'allowed',
+    PlanRequired: 'plan_required'
+} as const;
+export type ConnectorConnectPolicy = typeof ConnectorConnectPolicy[keyof typeof ConnectorConnectPolicy];
+
+/**
  * The single open connect or reconnect request waiting on the person. Never carries a consent link or provider account id.
  * @export
  * @interface ConnectorConnectRequest
@@ -385,6 +433,32 @@ export const ConnectorRequestStatus = {
     ConfirmIdentity: 'confirm_identity'
 } as const;
 export type ConnectorRequestStatus = typeof ConnectorRequestStatus[keyof typeof ConnectorRequestStatus];
+
+/**
+ * Full list of apps that can be connected from the provider catalog, separate from the overview so periodic background polls stay small.
+ * @export
+ * @interface ConnectorsCatalog
+ */
+export interface ConnectorsCatalog {
+    /**
+     *
+     * @type {ConnectorsSetupState}
+     * @memberof ConnectorsCatalog
+     */
+    setup: ConnectorsSetupState;
+    /**
+     *
+     * @type {ConnectorConnectPolicy}
+     * @memberof ConnectorsCatalog
+     */
+    connect: ConnectorConnectPolicy;
+    /**
+     * Every app the provider offers with managed sign-in: featured apps first in FEATURED_CONNECTORS order, then the rest in the provider's order, with no duplicates.
+     * @type {Array<ConnectorApp>}
+     * @memberof ConnectorsCatalog
+     */
+    apps: Array<ConnectorApp>;
+}
 
 /**
  * Where the active provider project key comes from. page: saved from the Connectors page. environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.

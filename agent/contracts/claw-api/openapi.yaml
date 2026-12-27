@@ -122,6 +122,8 @@ paths:
     $ref: ./paths/plan.yaml#/savings
   /api/v1/connectors:
     $ref: ./paths/connectors.yaml#/overview
+  /api/v1/connectors/catalog:
+    $ref: ./paths/connectors.yaml#/catalog
   /api/v1/connectors/setup:
     $ref: ./paths/connectors.yaml#/setup
   /api/v1/connectors/requests:
@@ -432,6 +434,8 @@ components:
       $ref: ./schemas/connectors.yaml#/ConnectorAccountStatus
     ConnectorAddAccountPolicy:
       $ref: ./schemas/connectors.yaml#/ConnectorAddAccountPolicy
+    ConnectorConnectPolicy:
+      $ref: ./schemas/connectors.yaml#/ConnectorConnectPolicy
     ConnectorRequestStatus:
       $ref: ./schemas/connectors.yaml#/ConnectorRequestStatus
     ConnectorRequestPauseReason:
@@ -448,6 +452,10 @@ components:
       $ref: ./schemas/connectors.yaml#/ConnectorAccount
     Connector:
       $ref: ./schemas/connectors.yaml#/Connector
+    ConnectorApp:
+      $ref: ./schemas/connectors.yaml#/ConnectorApp
+    ConnectorsCatalog:
+      $ref: ./schemas/connectors.yaml#/ConnectorsCatalog
     ConnectorConnectRequest:
       $ref: ./schemas/connectors.yaml#/ConnectorConnectRequest
     ConnectorEndedRequest:

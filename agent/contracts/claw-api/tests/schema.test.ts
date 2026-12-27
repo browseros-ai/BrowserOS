@@ -486,6 +486,7 @@ describe('plan API schema', () => {
 describe('connectors API schema', () => {
   const operations = [
     ['/api/v1/connectors', 'overview', 'get', 'getConnectors'],
+    ['/api/v1/connectors/catalog', 'catalog', 'get', 'getConnectorsCatalog'],
     ['/api/v1/connectors/setup', 'setup', 'put', 'saveConnectorsSetup'],
     ['/api/v1/connectors/setup', 'setup', 'delete', 'removeConnectorsSetup'],
     [
@@ -526,7 +527,7 @@ describe('connectors API schema', () => {
     ],
   ] as const
 
-  test('registers all nine connector routes with their operations and setup conflicts', () => {
+  test('registers all ten connector routes with their operations and setup conflicts', () => {
     const openapi = yaml('openapi.yaml') as {
       paths: Record<string, unknown>
       components: {
@@ -546,7 +547,7 @@ describe('connectors API schema', () => {
       >
     >
 
-    expect(operations).toHaveLength(9)
+    expect(operations).toHaveLength(10)
     for (const [route, pathKey, method, operationId] of operations) {
       expect(openapi.paths[route]).toEqual({
         $ref: `./paths/connectors.yaml#/${pathKey}`,
@@ -609,6 +610,10 @@ describe('connectors API schema', () => {
       'limit_reached',
       'plan_required',
     ])
+    expect(schemas.ConnectorConnectPolicy?.enum).toEqual([
+      'allowed',
+      'plan_required',
+    ])
     expect(schemas.ConnectorRequestStatus?.enum).toEqual([
       'asked',
       'authorizing',
@@ -647,6 +652,26 @@ describe('connectors API schema', () => {
       'connectors',
       'request',
       'ended',
+    ])
+    expect(schemas.ConnectorsCatalog?.required).toEqual([
+      'setup',
+      'connect',
+      'apps',
+    ])
+    expect(schemas.ConnectorsCatalog?.additionalProperties).toBe(false)
+    expect(Object.keys(schemas.ConnectorsCatalog?.properties ?? {})).toEqual([
+      'setup',
+      'connect',
+      'apps',
+    ])
+    expect(schemas.ConnectorApp?.required).toEqual(['id', 'name', 'summary'])
+    expect(schemas.ConnectorApp?.additionalProperties).toBe(false)
+    expect(Object.keys(schemas.ConnectorApp?.properties ?? {})).toEqual([
+      'id',
+      'name',
+      'summary',
+      'logoUrl',
+      'category',
     ])
     expect(schemas.ConnectorAccount?.required).toEqual([
       'id',

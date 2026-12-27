@@ -2,6 +2,7 @@ import { describe, expect, it, mock } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  type ConnectorsCatalog,
   type ConnectorsOverview,
   Harness,
   type Plan,
@@ -779,6 +780,55 @@ describe('ClawApiClient', () => {
       {
         url: `${baseUrl}/api/v1/connectors?query=gmail`,
         cacheControl: 'max-age=30',
+      },
+    ])
+  })
+
+  it('reads the full connectors catalog and maps refresh options to Cache-Control headers', async () => {
+    const catalogFixture = loadFixture<ConnectorsCatalog>(
+      'connectors-catalog-ready.json',
+    )
+    const seen: Array<{
+      method: string
+      url: string
+      cacheControl: string | null
+    }> = []
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        seen.push({
+          method: request.method,
+          url: request.url,
+          cacheControl: request.headers.get('cache-control'),
+        })
+        return Response.json(catalogFixture)
+      },
+    })
+
+    await expect(client.getConnectorsCatalog()).resolves.toEqual(catalogFixture)
+    await expect(
+      client.getConnectorsCatalog({ refresh: 'foreground' }),
+    ).resolves.toEqual(catalogFixture)
+    await expect(
+      client.getConnectorsCatalog({ refresh: 'retry' }),
+    ).resolves.toEqual(catalogFixture)
+
+    expect(seen).toEqual([
+      {
+        method: 'GET',
+        url: `${baseUrl}/api/v1/connectors/catalog`,
+        cacheControl: null,
+      },
+      {
+        method: 'GET',
+        url: `${baseUrl}/api/v1/connectors/catalog`,
+        cacheControl: 'max-age=21600',
+      },
+      {
+        method: 'GET',
+        url: `${baseUrl}/api/v1/connectors/catalog`,
+        cacheControl: 'no-cache',
       },
     ])
   })
