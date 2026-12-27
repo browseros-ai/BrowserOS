@@ -3,14 +3,15 @@
 mod navigation_publications;
 mod opened_tabs;
 
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use browseros_core::TabId;
+use browseros_core::{TabId, TargetId};
 use navigation_publications::NavigationPublications;
 pub(crate) use opened_tabs::OpenedTabs;
 
 use crate::DownloadFacts;
-use crate::events::{RunDownloads, RunEvents};
+use crate::events::{EventFence, RunDownloads, RunEvents};
 use crate::locator_handler::LocatorHandlers;
 use crate::object_group::ObjectGroup;
 use crate::page::{FrameRoutes, InitScripts};
@@ -30,6 +31,9 @@ pub struct RunState {
     pub(crate) events: RunEvents,
     pub(crate) navigation_publications: NavigationPublications,
     pub(crate) frames: FrameRoutes,
+    /// The last fence a best-effort frame read missed on each tab. Scoped to
+    /// this run so a slow page cannot shorten another script's first read.
+    pub(crate) stalled_frames: Mutex<HashMap<TargetId, EventFence>>,
     /// Returned tags and chooser inputs retained until the script and all its handles end.
     pub(crate) objects: ObjectGroup,
     /// The run's init scripts. Dropping them starts removing each from the tab it was added to,

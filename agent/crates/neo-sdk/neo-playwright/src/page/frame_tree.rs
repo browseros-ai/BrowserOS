@@ -15,6 +15,7 @@
 //! ```
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use browseros_core::{
@@ -22,7 +23,7 @@ use browseros_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time;
+use tokio::time::{self, Instant};
 use ts_rs::TS;
 
 use crate::events::EventScope;
@@ -298,12 +299,19 @@ pub(crate) async fn frames(
 ) -> Result<PageFrames, PlaywrightError> {
     let read = async {
         let target = scope.admit_target(pw.browser(), input.page.tab()).await?;
-        let fence = pw.event_fence();
-        // Bounded inside: a watcher that cannot catch up answers with what its list holds.
-        let _caught_up = pw
-            .synchronize_events(fence, &EventScope::Tabs(vec![target.clone()]))
-            .await;
-        let list = pw.event_hub().tab_frames(&target);
+        let caught_up = synchronize_frames(pw, scope, &target).await;
+        if scope
+            .deadline()
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return Err(scope.timed_out(ErrorCode::WaitTimeout));
+        }
+        // Even a previously whole tree can be missing a queued commit. Keep
+        // the prelude's retry signal and never populate frame routes here.
+        let mut list = pw.event_hub().tab_frames(&target);
+        if let Some(list) = &mut list {
+            list.whole &= caught_up;
+        }
         let (answer, own_tree) = answer(scope, &target, list);
         if answer.incomplete.is_some() || answer.frames.is_none() {
             pw.reseed_frames(target, own_tree);
@@ -314,6 +322,40 @@ pub(crate) async fn frames(
         Ok(result) => result,
         Err(_expired) => Err(scope.timed_out(ErrorCode::WaitTimeout)),
     }
+}
+
+/// Leave at least half the remaining budget for the cached answer. The cap
+/// covers a full seed read even for the working tab's otherwise unbounded
+/// startup read. Only frame enumeration gives up early, never an event wait.
+async fn synchronize_frames(pw: &Playwright, scope: &OpScope<'_>, target: &TargetId) -> bool {
+    const MAX_SYNC: Duration = Duration::from_millis(500);
+    let tabs = EventScope::Tabs(vec![target.clone()]);
+    let stalled = || {
+        scope
+            .run_state()
+            .stalled_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    if let Some(previous) = stalled().get(target)
+        && !pw.events_handled_through(*previous, &tabs)
+    {
+        return false;
+    }
+    let fence = pw.event_fence();
+    let budget = scope.deadline().map_or(MAX_SYNC, |end| {
+        MAX_SYNC.min(end.saturating_duration_since(Instant::now()) / 2)
+    });
+    let caught_up = matches!(
+        time::timeout(budget, pw.synchronize_events(fence, &tabs)).await,
+        Ok(true)
+    );
+    if caught_up {
+        stalled().remove(target);
+    } else {
+        stalled().insert(target.clone(), fence);
+    }
+    caught_up
 }
 
 /// `page.frames()`'s answer from `tab`'s list, and whether the tab's own tree should be read

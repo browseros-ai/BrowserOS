@@ -615,6 +615,139 @@ mod tests {
         Ok(())
     }
 
+    struct SlowAttach;
+    impl TabScript for SlowAttach {
+        fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
+            ProbeAnswer::unexpected()
+        }
+
+        fn delay(&self, method: &str, _params: &Value) -> Duration {
+            if method == "Target.attachToTarget" {
+                Duration::from_secs(10)
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_observer_attach_does_not_block_other_tabs() -> TestResult {
+        let tab = ScriptedTab::new(SlowAttach);
+        let run = ScriptedRun::over(&tab).await?;
+        let pw = &run.playwright;
+        for _ in 0..3 {
+            time::sleep(Duration::from_millis(300)).await;
+            tab.emit(
+                "Target.targetCreated",
+                json!({ "targetInfo": {
+                    "type": "page", "targetId": "other", "url": "https://other.test/"
+                }}),
+            );
+            assert!(
+                pw.synchronize_events(pw.event_fence(), &EventScope::Every)
+                    .await,
+                "the watcher should consume events before the attach reply"
+            );
+        }
+        assert_eq!(
+            tab.sent("Target.attachToTarget"),
+            1,
+            "ticks must share the in-flight attach"
+        );
+        assert_eq!(
+            tab.slowed_in_flight(),
+            1,
+            "the browser still owes the reply"
+        );
+        time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            tab.sent("Target.setAutoAttach"),
+            1,
+            "the released session observes workers once"
+        );
+        Ok(())
+    }
+
+    struct SlowDiscovery;
+    impl TabScript for SlowDiscovery {
+        fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
+            ProbeAnswer::unexpected()
+        }
+
+        fn delay(&self, method: &str, _params: &Value) -> Duration {
+            if method == "Target.getTargets" {
+                Duration::from_secs(4)
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
+
+    /// Stall discovery independently of attach. An event after the watcher
+    /// subscribed keeps this tab's fence ahead of the log until it recovers.
+    #[tokio::test(start_paused = true)]
+    async fn page_frames_leaves_time_for_fallback_and_recovers() -> TestResult {
+        let tab = ScriptedTab::new(SlowDiscovery);
+        let run = ScriptedRun::over(&tab).await?;
+        time::sleep(Duration::from_millis(10)).await;
+        tab.emit(
+            "Target.targetInfoChanged",
+            json!({"targetInfo":{
+                "type":"page","targetId":SCRIPTED_MAIN,"url":"https://a.test/"
+            }}),
+        );
+        let pw = &run.playwright;
+        let op = Op::from_name("page.frames").ok_or("page.frames is an op")?;
+        let frames = || {
+            pw.invoke(
+                &run.env,
+                op,
+                json!({"call":{"timeoutMs":1000},"page":run.page}),
+            )
+        };
+        let start = time::Instant::now();
+        assert_eq!(
+            frames().await?,
+            json!({}),
+            "an unknown tree preserves the prelude cache"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "reserve time for fallback"
+        );
+        assert!(
+            run.env
+                .calls()
+                .contains(&test_env::EnvCall::FramesIncomplete)
+        );
+        let retry = time::Instant::now();
+        assert_eq!(frames().await?, json!({}));
+        assert_eq!(
+            retry.elapsed(),
+            Duration::ZERO,
+            "no second wait for the stalled fence"
+        );
+        time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            frames().await?.pointer("/frames/0/id"),
+            Some(&json!(SCRIPTED_MAIN))
+        );
+        let missing = pw
+            .invoke(
+                &run.env,
+                op,
+                json!({"call":{},"page":{"$neo":"page","tab":404}}),
+            )
+            .await;
+        assert!(missing.is_err(), "a closed tab fails admission");
+        run.env.abort("cancelled");
+        assert!(
+            frames().await.is_err(),
+            "a cancelled read cannot use the cache"
+        );
+        Ok(())
+    }
+
     /// `page.frames` answers from the watcher's list and sends the tab nothing of its own: no
     /// attach and no tree read, so a tab whose renderer is busy answers as fast as a healthy one.
     #[tokio::test]
