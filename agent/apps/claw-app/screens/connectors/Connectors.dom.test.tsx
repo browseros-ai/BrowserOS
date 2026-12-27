@@ -1334,6 +1334,35 @@ describe('every app there is', () => {
     await settle(SPOKEN)
     expect(queries).toContain('jira')
   })
+
+  it('tests that a warm catalog transitioning to an unreachable refresh keeps overview apps and search working', async () => {
+    await mountAll('connectors-accounts')
+    expect(heading()).toBe('More apps · 148')
+    await act(async () => root.render(null))
+
+    client.setQueryData(
+      ['api', 'connectors-catalog'],
+      fixture('connectors-catalog-ready'),
+      { updatedAt: Date.now() - 660_000 },
+    )
+    catalog = async () => fixture('connectors-catalog-unreachable')
+    await open()
+    expect(catalogReads).toHaveLength(2)
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await type(box(), 'slack')
+    await settle(SPOKEN)
+    expect(queries).toContain('slack')
+    await act(async () => root.render(null))
+
+    catalog = async () => fixture('connectors-catalog-ready')
+    await open()
+    expect(catalogReads).toHaveLength(3)
+    expect(heading()).toBe('More apps · 148')
+  })
 })
 
 describe('keyboard', () => {

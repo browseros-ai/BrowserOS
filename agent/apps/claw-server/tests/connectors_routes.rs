@@ -3713,3 +3713,511 @@ async fn catalog_preserves_last_ready_snapshot_during_account_outage_and_recover
 
     Ok(())
 }
+
+#[tokio::test]
+async fn catalog_warm_refresh_failure_keeps_overview_ready_and_search_working() -> anyhow::Result<()>
+{
+    let view_cc = |router: Router, cc: &'static str| async move {
+        let reply = send(
+            &router,
+            "GET",
+            "/api/v1/connectors",
+            &[("origin", COCKPIT_ORIGIN), ("cache-control", cc)],
+            None,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        Ok::<ConnectorsOverview, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+    };
+    let list_cc = |router: Router, cc: &'static str| async move {
+        let reply = send(
+            &router,
+            "GET",
+            "/api/v1/connectors/catalog",
+            &[("origin", COCKPIT_ORIGIN), ("cache-control", cc)],
+            None,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        Ok::<ConnectorsCatalog, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+    };
+
+    // 1. Concurrent warm six-hour refresh failure (repeated 6 rounds): catalog reports
+    //    Unreachable with the last-ready snapshot and cooldown while overview stays Ready
+    //    with featured apps and working ?query= search.
+    for round in 0..6usize {
+        let s = synthetic_server(
+            RULES,
+            fast_waits(),
+            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+        )
+        .await?;
+        s.seed_account(
+            "gmail",
+            "work",
+            Some("work@example.test"),
+            true,
+            ProviderAccountStatus::Active,
+            Access::Read,
+            false,
+        )
+        .await?;
+
+        let (warm_ov, warm_cat) = tokio::join!(
+            view_cc(s.router.clone(), "max-age=30"),
+            list_cc(s.router.clone(), "max-age=21600")
+        );
+        let (warm_ov, warm_cat) = (warm_ov?, warm_cat?);
+        assert_eq!(warm_ov.setup, ConnectorsSetupState::Ready, "round {round}");
+        assert_eq!(warm_cat.setup, ConnectorsSetupState::Ready, "round {round}");
+        assert_eq!(warm_cat.apps.len(), 3, "round {round}");
+
+        advance_clock(Duration::from_secs(6 * 3600 + 1)).await;
+        s.synthetic.clear_requests();
+        s.synthetic
+            .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+
+        let (ov, cat) = tokio::join!(
+            view_cc(s.router.clone(), "max-age=30"),
+            list_cc(s.router.clone(), "max-age=21600")
+        );
+        let (ov, cat) = (ov?, cat?);
+        assert_eq!(
+            cat.setup,
+            ConnectorsSetupState::Unreachable,
+            "round {round}"
+        );
+        assert_eq!(cat.apps.len(), 3, "round {round}");
+        assert_eq!(
+            ov.setup,
+            ConnectorsSetupState::Ready,
+            "warm catalog refresh failure must not take healthy overview down (round {round})"
+        );
+        assert_eq!(
+            ov.connectors
+                .iter()
+                .filter(|c| !c.accounts.is_empty())
+                .count(),
+            1,
+            "round {round}"
+        );
+        assert_eq!(
+            ov.connectors
+                .iter()
+                .filter(|c| c.accounts.is_empty())
+                .count(),
+            2,
+            "featured fallback apps must remain populated (round {round})"
+        );
+        assert_eq!(count_catalog_requests(&s.synthetic), 1, "round {round}");
+
+        // Sequential reads inside cooldown keep overview Ready and honor catalog cooldown.
+        s.synthetic.clear_requests();
+        let seq_ov = view_cc(s.router.clone(), "max-age=30").await?;
+        assert_eq!(seq_ov.setup, ConnectorsSetupState::Ready, "round {round}");
+        assert_eq!(
+            seq_ov
+                .connectors
+                .iter()
+                .filter(|c| c.accounts.is_empty())
+                .count(),
+            2,
+            "round {round}"
+        );
+        let idle_ov = s.get_overview(None).await?;
+        assert_eq!(idle_ov.setup, ConnectorsSetupState::Ready, "round {round}");
+        let cooldown_cat = list_cc(s.router.clone(), "max-age=21600").await?;
+        assert_eq!(
+            cooldown_cat.setup,
+            ConnectorsSetupState::Unreachable,
+            "round {round}"
+        );
+        assert_eq!(cooldown_cat.apps.len(), 3, "round {round}");
+        assert_eq!(count_catalog_requests(&s.synthetic), 0, "round {round}");
+
+        // Search works immediately once searchable, without falsely clearing full-catalog cooldown.
+        s.synthetic.set_persistent_catalog_error(None);
+        let search = s.get_overview(Some("slack")).await?;
+        assert_eq!(search.setup, ConnectorsSetupState::Ready, "round {round}");
+        assert_eq!(search.connectors.len(), 1, "round {round}");
+        assert_eq!(search.connectors[0].id, "slack", "round {round}");
+
+        s.synthetic.clear_requests();
+        let still_cooling = list_cc(s.router.clone(), "max-age=21600").await?;
+        assert_eq!(
+            still_cooling.setup,
+            ConnectorsSetupState::Unreachable,
+            "targeted query must not clear full-catalog refresh failure (round {round})"
+        );
+        assert_eq!(count_catalog_requests(&s.synthetic), 0, "round {round}");
+
+        // Recovery works via both post-cooldown foreground refresh and immediate manual retry.
+        if round.is_multiple_of(2) {
+            advance_clock(Duration::from_secs(65)).await;
+            let idle_after_cooldown = send(
+                &s.router,
+                "GET",
+                "/api/v1/connectors/catalog",
+                &[("origin", COCKPIT_ORIGIN)],
+                None,
+            )
+            .await?;
+            let idle_cat: ConnectorsCatalog = serde_json::from_slice(&idle_after_cooldown.bytes)?;
+            assert_eq!(
+                idle_cat.setup,
+                ConnectorsSetupState::Unreachable,
+                "round {round}"
+            );
+            assert_eq!(count_catalog_requests(&s.synthetic), 0, "round {round}");
+
+            let recovered = list_cc(s.router.clone(), "max-age=21600").await?;
+            assert_eq!(
+                recovered.setup,
+                ConnectorsSetupState::Ready,
+                "round {round}"
+            );
+            assert_eq!(recovered.apps.len(), 3, "round {round}");
+            assert_eq!(count_catalog_requests(&s.synthetic), 1, "round {round}");
+        } else {
+            let recovered = list_cc(s.router.clone(), "no-cache").await?;
+            assert_eq!(
+                recovered.setup,
+                ConnectorsSetupState::Ready,
+                "round {round}"
+            );
+            assert_eq!(recovered.apps.len(), 3, "round {round}");
+            assert_eq!(count_catalog_requests(&s.synthetic), 1, "round {round}");
+        }
+    }
+
+    // 2. Sequential warm refresh failure followed by overview read and direct search.
+    let seq = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    seq.seed_account(
+        "gmail",
+        "work",
+        Some("work@example.test"),
+        true,
+        ProviderAccountStatus::Active,
+        Access::Read,
+        false,
+    )
+    .await?;
+    assert_eq!(
+        view_cc(seq.router.clone(), "max-age=30").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+    advance_clock(Duration::from_secs(6 * 3600 + 1)).await;
+    assert_eq!(
+        view_cc(seq.router.clone(), "max-age=30").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+    seq.synthetic
+        .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+    let failed_cat = list_cc(seq.router.clone(), "max-age=21600").await?;
+    assert_eq!(failed_cat.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(failed_cat.apps.len(), 3);
+    seq.synthetic.set_persistent_catalog_error(None);
+    let after_ov = view_cc(seq.router.clone(), "max-age=30").await?;
+    assert_eq!(after_ov.setup, ConnectorsSetupState::Ready);
+    assert_eq!(
+        after_ov
+            .connectors
+            .iter()
+            .filter(|c| c.accounts.is_empty())
+            .count(),
+        2
+    );
+    let after_search = seq.get_overview(Some("slack")).await?;
+    assert_eq!(after_search.setup, ConnectorsSetupState::Ready);
+    assert_eq!(after_search.connectors.len(), 1);
+
+    // 3. True account outage and revoked key during warm refresh still mark overview unavailable.
+    advance_clock(Duration::from_secs(6 * 3600 + 1)).await;
+    seq.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    seq.synthetic
+        .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+    let (down_ov, down_cat) = tokio::join!(
+        view_cc(seq.router.clone(), "max-age=30"),
+        list_cc(seq.router.clone(), "max-age=21600")
+    );
+    let (down_ov, down_cat) = (down_ov?, down_cat?);
+    assert_eq!(down_ov.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(down_cat.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(down_cat.apps.len(), 3);
+    assert_eq!(
+        down_ov
+            .connectors
+            .iter()
+            .filter(|c| c.accounts.is_empty())
+            .count(),
+        0
+    );
+    // Recover accounts only while catalog stays down: manual overview retry still sees Unreachable.
+    seq.synthetic.set_persistent_accounts_error(None);
+    let retry_still_down = view_cc(seq.router.clone(), "no-cache").await?;
+    assert_eq!(retry_still_down.setup, ConnectorsSetupState::Unreachable);
+    seq.synthetic.set_persistent_catalog_error(None);
+    assert_eq!(
+        view_cc(seq.router.clone(), "no-cache").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+    assert_eq!(
+        list_cc(seq.router.clone(), "max-age=21600").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+
+    // Revoked key during warm six-hour catalog refresh marks both routes KeyRejected.
+    advance_clock(Duration::from_secs(6 * 3600 + 1)).await;
+    seq.synthetic.revoke_key(SYNTHETIC_DEFAULT_KEY);
+    seq.synthetic
+        .set_persistent_catalog_error(Some(ProviderError::Unauthorized));
+    let (rej_ov, rej_cat) = tokio::join!(
+        view_cc(seq.router.clone(), "max-age=30"),
+        list_cc(seq.router.clone(), "max-age=21600")
+    );
+    let (rej_ov, rej_cat) = (rej_ov?, rej_cat?);
+    assert_eq!(rej_ov.setup, ConnectorsSetupState::KeyRejected);
+    assert_eq!(rej_cat.setup, ConnectorsSetupState::KeyRejected);
+    assert_eq!(rej_cat.apps.len(), 3);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_account_failure_preserves_saved_app_metadata_without_publishing_catalog()
+-> anyhow::Result<()> {
+    let view_cc = |router: Router, cc: &'static str| async move {
+        let reply = send(
+            &router,
+            "GET",
+            "/api/v1/connectors",
+            &[("origin", COCKPIT_ORIGIN), ("cache-control", cc)],
+            None,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        Ok::<ConnectorsOverview, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+    };
+    let list_cc = |router: Router, cc: &'static str| async move {
+        let reply = send(
+            &router,
+            "GET",
+            "/api/v1/connectors/catalog",
+            &[("origin", COCKPIT_ORIGIN), ("cache-control", cc)],
+            None,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        Ok::<ConnectorsCatalog, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+    };
+    let calendar_info = || ConnectorInfo {
+        id: "googlecalendar".to_string(),
+        name: "Google Calendar".to_string(),
+        summary: "Schedule events".to_string(),
+        logo_url: Some("https://assets.example.test/calendar.svg".to_string()),
+        category: Some("Calendar".to_string()),
+    };
+
+    // 1. Cold sidebar (idle) followed by foreground page open during cooldown when only accounts fail.
+    let s = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    s.seed_account(
+        "googlecalendar",
+        "work",
+        Some("work@example.test"),
+        true,
+        ProviderAccountStatus::Active,
+        Access::Read,
+        false,
+    )
+    .await?;
+    s.synthetic.set_catalog(vec![calendar_info()]);
+    s.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+
+    let idle = s.get_overview(None).await?;
+    assert_eq!(idle.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(idle.connectors.len(), 1);
+    assert_eq!(idle.connectors[0].name, "Google Calendar");
+    assert_eq!(idle.connectors[0].summary, "Schedule events");
+    assert_eq!(
+        idle.connectors[0].logo_url.as_deref(),
+        Some("https://assets.example.test/calendar.svg")
+    );
+    assert_eq!(count_catalog_requests(&s.synthetic), 1);
+
+    // Concurrent page open inside accounts cooldown keeps metadata, runs zero extra walks,
+    // and withholds any public catalog snapshot while accounts are unreachable.
+    let (ov, cat) = tokio::join!(
+        view_cc(s.router.clone(), "max-age=30"),
+        list_cc(s.router.clone(), "max-age=21600")
+    );
+    let (ov, cat) = (ov?, cat?);
+    assert_eq!(ov.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(ov.connectors[0].name, "Google Calendar");
+    assert_eq!(ov.connectors[0].summary, "Schedule events");
+    assert_eq!(
+        ov.connectors[0].logo_url.as_deref(),
+        Some("https://assets.example.test/calendar.svg")
+    );
+    assert_eq!(cat.setup, ConnectorsSetupState::Unreachable);
+    assert!(
+        cat.apps.is_empty(),
+        "public catalog must remain empty until both sides are ready"
+    );
+    assert_eq!(count_catalog_requests(&s.synthetic), 1);
+
+    // Forced retry while accounts remain down preserves metadata and still withholds public catalog.
+    let retry = view_cc(s.router.clone(), "no-cache").await?;
+    let retry_cat = list_cc(s.router.clone(), "max-age=21600").await?;
+    assert_eq!(retry.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(retry.connectors[0].name, "Google Calendar");
+    assert_eq!(retry_cat.setup, ConnectorsSetupState::Unreachable);
+    assert!(retry_cat.apps.is_empty());
+
+    // Once accounts recover after cooldown, both routes return Ready and publish the catalog.
+    s.synthetic.set_persistent_accounts_error(None);
+    advance_clock(Duration::from_secs(65)).await;
+    let recovered_ov = view_cc(s.router.clone(), "max-age=30").await?;
+    let recovered_cat = list_cc(s.router.clone(), "max-age=21600").await?;
+    assert_eq!(recovered_ov.setup, ConnectorsSetupState::Ready);
+    assert_eq!(recovered_cat.setup, ConnectorsSetupState::Ready);
+    assert_eq!(recovered_cat.apps.len(), 1);
+    assert_eq!(recovered_cat.apps[0].id, "googlecalendar");
+
+    // 2. Cold foreground overview alone reproduces and keeps saved app details.
+    let fg_only = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    fg_only
+        .seed_account(
+            "googlecalendar",
+            "work",
+            Some("work@example.test"),
+            true,
+            ProviderAccountStatus::Active,
+            Access::Read,
+            false,
+        )
+        .await?;
+    fg_only.synthetic.set_catalog(vec![calendar_info()]);
+    fg_only
+        .synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+
+    let fg_ov = view_cc(fg_only.router.clone(), "max-age=30").await?;
+    let fg_cat = list_cc(fg_only.router.clone(), "max-age=21600").await?;
+    assert_eq!(fg_ov.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(fg_ov.connectors[0].name, "Google Calendar");
+    assert_eq!(fg_ov.connectors[0].summary, "Schedule events");
+    assert_eq!(
+        fg_ov.connectors[0].logo_url.as_deref(),
+        Some("https://assets.example.test/calendar.svg")
+    );
+    assert_eq!(fg_cat.setup, ConnectorsSetupState::Unreachable);
+    assert!(fg_cat.apps.is_empty());
+    assert_eq!(count_catalog_requests(&fg_only.synthetic), 1);
+
+    // 3. Concurrent cold page open with accounts failing preserves details with one catalog walk.
+    for round in 0..6 {
+        let par = synthetic_server(
+            RULES,
+            fast_waits(),
+            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+        )
+        .await?;
+        par.seed_account(
+            "googlecalendar",
+            "work",
+            Some("work@example.test"),
+            true,
+            ProviderAccountStatus::Active,
+            Access::Read,
+            false,
+        )
+        .await?;
+        par.synthetic.set_catalog(vec![calendar_info()]);
+        par.synthetic
+            .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+
+        let (par_ov, _) = tokio::join!(
+            view_cc(par.router.clone(), "max-age=30"),
+            list_cc(par.router.clone(), "max-age=21600")
+        );
+        let par_ov = par_ov?;
+        assert_eq!(
+            par_ov.setup,
+            ConnectorsSetupState::Unreachable,
+            "round {round}"
+        );
+        assert_eq!(
+            par_ov.connectors[0].name, "Google Calendar",
+            "round {round}"
+        );
+        assert_eq!(
+            par_ov.connectors[0].summary, "Schedule events",
+            "round {round}"
+        );
+        assert_eq!(
+            par_ov.connectors[0].logo_url.as_deref(),
+            Some("https://assets.example.test/calendar.svg"),
+            "round {round}"
+        );
+        assert_eq!(count_catalog_requests(&par.synthetic), 1, "round {round}");
+    }
+
+    // 4. Cold dual failure (both accounts and catalog fail) still coalesces to one walk and honors cooldown.
+    let dual = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    dual.seed_account(
+        "googlecalendar",
+        "work",
+        Some("work@example.test"),
+        true,
+        ProviderAccountStatus::Active,
+        Access::Read,
+        false,
+    )
+    .await?;
+    dual.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    dual.synthetic
+        .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+
+    let dual_idle = dual.get_overview(None).await?;
+    assert_eq!(dual_idle.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(count_catalog_requests(&dual.synthetic), 1);
+
+    let (dual_ov, dual_cat) = tokio::join!(
+        view_cc(dual.router.clone(), "max-age=30"),
+        list_cc(dual.router.clone(), "max-age=21600")
+    );
+    let (dual_ov, dual_cat) = (dual_ov?, dual_cat?);
+    assert_eq!(dual_ov.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(dual_cat.setup, ConnectorsSetupState::Unreachable);
+    assert!(dual_cat.apps.is_empty());
+    assert_eq!(
+        count_catalog_requests(&dual.synthetic),
+        1,
+        "catalog failure cooldown must prevent extra walks when both sides fail cold"
+    );
+
+    Ok(())
+}

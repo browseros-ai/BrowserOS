@@ -247,6 +247,45 @@ enum CatalogRefreshMode {
     Catalog(OverviewFreshness),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogHealth {
+    Healthy,
+    /// A warm `/catalog` refresh failed while `catalog_cache` was already populated.
+    /// Overview stays usable from the warm cache while `/catalog` reports `unreachable`
+    /// and honors cooldown until a full catalog fetch succeeds.
+    WarmRefreshFailed {
+        since: Instant,
+    },
+    /// The catalog is unavailable for both overview and `/catalog` (cold failure or
+    /// overview-triggered failure).
+    Unavailable {
+        since: Instant,
+    },
+}
+
+impl CatalogHealth {
+    fn is_failed(self) -> bool {
+        !matches!(self, Self::Healthy)
+    }
+
+    fn blocks_overview(self) -> bool {
+        matches!(self, Self::Unavailable { .. })
+    }
+
+    fn failed_since(self) -> Option<Instant> {
+        match self {
+            Self::Healthy => None,
+            Self::WarmRefreshFailed { since } | Self::Unavailable { since } => Some(since),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogFailureScope {
+    Overview,
+    CatalogRoute,
+}
+
 enum FullCatalogFetch {
     Fetched(Vec<ConnectorInfo>),
     KeyRejected,
@@ -259,15 +298,14 @@ struct RuntimeState {
     setup: SetupStatus,
     key_source: KeySource,
     account_list_cache: Option<(Vec<ProviderAccount>, Instant)>,
-    accounts_failed: bool,
+    accounts_unreachable_at: Option<Instant>,
     catalog_cache: Option<(Vec<ConnectorInfo>, Instant)>,
     /// Last complete catalog snapshot observed while `setup == SetupStatus::Ready`.
-    /// Served by `/api/v1/connectors/catalog` whenever `setup != SetupStatus::Ready`
+    /// Served by `/api/v1/connectors/catalog` whenever `catalog_setup() != SetupStatus::Ready`
     /// so partial outages neither fabricate a ready list nor overwrite the prior one.
     last_ready_catalog: Option<Vec<ConnectorInfo>>,
     catalog_by_id: HashMap<String, ConnectorInfo>,
-    catalog_failed: bool,
-    last_unreachable_at: Option<Instant>,
+    catalog_health: CatalogHealth,
     action_cache: HashMap<String, (ActionSpec, Instant)>,
 }
 
@@ -278,16 +316,31 @@ impl RuntimeState {
             .is_some_and(|active| Arc::ptr_eq(&active.provider, provider))
     }
 
+    fn accounts_failed(&self) -> bool {
+        self.accounts_unreachable_at.is_some()
+    }
+
+    fn catalog_setup(&self) -> SetupStatus {
+        match self.setup {
+            SetupStatus::NotSetUp | SetupStatus::KeyRejected | SetupStatus::Unreachable => {
+                self.setup
+            }
+            SetupStatus::Ready if self.catalog_health.is_failed() => SetupStatus::Unreachable,
+            SetupStatus::Ready => SetupStatus::Ready,
+        }
+    }
+
     fn sync_overview_reachability(&mut self) {
         if self.setup == SetupStatus::KeyRejected || self.setup == SetupStatus::NotSetUp {
             return;
         }
-        if self.accounts_failed || self.catalog_failed {
+        if self.accounts_failed() || self.catalog_health.blocks_overview() {
             self.setup = SetupStatus::Unreachable;
         } else {
             self.setup = SetupStatus::Ready;
-            self.last_unreachable_at = None;
-            if let Some((ref list, _)) = self.catalog_cache {
+            if !self.catalog_health.is_failed()
+                && let Some((ref list, _)) = self.catalog_cache
+            {
                 self.last_ready_catalog = Some(list.clone());
             }
         }
@@ -406,12 +459,11 @@ impl Connectors {
                 setup,
                 key_source,
                 account_list_cache: None,
-                accounts_failed: false,
+                accounts_unreachable_at: None,
                 catalog_cache: None,
                 last_ready_catalog: None,
                 catalog_by_id: HashMap::new(),
-                catalog_failed: false,
-                last_unreachable_at: None,
+                catalog_health: CatalogHealth::Healthy,
                 action_cache: HashMap::new(),
             }),
             requests: Mutex::new(RequestRegistry::default()),
@@ -613,9 +665,8 @@ impl Connectors {
             state.catalog_cache = None;
             state.last_ready_catalog = None;
             state.catalog_by_id.clear();
-            state.accounts_failed = false;
-            state.catalog_failed = false;
-            state.last_unreachable_at = None;
+            state.accounts_unreachable_at = None;
+            state.catalog_health = CatalogHealth::Healthy;
             state.action_cache.clear();
             if let Some(ref env_key) = self.inner.env_key {
                 // `CLAW_CONNECTORS_KEY` overrides the saved file while still persisting the file key.
@@ -668,9 +719,8 @@ impl Connectors {
             state.catalog_cache = None;
             state.last_ready_catalog = None;
             state.catalog_by_id.clear();
-            state.accounts_failed = false;
-            state.catalog_failed = false;
-            state.last_unreachable_at = None;
+            state.accounts_unreachable_at = None;
+            state.catalog_health = CatalogHealth::Healthy;
             state.action_cache.clear();
 
             if let Some(ref env_key) = self.inner.env_key {
@@ -1104,16 +1154,18 @@ impl Connectors {
             let state = self.inner.state.lock().await;
             if state.provider.is_none() {
                 (SetupStatus::NotSetUp, Vec::new())
-            } else if state.setup == SetupStatus::Ready {
-                let items = state
-                    .catalog_cache
-                    .as_ref()
-                    .map(|(list, _)| list.clone())
-                    .unwrap_or_default();
-                (state.setup, items)
             } else {
-                let items = state.last_ready_catalog.clone().unwrap_or_default();
-                (state.setup, items)
+                let effective = state.catalog_setup();
+                let items = if effective == SetupStatus::Ready {
+                    state
+                        .catalog_cache
+                        .as_ref()
+                        .map(|(list, _)| list.clone())
+                        .unwrap_or_default()
+                } else {
+                    state.last_ready_catalog.clone().unwrap_or_default()
+                };
+                (effective, items)
             }
         };
 
@@ -1121,9 +1173,16 @@ impl Connectors {
         ConnectorsCatalog::new(to_wire_setup(effective_setup), connect, apps)
     }
 
-    fn is_in_unreachable_cooldown(&self, state: &RuntimeState) -> bool {
+    fn is_accounts_in_cooldown(&self, state: &RuntimeState) -> bool {
         state
-            .last_unreachable_at
+            .accounts_unreachable_at
+            .is_some_and(|at| at.elapsed() < self.inner.waits.overview_unreachable_cooldown)
+    }
+
+    fn is_catalog_in_cooldown(&self, state: &RuntimeState) -> bool {
+        state
+            .catalog_health
+            .failed_since()
             .is_some_and(|at| at.elapsed() < self.inner.waits.overview_unreachable_cooldown)
     }
 
@@ -1146,28 +1205,28 @@ impl Connectors {
                     .catalog_cache
                     .as_ref()
                     .is_some_and(|(_, at)| at.elapsed() < self.inner.waits.catalog_ttl);
-                let in_cooldown = self.is_in_unreachable_cooldown(&state);
+                let catalog_in_cooldown = self.is_catalog_in_cooldown(&state);
                 match mode {
                     CatalogRefreshMode::Overview {
                         freshness,
                         initial_setup,
                     } => match freshness {
-                        OverviewFreshness::Idle => !has_cache && !in_cooldown,
+                        OverviewFreshness::Idle => !has_cache && !catalog_in_cooldown,
                         OverviewFreshness::Foreground => {
-                            (!has_cache || state.catalog_failed)
-                                && (!in_cooldown || state.setup != SetupStatus::Unreachable)
+                            (!has_cache || state.catalog_health.blocks_overview())
+                                && !catalog_in_cooldown
                         }
                         OverviewFreshness::Retry => {
                             !has_cache
-                                || state.catalog_failed
+                                || state.catalog_health.blocks_overview()
                                 || initial_setup == SetupStatus::Unreachable
                         }
                     },
                     CatalogRefreshMode::Catalog(freshness) => match freshness {
-                        OverviewFreshness::Idle => !has_cache && !in_cooldown,
+                        OverviewFreshness::Idle => !has_cache && !catalog_in_cooldown,
                         OverviewFreshness::Foreground => {
-                            (!catalog_fresh || state.catalog_failed)
-                                && (!in_cooldown || state.setup != SetupStatus::Unreachable)
+                            (!catalog_fresh || state.catalog_health.is_failed())
+                                && !catalog_in_cooldown
                         }
                         OverviewFreshness::Retry => true,
                     },
@@ -1177,12 +1236,20 @@ impl Connectors {
         if !should_fetch {
             return None;
         }
-        Some(self.fetch_full_catalog(provider).await)
+        let failure_scope = match mode {
+            CatalogRefreshMode::Overview { .. } => CatalogFailureScope::Overview,
+            CatalogRefreshMode::Catalog(_) => CatalogFailureScope::CatalogRoute,
+        };
+        Some(self.fetch_full_catalog(provider, failure_scope).await)
     }
 
     /// Fetches the provider's complete catalog, updating `catalog_cache` on success and routing
     /// `401` through [`Self::decide_non_run_401`] so overview and catalog share one policy.
-    async fn fetch_full_catalog(&self, provider: &Arc<dyn Provider>) -> FullCatalogFetch {
+    async fn fetch_full_catalog(
+        &self,
+        provider: &Arc<dyn Provider>,
+        failure_scope: CatalogFailureScope,
+    ) -> FullCatalogFetch {
         match provider.catalog(None).await {
             Ok(items) => {
                 self.merge_catalog_items(provider, &items, true).await;
@@ -1199,12 +1266,12 @@ impl Connectors {
                 ) {
                     FullCatalogFetch::KeyRejected
                 } else {
-                    self.mark_catalog_unreachable(provider).await;
+                    self.mark_catalog_unreachable(provider, failure_scope).await;
                     FullCatalogFetch::Unreachable
                 }
             }
             Err(_) => {
-                self.mark_catalog_unreachable(provider).await;
+                self.mark_catalog_unreachable(provider, failure_scope).await;
                 FullCatalogFetch::Unreachable
             }
         }
@@ -1224,22 +1291,22 @@ impl Connectors {
             cached_accounts,
             mut accounts_failed,
             has_catalog_cache,
-            catalog_failed,
+            overview_catalog_failed,
             mut catalog_by_id,
-            in_unreachable_cooldown,
+            accounts_in_cooldown,
         ) = {
             let state = self.inner.state.lock().await;
-            let cooldown = self.is_in_unreachable_cooldown(&state);
+            let accounts_cooldown = self.is_accounts_in_cooldown(&state);
             (
                 state.provider.clone(),
                 state.setup,
                 state.key_source,
                 state.account_list_cache.clone(),
-                state.accounts_failed,
+                state.accounts_failed(),
                 state.catalog_cache.is_some(),
-                state.catalog_failed,
+                state.catalog_health.blocks_overview(),
                 state.catalog_by_id.clone(),
-                cooldown,
+                accounts_cooldown,
             )
         };
 
@@ -1293,12 +1360,11 @@ impl Connectors {
             OverviewFetch::LocalOnly => false,
             OverviewFetch::Provider(_) if effective_setup == SetupStatus::KeyRejected => false,
             OverviewFetch::Provider(OverviewFreshness::Idle) => {
-                cached_account_list.is_none()
-                    && (!in_unreachable_cooldown || trimmed_query.is_some())
+                cached_account_list.is_none() && (!accounts_in_cooldown || trimmed_query.is_some())
             }
             OverviewFetch::Provider(OverviewFreshness::Foreground) => {
-                if effective_setup == SetupStatus::Unreachable {
-                    !in_unreachable_cooldown || trimmed_query.is_some()
+                if accounts_failed {
+                    !accounts_in_cooldown || trimmed_query.is_some()
                 } else {
                     !accounts_fresh
                 }
@@ -1315,7 +1381,7 @@ impl Connectors {
                 match self.fetch_provider_accounts(&built.provider, true).await {
                     Ok(list) => {
                         accounts_failed = false;
-                        if !catalog_failed {
+                        if !overview_catalog_failed {
                             effective_setup = SetupStatus::Ready;
                         }
                         (list, true)
@@ -1372,7 +1438,11 @@ impl Connectors {
                         ) {
                             effective_setup = SetupStatus::KeyRejected;
                         } else {
-                            self.mark_catalog_unreachable(&built.provider).await;
+                            self.mark_catalog_unreachable(
+                                &built.provider,
+                                CatalogFailureScope::Overview,
+                            )
+                            .await;
                             effective_setup = SetupStatus::Unreachable;
                         }
                         query_matches = Some(Vec::new());
@@ -1387,7 +1457,11 @@ impl Connectors {
                             && has_catalog_cache
                             && provider_accounts_known)
                         {
-                            self.mark_catalog_unreachable(&built.provider).await;
+                            self.mark_catalog_unreachable(
+                                &built.provider,
+                                CatalogFailureScope::Overview,
+                            )
+                            .await;
                         }
                         effective_setup = SetupStatus::Unreachable;
                         let needle = q.to_ascii_lowercase();
@@ -1449,7 +1523,10 @@ impl Connectors {
                         catalog_by_id.clone_from(&state.catalog_by_id);
                         if state.setup == SetupStatus::KeyRejected {
                             effective_setup = SetupStatus::KeyRejected;
-                        } else if accounts_failed || state.accounts_failed || state.catalog_failed {
+                        } else if accounts_failed
+                            || state.accounts_failed()
+                            || state.catalog_health.blocks_overview()
+                        {
                             effective_setup = SetupStatus::Unreachable;
                         } else if state.setup == SetupStatus::Ready {
                             effective_setup = SetupStatus::Ready;
@@ -1719,8 +1796,8 @@ impl Connectors {
         }
         if set_full_cache {
             state.catalog_cache = Some((items.to_vec(), Instant::now()));
+            state.catalog_health = CatalogHealth::Healthy;
         }
-        state.catalog_failed = false;
         state.sync_overview_reachability();
     }
 
@@ -1729,18 +1806,28 @@ impl Connectors {
         if !state.is_active_provider(provider) {
             return;
         }
-        state.accounts_failed = true;
-        state.last_unreachable_at = Some(Instant::now());
+        state.accounts_unreachable_at = Some(Instant::now());
         state.sync_overview_reachability();
     }
 
-    async fn mark_catalog_unreachable(&self, provider: &Arc<dyn Provider>) {
+    async fn mark_catalog_unreachable(
+        &self,
+        provider: &Arc<dyn Provider>,
+        scope: CatalogFailureScope,
+    ) {
         let mut state = self.inner.state.lock().await;
         if !state.is_active_provider(provider) {
             return;
         }
-        state.catalog_failed = true;
-        state.last_unreachable_at = Some(Instant::now());
+        let now = Instant::now();
+        state.catalog_health = match scope {
+            CatalogFailureScope::CatalogRoute
+                if state.catalog_cache.is_some() && !state.catalog_health.blocks_overview() =>
+            {
+                CatalogHealth::WarmRefreshFailed { since: now }
+            }
+            _ => CatalogHealth::Unavailable { since: now },
+        };
         state.sync_overview_reachability();
     }
 
@@ -2674,7 +2761,7 @@ impl Connectors {
                 let mut state = self.inner.state.lock().await;
                 if state.is_active_provider(provider) {
                     state.account_list_cache = Some((list.clone(), Instant::now()));
-                    state.accounts_failed = false;
+                    state.accounts_unreachable_at = None;
                     if state.setup == SetupStatus::KeyRejected {
                         state.setup = SetupStatus::Ready;
                     }
@@ -2686,9 +2773,8 @@ impl Connectors {
                 let mut state = self.inner.state.lock().await;
                 if state.is_active_provider(provider) {
                     state.account_list_cache = None;
-                    state.accounts_failed = false;
-                    state.catalog_failed = false;
-                    state.last_unreachable_at = None;
+                    state.accounts_unreachable_at = None;
+                    state.catalog_health = CatalogHealth::Healthy;
                     state.setup = SetupStatus::KeyRejected;
                 }
                 Err(ConnectorError::refused(
