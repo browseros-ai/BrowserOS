@@ -268,6 +268,11 @@ describe('copying script failures', () => {
       }),
     }
     expect(logEntryText(malformed, 0)).not.toContain('secret-canary')
+    const truncated = {
+      ...malformed,
+      resultMeta: malformed.resultMeta.slice(0, -1),
+    }
+    expect(logEntryText(truncated, 0)).not.toContain('secret-canary')
     expect(logEntryText(malformed, 0)).toContain('Something went wrong')
   })
 })

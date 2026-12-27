@@ -8,15 +8,19 @@
  * never guesses a parent script from row order or timestamps.
  */
 
-import { describeStep, isSdkRun, stepResultMeta } from '@/lib/step-sentences'
+import {
+  describeStep,
+  isSdkRun,
+  type ParentRunIndex,
+  parentRunKey,
+  stepResultMeta,
+} from '@/lib/step-sentences'
 import type { ToolDispatchRow } from '@/modules/api/audit.hooks'
 import { ApiResponseError } from '@/modules/api/client'
 
+export { indexParentRuns, isTopLevelRun } from '@/lib/step-sentences'
+
 type DispatchOutcome = 'ok' | 'failed' | 'cancelled'
-
-type ParentRunEntry = ToolDispatchRow | 'ambiguous'
-
-type ParentRunIndex = ReadonlyMap<string, ParentRunEntry>
 
 export type ChildScriptNotice =
   | {
@@ -69,11 +73,6 @@ export function logEntryText(row: ToolDispatchRow, startedAt: number): string {
     .join('\n')
 }
 
-/** Top-level `run` dispatches are the only rows eligible for local run-source lookup. */
-export function isTopLevelRun(row: ToolDispatchRow): boolean {
-  return row.toolName === 'run' && row.parentDispatchId == null
-}
-
 /** Exact single-element placeholder written for every projected SDK child operation. */
 export function isRedactedArgsPlaceholder(
   argsJson: string | undefined,
@@ -87,26 +86,6 @@ export function isRedactedArgsPlaceholder(
   } catch {
     return false
   }
-}
-
-function parentRunKey(sessionId: string, dispatchKey: string): string {
-  return `${sessionId}\0${dispatchKey}`
-}
-
-/**
- * Index top-level `run` rows by `(sessionId, dispatchKey)` across the full session list.
- * Duplicate keys mark the entry ambiguous so callers refuse to guess which run owns a child.
- */
-export function indexParentRuns(
-  dispatches: readonly ToolDispatchRow[],
-): ParentRunIndex {
-  const index = new Map<string, ParentRunEntry>()
-  for (const row of dispatches) {
-    if (!isTopLevelRun(row) || !row.dispatchKey) continue
-    const key = parentRunKey(row.sessionId, row.dispatchKey)
-    index.set(key, index.has(key) ? 'ambiguous' : row)
-  }
-  return index
 }
 
 /**

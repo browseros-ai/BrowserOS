@@ -596,6 +596,15 @@ impl CdpConnection for EvictingConnection {
         )
     }
 
+    fn attach_observer_at_epoch<'a>(
+        &'a self,
+        expected_epoch: u64,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<Value, CdpError>> {
+        // Root attaches have no prior session to evict.
+        self.inner.attach_observer_at_epoch(expected_epoch, target)
+    }
+
     fn send_raw_json_at_epoch<'a>(
         &'a self,
         expected_epoch: u64,

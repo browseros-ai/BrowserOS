@@ -304,13 +304,17 @@ function pageLabel(
   return hostOf(url)
 }
 
+function isProfileSelection(row: RecordedCall, meta: Args) {
+  return (
+    row.toolName === 'browser_target' &&
+    meta.browserMethod === 'neo.selectProfile'
+  )
+}
+
 export function isBehindTheScenes(dispatch: RecordedCall): boolean {
   const { tool, args } = normalizeCall(dispatch)
-  if (tool === 'browser_target') {
-    const meta = parseMeta(dispatch.resultMeta)
-    if (meta.isError === true && meta.browserMethod === 'neo.selectProfile')
-      return false
-  }
+  const meta = parseMeta(dispatch.resultMeta)
+  if (meta.isError === true && isProfileSelection(dispatch, meta)) return false
   if (ALWAYS_HIDDEN.has(tool) || BROWSER_CHECKS.has(tool)) return true
   if (LISTING_TOOLS.has(tool)) {
     const action = stringArg(args, 'action') ?? 'list'
@@ -397,6 +401,21 @@ function describeNavigation(tool: string, args: Args, page?: string): string {
   return target ? `Opened ${target}` : 'Opened a new page'
 }
 
+const SCRIPT_FAILURES = {
+  invalidProfile: {
+    script:
+      'Invalid profile selection. Check the profile ID or use an exact, unique name.',
+    step: 'Profile selection failed in this script',
+    matches: isProfileSelection,
+  },
+  eventTimeout: {
+    script:
+      'Timed out waiting for a browser event. Check what happened before retrying.',
+    step: 'The event wait timed out in this script',
+    matches: (row: RecordedCall) => row.toolName === 'sdk.operation',
+  },
+} as const
+
 /** Only the server can link an uncaught error to an operation. Never show
  * raw diagnostic data or infer what event a script was waiting for. */
 function scriptFailure(row: ToolDispatchRow, meta: Args) {
@@ -407,32 +426,26 @@ function scriptFailure(row: ToolDispatchRow, meta: Args) {
     connectorStepOf(meta)
   )
     return
-  const script = isSdkRun(row) && Boolean(stringArg(meta, 'sdkRunId'))
-  switch (meta.scriptFailure) {
-    case 'invalidProfile':
-      if (
-        script ||
-        (row.parentDispatchId &&
-          row.toolName === 'browser_target' &&
-          meta.browserMethod === 'neo.selectProfile')
-      )
-        return 'invalidProfile'
-      break
-    case 'eventTimeout':
-      if (script || (row.parentDispatchId && row.toolName === 'sdk.operation'))
-        return 'eventTimeout'
-      break
-  }
+  const reason = meta.scriptFailure
+  if (typeof reason !== 'string' || !Object.hasOwn(SCRIPT_FAILURES, reason))
+    return
+  const label = SCRIPT_FAILURES[reason as keyof typeof SCRIPT_FAILURES]
+  if (
+    (isSdkRun(row) && stringArg(meta, 'sdkRunId')) ||
+    (row.parentDispatchId && label.matches(row, meta))
+  )
+    return label
 }
 
 /** Keep expanded and copied details on the same closed vocabulary as the
  * sentence. Other audit fields, including legacy rows, retain their bytes. */
 export function stepResultMeta(row: ToolDispatchRow) {
-  const meta = parseMeta(row.resultMeta)
-  if (!Object.hasOwn(meta, 'scriptFailure') || scriptFailure(row, meta))
-    return row.resultMeta
-  const { scriptFailure: _unknown, ...rest } = meta
-  return JSON.stringify(rest)
+  const meta = parseJson(row.resultMeta)
+  if (!isArgs(meta)) return undefined
+  if (!Object.hasOwn(meta, 'scriptFailure')) return row.resultMeta
+  // Re-encode even accepted values so duplicate JSON keys cannot expose earlier bytes.
+  if (!scriptFailure(row, meta)) delete meta.scriptFailure
+  return JSON.stringify(meta)
 }
 
 /** One recorded call as a past-tense sentence. */
@@ -447,20 +460,10 @@ export function describeStep(dispatch: ToolDispatchRow): string {
   const connector = connectorStepOf(meta)
   if (connector) return describeConnectorStep(connector)
   if (meta.isError === true) {
-    switch (scriptFailure(dispatch, meta)) {
-      case 'invalidProfile':
-        return dispatch.toolName === 'run'
-          ? 'Invalid profile selection. Check the profile ID or use an exact, unique name.'
-          : 'Profile selection failed in this script'
-      case 'eventTimeout':
-        return dispatch.toolName === 'run'
-          ? 'Timed out waiting for a browser event. Check what happened before retrying.'
-          : 'The event wait timed out in this script'
-    }
-    if (
-      dispatch.toolName === 'browser_target' &&
-      meta.browserMethod === 'neo.selectProfile'
-    ) {
+    const failure = scriptFailure(dispatch, meta)
+    if (failure)
+      return dispatch.toolName === 'run' ? failure.script : failure.step
+    if (isProfileSelection(dispatch, meta)) {
       return 'Couldn’t select the browser profile'
     }
     const where = hostOf(dispatch.url) ?? page
@@ -629,25 +632,51 @@ function sdkRunKey(
   return undefined
 }
 
+type ParentRunEntry = ToolDispatchRow | 'ambiguous'
+
+export type ParentRunIndex = ReadonlyMap<string, ParentRunEntry>
+
+/** Top-level `run` dispatches are the only rows eligible for local run-source lookup. */
+export function isTopLevelRun(row: ToolDispatchRow): boolean {
+  return row.toolName === 'run' && row.parentDispatchId == null
+}
+
+export function parentRunKey(sessionId: string, dispatchKey: string): string {
+  return `${sessionId}\0${dispatchKey}`
+}
+
+/**
+ * Index top-level `run` rows by `(sessionId, dispatchKey)` across the full session list.
+ * Duplicate keys mark the entry ambiguous so callers refuse to guess which run owns a child.
+ */
+export function indexParentRuns(
+  dispatches: readonly ToolDispatchRow[],
+): ParentRunIndex {
+  const index = new Map<string, ParentRunEntry>()
+  for (const row of dispatches) {
+    if (!isTopLevelRun(row) || !row.dispatchKey) continue
+    const key = parentRunKey(row.sessionId, row.dispatchKey)
+    index.set(key, index.has(key) ? 'ambiguous' : row)
+  }
+  return index
+}
+
 /** Collapse the repeated failure only in summaries. Keep orphaned, caught
  * and ambiguous steps visible even if runs were interleaved or truncated. */
 export function repeatedScriptFailures(dispatches: readonly ToolDispatchRow[]) {
-  const parents = new Map<string, ReturnType<typeof scriptFailure>>()
+  const parents = indexParentRuns(dispatches)
   const repeated = new Set<ToolDispatchRow>()
   for (const row of dispatches) {
-    if (!row.dispatchKey || !isSdkRun(row)) continue
-    const key = `${row.sessionId}\0${row.dispatchKey}`
-    parents.set(
-      key,
-      parents.has(key)
-        ? undefined
-        : scriptFailure(row, parseMeta(row.resultMeta)),
-    )
-  }
-  for (const row of dispatches) {
     if (!row.parentDispatchId) continue
-    const reason = parents.get(`${row.sessionId}\0${row.parentDispatchId}`)
-    if (reason && reason === scriptFailure(row, parseMeta(row.resultMeta)))
+    const parent = parents.get(
+      parentRunKey(row.sessionId, row.parentDispatchId),
+    )
+    if (!parent || parent === 'ambiguous') continue
+    const reason = scriptFailure(row, parseMeta(row.resultMeta))
+    if (
+      reason &&
+      reason === scriptFailure(parent, parseMeta(parent.resultMeta))
+    )
       repeated.add(row)
   }
   return repeated

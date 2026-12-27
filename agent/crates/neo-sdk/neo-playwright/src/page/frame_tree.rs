@@ -23,10 +23,10 @@ use browseros_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::time::{self, Instant};
 use ts_rs::TS;
 
-use crate::events::EventScope;
 use crate::events::tab_frames::{ListedFrame, TabFrameList};
 use crate::op_scope::OpScope;
 use crate::page::document_watch::{DocumentWatch, FrameTreeNode, FrameTreeReply, decode};
@@ -329,7 +329,6 @@ pub(crate) async fn frames(
 /// startup read. Only frame enumeration gives up early, never an event wait.
 async fn synchronize_frames(pw: &Playwright, scope: &OpScope<'_>, target: &TargetId) -> bool {
     const MAX_SYNC: Duration = Duration::from_millis(500);
-    let tabs = EventScope::Tabs(vec![target.clone()]);
     let stalled = || {
         scope
             .run_state()
@@ -337,25 +336,24 @@ async fn synchronize_frames(pw: &Playwright, scope: &OpScope<'_>, target: &Targe
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     };
-    if let Some(previous) = stalled().get(target)
-        && !pw.events_handled_through(*previous, &tabs)
+    // Even an already-applied fence can be waiting for discovery or leases.
+    // Keep the actual acknowledgment rather than guessing from event counts.
+    if let Some(previous) = stalled().get_mut(target)
+        && matches!(previous.try_recv(), Err(TryRecvError::Empty))
     {
         return false;
     }
-    let fence = pw.event_fence();
+    let mut reply = pw.watcher().synchronize_tab(target.clone());
     let budget = scope.deadline().map_or(MAX_SYNC, |end| {
         MAX_SYNC.min(end.saturating_duration_since(Instant::now()) / 2)
     });
-    let caught_up = matches!(
-        time::timeout(budget, pw.synchronize_events(fence, &tabs)).await,
-        Ok(true)
-    );
-    if caught_up {
+    if time::timeout(budget, &mut reply).await.is_ok() {
         stalled().remove(target);
+        true
     } else {
-        stalled().insert(target.clone(), fence);
+        stalled().insert(target.clone(), reply);
+        false
     }
-    caught_up
 }
 
 /// `page.frames()`'s answer from `tab`'s list, and whether the tab's own tree should be read

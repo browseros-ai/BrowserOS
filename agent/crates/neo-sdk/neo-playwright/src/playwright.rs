@@ -554,7 +554,7 @@ mod tests {
 
     use super::Playwright;
     use crate::events::EventScope;
-    use crate::test_env::{self, TestEnv};
+    use crate::test_env::{self, EnvCall, TestEnv};
     use crate::test_support::{
         ProbeAnswer, SCRIPTED_MAIN, ScriptedRun, ScriptedTab, TabScript, TestResult,
     };
@@ -615,15 +615,15 @@ mod tests {
         Ok(())
     }
 
-    struct SlowAttach;
-    impl TabScript for SlowAttach {
+    struct DelayedMethod(&'static str, Duration);
+    impl TabScript for DelayedMethod {
         fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
             ProbeAnswer::unexpected()
         }
 
         fn delay(&self, method: &str, _params: &Value) -> Duration {
-            if method == "Target.attachToTarget" {
-                Duration::from_secs(10)
+            if method == self.0 {
+                self.1
             } else {
                 Duration::ZERO
             }
@@ -632,7 +632,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_observer_attach_does_not_block_other_tabs() -> TestResult {
-        let tab = ScriptedTab::new(SlowAttach);
+        let tab = ScriptedTab::new(DelayedMethod(
+            "Target.attachToTarget",
+            Duration::from_secs(10),
+        ));
         let run = ScriptedRun::over(&tab).await?;
         let pw = &run.playwright;
         for _ in 0..3 {
@@ -668,26 +671,31 @@ mod tests {
         Ok(())
     }
 
-    struct SlowDiscovery;
-    impl TabScript for SlowDiscovery {
-        fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
-            ProbeAnswer::unexpected()
-        }
-
-        fn delay(&self, method: &str, _params: &Value) -> Duration {
-            if method == "Target.getTargets" {
-                Duration::from_secs(4)
-            } else {
-                Duration::ZERO
-            }
-        }
+    #[tokio::test(start_paused = true)]
+    async fn page_frames_reuses_an_unanswered_sync_even_with_no_new_events() -> TestResult {
+        let tab = ScriptedTab::new(DelayedMethod("Target.getTargets", Duration::from_secs(4)));
+        let run = ScriptedRun::over(&tab).await?;
+        time::sleep(Duration::from_millis(10)).await;
+        let op = Op::from_name("page.frames").ok_or("page.frames is an op")?;
+        let frames = || {
+            run.playwright.invoke(
+                &run.env,
+                op,
+                json!({"call":{"timeoutMs":1000},"page":run.page}),
+            )
+        };
+        assert_eq!(frames().await?, json!({}));
+        let retry = time::Instant::now();
+        assert_eq!(frames().await?, json!({}));
+        assert_eq!(retry.elapsed(), Duration::ZERO);
+        Ok(())
     }
 
     /// Stall discovery independently of attach. An event after the watcher
     /// subscribed keeps this tab's fence ahead of the log until it recovers.
     #[tokio::test(start_paused = true)]
     async fn page_frames_leaves_time_for_fallback_and_recovers() -> TestResult {
-        let tab = ScriptedTab::new(SlowDiscovery);
+        let tab = ScriptedTab::new(DelayedMethod("Target.getTargets", Duration::from_secs(4)));
         let run = ScriptedRun::over(&tab).await?;
         time::sleep(Duration::from_millis(10)).await;
         tab.emit(
@@ -715,11 +723,7 @@ mod tests {
             start.elapsed() < Duration::from_secs(1),
             "reserve time for fallback"
         );
-        assert!(
-            run.env
-                .calls()
-                .contains(&test_env::EnvCall::FramesIncomplete)
-        );
+        assert!(run.env.calls().contains(&EnvCall::FramesIncomplete));
         let retry = time::Instant::now();
         assert_eq!(frames().await?, json!({}));
         assert_eq!(

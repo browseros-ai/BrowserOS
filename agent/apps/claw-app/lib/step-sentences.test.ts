@@ -413,6 +413,12 @@ describe('SDK run audit rows', () => {
     expect(all[3]?.sentence).toBe('Profile selection failed in this script')
     expect(all[4]?.sentence).toBe('The event wait timed out in this script')
     expect(describeSteps([wait]).steps).toHaveLength(1)
+    const catalog = { ...call('run'), dispatchKey: second.dispatchKey }
+    expect(
+      describeSteps([second, catalog, wait]).steps.flatMap(
+        (step) => step.dispatchIds,
+      ),
+    ).toContain(wait.dispatchId)
     expect(
       describeSteps([second, { ...wait, sessionId: 'other' }]).steps,
     ).toHaveLength(2)
