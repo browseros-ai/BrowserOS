@@ -294,39 +294,7 @@ function AddAccount({
   )
 }
 
-/** One app that isn't connected yet. */
-export function AvailableConnector({
-  connector,
-  onConnect,
-}: {
-  connector: Connector
-  onConnect: () => void
-}) {
-  return (
-    <li className="flex items-center gap-3 rounded-xl border border-border-2 bg-card px-4 py-3 shadow-card">
-      <ConnectorLogo connector={connector} />
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="wrap-anywhere font-semibold text-[15px] text-cyanotype-ink">
-          {connector.name}
-        </span>
-        <span className="wrap-anywhere text-[13.5px] text-ink-3">
-          {connector.summary}
-        </span>
-      </span>
-      {connector.addAccount === 'plan_required' ? (
-        <UpgradeLink />
-      ) : (
-        <ConnectButton
-          label="Connect"
-          ariaLabel={`Connect ${connector.name}`}
-          onClick={onConnect}
-        />
-      )}
-    </li>
-  )
-}
-
-function ConnectButton({
+export function ConnectButton({
   label,
   ariaLabel,
   onClick,
@@ -348,7 +316,8 @@ function ConnectButton({
   )
 }
 
-function UpgradeLink() {
+/** What stands in for a button the plan doesn't include. */
+export function UpgradeLink() {
   return (
     <NavLink
       to="/pro"

@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'bun:test'
-import type { ConnectorAccount } from '@browseros/claw-api'
+import type { Connector, ConnectorAccount } from '@browseros/claw-api'
 import { ApiResponseError } from '@browseros/claw-api-client'
 import {
   accountCountLine,
   connectedOn,
   differentProjectLine,
   isLoginKey,
+  matchConnectors,
   sameAccountLabels,
   saveKeyFailure,
+  unconnectedApps,
 } from './connectors.helpers'
 
 function account(overrides: Partial<ConnectorAccount> = {}): ConnectorAccount {
@@ -29,6 +31,57 @@ function refusal(status: number, body: Record<string, unknown>) {
     ...body,
   })
 }
+
+function connector(overrides: Partial<Connector> = {}): Connector {
+  return {
+    id: 'gmail',
+    name: 'Gmail',
+    summary: 'Read mail.',
+    addAccount: 'allowed',
+    accounts: [],
+    ...overrides,
+  }
+}
+
+describe('unconnectedApps', () => {
+  it('tests that it keeps the order, leaves out connected apps, and gives each the plan’s answer', () => {
+    const app = (id: string) => ({ id, name: id, summary: '' })
+    const list = unconnectedApps(
+      {
+        setup: 'ready',
+        connect: 'plan_required',
+        apps: [app('slack'), app('gmail'), app('jira')],
+      },
+      [connector({ accounts: [account()] })],
+    )
+    expect(list.map(({ id }) => id)).toEqual(['slack', 'jira'])
+    for (const { addAccount, accounts } of list) {
+      expect([addAccount, accounts]).toEqual(['plan_required', []])
+    }
+  })
+})
+
+describe('matchConnectors', () => {
+  const byId = connector({ id: 'mailbox', name: 'Inbox', summary: '' })
+  const byCategory = connector({ id: 'a', name: 'A', category: 'Email' })
+  const byName = connector({ id: 'b', name: 'Émail Café', summary: '' })
+  const all = [byId, byCategory, byName]
+
+  it('tests that names come first and each group keeps its order', () => {
+    expect(matchConnectors(all, 'mail')).toEqual([byName, byId, byCategory])
+  })
+
+  it('tests that case and accents make no difference on either side', () => {
+    expect(matchConnectors(all, 'cafe')).toEqual([byName])
+    expect(matchConnectors(all, 'CAFÉ')).toEqual([byName])
+    expect(matchConnectors(all, 'cafe\u0301')).toEqual([byName])
+  })
+
+  it('tests that no search keeps everything, and a missing category is no word', () => {
+    expect(matchConnectors(all, '')).toEqual(all)
+    expect(matchConnectors(all, 'undefined')).toEqual([])
+  })
+})
 
 describe('accountCountLine', () => {
   const statuses = (...list: ConnectorAccount['status'][]) =>

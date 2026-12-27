@@ -20,13 +20,10 @@ import { Card } from '@/components/motion/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AccountDialog, type AccountTarget } from './AccountDialog'
 import { ConnectDialog } from './ConnectDialog'
-import {
-  type AccountHandlers,
-  AvailableConnector,
-  ConnectorCard,
-} from './ConnectorCard'
+import { type AccountHandlers, ConnectorCard } from './ConnectorCard'
 import { useConnectFlow } from './connect.hooks'
 import { type ConnectorsData, useConnectorsData } from './connectors.data'
+import { MoreApps } from './MoreApps'
 import { RequestCard } from './RequestCard'
 import { SetupSection } from './SetupSection'
 
@@ -141,11 +138,14 @@ function ConnectorLists({
   handlers: AccountHandlers
   titleRef: Ref<HTMLHeadingElement>
 }) {
-  const { yours, more, search } = data
+  const { yours, more, hasEveryApp, search } = data
   const ready = data.overview?.setup === 'ready'
   const searching = search.query !== ''
   const settled = searching && !search.isPending && !search.isError
   const found = yours.length + more.length
+  // Kept with its search, so another search starts short and clearing it goes
+  // back to the list as it was left.
+  const [openedFor, setOpenedFor] = useState<string | null>(null)
 
   return (
     <>
@@ -153,7 +153,7 @@ function ConnectorLists({
         <AppSearch typed={search.typed} onType={search.setTyped} />
       ) : null}
       <p role="status" className="sr-only">
-        {settled
+        {settled && !search.isTyping
           ? `${found} ${found === 1 ? 'app matches' : 'apps match'} “${search.query}”`
           : ''}
       </p>
@@ -207,18 +207,15 @@ function ConnectorLists({
       ) : null}
 
       {ready && more.length > 0 ? (
-        <Group title="More apps">
-          <div className="@container">
-            <ul className="grid @min-[606px]:grid-cols-2 gap-3">
-              {more.map((connector) => (
-                <AvailableConnector
-                  key={connector.id}
-                  connector={connector}
-                  onConnect={() => handlers.onConnect(connector)}
-                />
-              ))}
-            </ul>
-          </div>
+        // Only the full list is worth counting: the featured apps alone would
+        // say there are six.
+        <Group title="More apps" count={hasEveryApp ? more.length : undefined}>
+          <MoreApps
+            connectors={more}
+            showsAll={openedFor === search.query}
+            onShowAll={() => setOpenedFor(search.query)}
+            onConnect={handlers.onConnect}
+          />
         </Group>
       ) : null}
     </>
@@ -252,10 +249,12 @@ function AppSearch({
 
 function Group({
   title,
+  count,
   titleRef,
   children,
 }: {
   title: string
+  count?: number
   titleRef?: Ref<HTMLHeadingElement>
   children: ReactNode
 }) {
@@ -267,6 +266,9 @@ function Group({
         className="font-bold text-[19px] text-cyanotype-ink tracking-[-0.015em] outline-none"
       >
         {title}
+        {count === undefined ? null : (
+          <span className="font-medium text-ink-3"> · {count}</span>
+        )}
       </h2>
       {children}
     </section>

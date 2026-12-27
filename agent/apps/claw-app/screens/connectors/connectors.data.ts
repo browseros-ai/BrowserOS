@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-import type { Connector, ConnectorsOverview } from '@browseros/claw-api'
+import type {
+  Connector,
+  ConnectorsCatalog,
+  ConnectorsOverview,
+  ConnectorsSetupState,
+} from '@browseros/claw-api'
 import {
   skipToken,
   type UseQueryResult,
@@ -17,15 +22,22 @@ import {
   storeConnectors,
   useConnectorSearch,
   useConnectors,
+  useConnectorsCatalog,
   useConnectorsPage,
 } from '@/modules/api/connectors.hooks'
-import { splitConnectors } from './connectors.helpers'
+import {
+  matchConnectors,
+  splitConnectors,
+  unconnectedApps,
+} from './connectors.helpers'
 
 const SEARCH_DEBOUNCE_MS = 250
 /** While someone is signing in, the page follows along instead of waiting for focus. */
 const OPEN_REQUEST_POLL_MS = 2000
 /** How long the matches of a search that worked are used again without asking. */
 const SEARCH_FRESH_MS = 30_000
+/** How long the full list of apps is used again without asking. */
+const CATALOG_FRESH_MS = 10 * 60_000
 
 export interface ConnectorsData {
   /** Undefined until the first read arrives. */
@@ -34,6 +46,8 @@ export interface ConnectorsData {
   yours: Connector[]
   /** Connectors that can still be connected, narrowed the same way. */
   more: Connector[]
+  /** Whether `more` is drawn from every app there is, or only from the featured ones. */
+  hasEveryApp: boolean
   isLoading: boolean
   /** The local server didn't answer; `overview` may still hold an earlier read. */
   isError: boolean
@@ -46,6 +60,8 @@ export interface ConnectorsData {
     setTyped: (typed: string) => void
     /** The search the lists show, empty when they show everything. */
     query: string
+    /** The matches are ahead of the typing, so it is too early to speak their count. */
+    isTyping: boolean
     isPending: boolean
     isError: boolean
     isRetrying: boolean
@@ -53,7 +69,17 @@ export interface ConnectorsData {
   }
 }
 
-/** The Connectors page's one data hook: setup, the two lists, and the search. */
+/**
+ * The Connectors page's one data hook: setup, the two lists, and the search.
+ *
+ *   overview ──► setup, Your apps ─────────────┐
+ *   catalog ───► every app, searched here ─────┼─► the two lists
+ *   no catalog ► the overview's featured apps, │
+ *                searched by the server ───────┘
+ *
+ * The catalog only ever adds to the page. Until it arrives, or when it can't be
+ * read, the overview alone fills both lists and nothing is said about it.
+ */
 export function useConnectorsData(): ConnectorsData {
   const queryClient = useQueryClient()
   // Sign-ins and expiry happen outside this page, so every focus reads again with 30 s freshness.
@@ -63,17 +89,23 @@ export function useConnectorsData(): ConnectorsData {
       query.state.data?.request ? OPEN_REQUEST_POLL_MS : false,
   })
   useIncomingRequest(overview)
+  const setup = overview.data?.setup
+  const catalog = useCatalog(setup)
   const [isManualRetry, setIsManualRetry] = useState(false)
   const [typed, setTyped] = useState('')
+  // What was typed last time the typing stopped.
   const [submitted, setSubmitted] = useState('')
   // Searching needs a key that works. While it can't, the box is gone and nobody
   // could clear a filter, so the search is set aside: it neither runs nor hides
   // saved accounts. It applies again when the box is back, still filled in.
-  const isAvailable = overview.data?.setup === 'ready'
-  const query = isAvailable ? submitted : ''
+  const isAvailable = setup === 'ready'
+  // Matching on the page costs nothing, so it keeps up with every letter.
+  const wanted = catalog ? typed.trim() : submitted
+  const query = isAvailable ? wanted : ''
+  const asksServer = query !== '' && !catalog
   // Its own read beside the overview, so a failed search never takes the page down.
   const results = useConnectorSearch({
-    variables: query ? { query } : skipToken,
+    variables: asksServer ? { query } : skipToken,
     placeholderData: (previous) => previous,
     // A reply from an outage is asked for again as soon as the search is back.
     staleTime: (found) =>
@@ -89,14 +121,14 @@ export function useConnectorsData(): ConnectorsData {
   }, [typed, submitted])
 
   const searchUnreachable =
-    query !== '' &&
-    !results.isPlaceholderData &&
-    results.data?.setup === 'unreachable'
-  const searchFailed = query !== '' && (results.isError || searchUnreachable)
+    !results.isPlaceholderData && results.data?.setup === 'unreachable'
+  const searchFailed = asksServer && (results.isError || searchUnreachable)
 
-  const all = overview.data?.connectors ?? []
+  const listed = overview.data?.connectors ?? []
   // Until the first matches arrive, or when a search fails, everything stays on screen.
-  const shown = query && !searchFailed ? (results.data?.connectors ?? all) : all
+  const shown =
+    asksServer && !searchFailed ? (results.data?.connectors ?? listed) : listed
+  const lists = splitConnectors(shown)
 
   const retry = () => {
     if (isManualRetry) return
@@ -112,13 +144,24 @@ export function useConnectorsData(): ConnectorsData {
       } finally {
         setIsManualRetry(false)
       }
-      if (query) void results.refetch()
+      if (asksServer) void results.refetch()
+      // After the overview, whose retry has the server renew a list that failed,
+      // so this one doesn't send it to the provider twice. A read that the
+      // recovery already set off is enough.
+      void queryClient.invalidateQueries(
+        { queryKey: useConnectorsCatalog.getKey() },
+        { cancelRefetch: false },
+      )
     })()
   }
 
   return {
     overview: overview.data,
-    ...splitConnectors(shown),
+    yours: catalog ? matchConnectors(lists.yours, query) : lists.yours,
+    more: catalog
+      ? matchConnectors(unconnectedApps(catalog, lists.yours), query)
+      : lists.more,
+    hasEveryApp: catalog !== undefined,
     isLoading: overview.isPending,
     isError: overview.isError,
     isRetrying: overview.isFetching || isManualRetry,
@@ -132,13 +175,33 @@ export function useConnectorsData(): ConnectorsData {
         if (!next.trim()) setSubmitted('')
       },
       query,
-      isPending:
-        query !== '' && (results.isPending || results.isPlaceholderData),
+      isTyping: query !== '' && query !== submitted,
+      isPending: asksServer && (results.isPending || results.isPlaceholderData),
       isError: searchFailed,
-      isRetrying: query !== '' && results.isFetching,
+      isRetrying: asksServer && results.isFetching,
       retry: () => void results.refetch(),
     },
   }
+}
+
+/** Every app there is, or undefined while the page has to do without the list. */
+function useCatalog(
+  setup: ConnectorsSetupState | undefined,
+): ConnectorsCatalog | undefined {
+  const { data } = useConnectorsCatalog({
+    // Read beside the overview, not after it, so the page fills in once. When
+    // the overview says no key works there is nothing to list until one does.
+    enabled: setup === undefined || setup === 'ready',
+    // A list from before the key worked, or from before an upgrade, is asked
+    // for again whenever the page is opened or comes back to the front.
+    staleTime: ({ state }) =>
+      state.data?.setup === 'ready' && state.data.connect === 'allowed'
+        ? CATALOG_FRESH_MS
+        : 0,
+    // Leaving the page for a while doesn't use up the ten minutes.
+    gcTime: CATALOG_FRESH_MS,
+  })
+  return data && data.apps.length > 0 ? data : undefined
 }
 
 /**
