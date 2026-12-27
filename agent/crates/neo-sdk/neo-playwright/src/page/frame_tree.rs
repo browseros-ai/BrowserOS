@@ -309,12 +309,11 @@ pub(crate) async fn frames(
         // A stale list, even marked incomplete, would detach children the
         // prelude has already learned from a fresher navigation snapshot.
         // An absent tree keeps that cache and asks for a new read.
-        let list = if caught_up {
-            pw.event_hub().tab_frames(&target)
+        let (answer, own_tree) = if caught_up {
+            answer(scope, &target, pw.event_hub().tab_frames(&target))
         } else {
-            None
+            unanswered(scope, "the watcher did not confirm synchronization")
         };
-        let (answer, own_tree) = answer(scope, &target, list);
         if answer.incomplete.is_some() || answer.frames.is_none() {
             pw.reseed_frames(target, own_tree);
         }
@@ -359,6 +358,22 @@ async fn synchronize_frames(pw: &Playwright, scope: &OpScope<'_>, target: &Targe
     }
 }
 
+/// Both a missing tree and unconfirmed watcher progress preserve the
+/// script's cache. Keep the reason distinct in the server's frame warning.
+fn unanswered(scope: &OpScope<'_>, reason: &'static str) -> (PageFrames, bool) {
+    scope.frames_incomplete();
+    scope.log(format!(
+        "frame tree unavailable: {reason}. Keeping the previous frames"
+    ));
+    (
+        PageFrames {
+            frames: None,
+            incomplete: None,
+        },
+        true,
+    )
+}
+
 /// `page.frames()`'s answer from `tab`'s list, and whether the tab's own tree should be read
 /// again even if the list's seeds all landed: it has no main frame, or a frame whose parent it
 /// does not know. Neither a list that is not whole nor a missing one is silent: the op's record is
@@ -370,19 +385,7 @@ async fn synchronize_frames(pw: &Playwright, scope: &OpScope<'_>, target: &Targe
 fn answer(scope: &OpScope<'_>, tab: &TargetId, list: Option<TabFrameList>) -> (PageFrames, bool) {
     let Some(list) = list.filter(|list| list.frames.first().is_some_and(|main| main.id.0 == tab.0))
     else {
-        scope.frames_incomplete();
-        // Debug notes, never stored in the run's record (the mark above is); neo-server logs those
-        // starting `frame tree` at warn (operation_guard).
-        scope.log(
-            "frame tree not known yet: no event or seed of the tab named its main frame; its \
-             frames stay as they were"
-                .to_owned(),
-        );
-        let answer = PageFrames {
-            frames: None,
-            incomplete: None,
-        };
-        return (answer, true);
+        return unanswered(scope, "no event or seed identified the main frame");
     };
     let (frames, orphans) = parents_first(list.frames);
     let incomplete = !list.whole || orphans > 0;

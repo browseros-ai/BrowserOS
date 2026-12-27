@@ -702,6 +702,17 @@ mod tests {
         assert_eq!(frames().await?, json!({}));
         let retry = time::Instant::now();
         assert_eq!(frames().await?, json!({}));
+        let notes = run
+            .env
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                EnvCall::Note(note) if note.starts_with("frame tree ") => Some(note),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|note| note.contains("watcher")));
         assert_eq!(retry.elapsed(), Duration::ZERO);
         Ok(())
     }
