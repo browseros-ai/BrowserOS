@@ -829,6 +829,100 @@ describe('searching for an app', () => {
   })
 })
 
+describe('a search the page can no longer offer', () => {
+  const box = () =>
+    container.querySelector('input[type="search"]') as HTMLInputElement | null
+  const DEBOUNCED = 300
+
+  /** Coming back to the page reads the overview again, and nothing else. */
+  async function readAgain(name: string) {
+    overview = async () => fixture(name)
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
+  }
+
+  function expectNoSearchLeft() {
+    expect(box()).toBeNull()
+    expect(clean(container.querySelector('p[role="status"]'))).toBe('')
+    for (const words of ['No apps match', 'Couldn’t search', '“']) {
+      expect(text()).not.toContain(words)
+    }
+  }
+
+  for (const [failure, says] of [
+    ['connectors-unreachable', 'Your accounts are still saved.'],
+    ['connectors-key-rejected', 'Composio didn’t accept that key.'],
+  ] as const) {
+    it(`tests that ${failure} drops the matches and shows the saved accounts`, async () => {
+      await mount('connectors-accounts')
+      await type(box(), 'slack')
+      await settle(DEBOUNCED)
+      expect(section('Your apps')).toBeNull()
+
+      await readAgain(failure)
+      expect(text()).toContain(says)
+      expect(clean(section('Your apps'))).toContain('work@example.test')
+      expectNoSearchLeft()
+    })
+
+    it(`tests that ${failure} drops “no match”, and the search is back with the page`, async () => {
+      await mount('connectors-accounts')
+      await type(box(), 'zzz')
+      await settle(DEBOUNCED)
+      expect(text()).toContain('No apps match “zzz”.')
+
+      await readAgain(failure)
+      expect(clean(section('Your apps'))).toContain('work@example.test')
+      expectNoSearchLeft()
+      // Nobody can see this search, so nothing asks the provider for it.
+      await settle(DEBOUNCED)
+      expect(queries.filter((query) => query === 'zzz')).toHaveLength(1)
+
+      // What narrows the lists and what the box says come back together.
+      await readAgain('connectors-accounts')
+      expect(box()?.value).toBe('zzz')
+      expect(text()).toContain('No apps match “zzz”.')
+      await type(box(), '')
+      await settle()
+      expect(clean(section('Your apps'))).toContain('Google Calendar')
+      expect(clean(section('More apps'))).toContain('Slack')
+    })
+
+    it(`tests that a search that failed with ${failure} is made again on recovery`, async () => {
+      await mount('connectors-accounts')
+      overview = async () => fixture(failure)
+      await type(box(), 'gmail')
+      await settle(DEBOUNCED)
+
+      await readAgain(failure)
+      expect(clean(section('Your apps'))).toContain('work@example.test')
+      expectNoSearchLeft()
+
+      await readAgain('connectors-accounts')
+      expect(box()?.value).toBe('gmail')
+      expect(text()).not.toContain('Couldn’t search')
+      expect(clean(section('Your apps'))).toContain('personal@example.test')
+      expect(clean(section('Your apps'))).not.toContain('Google Calendar')
+    })
+  }
+
+  it('tests that Try again recovers the page and the search together', async () => {
+    await mount('connectors-accounts')
+    await type(box(), 'slack')
+    await settle(DEBOUNCED)
+    await readAgain('connectors-unreachable')
+
+    overview = async () => fixture('connectors-accounts')
+    await click(button('Try again'))
+    expect(text()).not.toContain('Couldn’t check your apps')
+    expect(box()?.value).toBe('slack')
+    expect(section('Your apps')).toBeNull()
+    expect(clean(section('More apps'))).toContain('Slack')
+  })
+})
+
 describe('keyboard', () => {
   /** What Tab stops at. Nothing sets a positive tabindex, so that is document order. */
   function stops(): Element[] {

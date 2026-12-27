@@ -149,7 +149,7 @@ function ConnectorLists({
 
   return (
     <>
-      {ready ? (
+      {search.isAvailable ? (
         <AppSearch typed={search.typed} onType={search.setTyped} />
       ) : null}
       <p role="status" className="sr-only">

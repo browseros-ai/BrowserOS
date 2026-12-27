@@ -5,12 +5,18 @@
  */
 
 import type { Connector, ConnectorsOverview } from '@browseros/claw-api'
-import { skipToken, useQueryClient } from '@tanstack/react-query'
+import {
+  skipToken,
+  type UseQueryResult,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router'
 import { apiClient } from '@/modules/api/client'
 import {
   storeConnectors,
   useConnectorSearch,
+  useConnectors,
   useConnectorsPage,
 } from '@/modules/api/connectors.hooks'
 import { splitConnectors } from './connectors.helpers'
@@ -18,6 +24,8 @@ import { splitConnectors } from './connectors.helpers'
 const SEARCH_DEBOUNCE_MS = 250
 /** While someone is signing in, the page follows along instead of waiting for focus. */
 const OPEN_REQUEST_POLL_MS = 2000
+/** How long the matches of a search that worked are used again without asking. */
+const SEARCH_FRESH_MS = 30_000
 
 export interface ConnectorsData {
   /** Undefined until the first read arrives. */
@@ -32,6 +40,8 @@ export interface ConnectorsData {
   isRetrying: boolean
   retry: () => void
   search: {
+    /** Whether the page has a search box. Without one, no search applies. */
+    isAvailable: boolean
     typed: string
     setTyped: (typed: string) => void
     /** The search the lists show, empty when they show everything. */
@@ -52,22 +62,31 @@ export function useConnectorsData(): ConnectorsData {
     refetchInterval: (query) =>
       query.state.data?.request ? OPEN_REQUEST_POLL_MS : false,
   })
+  useIncomingRequest(overview)
   const [isManualRetry, setIsManualRetry] = useState(false)
   const [typed, setTyped] = useState('')
-  const [query, setQuery] = useState('')
+  const [submitted, setSubmitted] = useState('')
+  // Searching needs a key that works. While it can't, the box is gone and nobody
+  // could clear a filter, so the search is set aside: it neither runs nor hides
+  // saved accounts. It applies again when the box is back, still filled in.
+  const isAvailable = overview.data?.setup === 'ready'
+  const query = isAvailable ? submitted : ''
   // Its own read beside the overview, so a failed search never takes the page down.
   const results = useConnectorSearch({
     variables: query ? { query } : skipToken,
     placeholderData: (previous) => previous,
+    // A reply from an outage is asked for again as soon as the search is back.
+    staleTime: (found) =>
+      found.state.data?.setup === 'ready' ? SEARCH_FRESH_MS : 0,
   })
 
   // A debounce timer tied to the typed text; the next keystroke or leaving the page clears it.
   useEffect(() => {
     const next = typed.trim()
-    if (!next || next === query) return
-    const timer = setTimeout(() => setQuery(next), SEARCH_DEBOUNCE_MS)
+    if (!next || next === submitted) return
+    const timer = setTimeout(() => setSubmitted(next), SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [typed, query])
+  }, [typed, submitted])
 
   const searchUnreachable =
     query !== '' &&
@@ -105,11 +124,12 @@ export function useConnectorsData(): ConnectorsData {
     isRetrying: overview.isFetching || isManualRetry,
     retry,
     search: {
+      isAvailable,
       typed,
       setTyped: (next) => {
         setTyped(next)
         // Clearing the box shows everything at once; only typing waits.
-        if (!next.trim()) setQuery('')
+        if (!next.trim()) setSubmitted('')
       },
       query,
       isPending:
@@ -119,4 +139,50 @@ export function useConnectorsData(): ConnectorsData {
       retry: () => void results.refetch(),
     },
   }
+}
+
+/**
+ * Reads the page again when a request it doesn't have turns up. The page polls
+ * only while it knows of an open request, so while it stays in front, word of
+ * the first one has to come from outside it:
+ *
+ *   sidebar's poll ──► the idle overview names a request ──┐
+ *   notification ────► `?request=<id>` in the address ─────┴─► one page read
+ *
+ * Each read answers one of those events. The page's own reads can reach the
+ * provider, so a timer here would have an idle page polling it.
+ */
+function useIncomingRequest({
+  data,
+  dataUpdatedAt,
+  refetch,
+}: UseQueryResult<ConnectorsOverview>): void {
+  const queryClient = useQueryClient()
+  const [params] = useSearchParams()
+  const linked = params.get('request')
+  // Disabled, so it only watches what the sidebar's poll puts in the cache.
+  const idle = useConnectors({ enabled: false })
+  const waiting = idle.data?.request?.id
+  const shown = data?.request?.id
+
+  // Only a newer idle read counts: an older one may name a request the page
+  // already saw end. If this read fails, or one already on its way misses the
+  // request, the next idle read brings it back here.
+  useEffect(() => {
+    if (!waiting || waiting === shown) return
+    if (idle.dataUpdatedAt > dataUpdatedAt) {
+      void refetch({ cancelRefetch: false })
+    }
+  }, [waiting, shown, idle.dataUpdatedAt, dataUpdatedAt, refetch])
+
+  // A notification can put its link here before the sidebar's next poll. The
+  // cache is read at that moment, not followed: a link stays in the address
+  // after its request ends, and that is no reason to look for it again.
+  useEffect(() => {
+    if (!linked) return
+    const page = queryClient.getQueryData<ConnectorsOverview>(
+      useConnectorsPage.getKey(),
+    )
+    if (page?.request?.id !== linked) void refetch({ cancelRefetch: false })
+  }, [linked, queryClient, refetch])
 }

@@ -34,7 +34,12 @@ import { parseHTML } from 'linkedom'
 import { MotionGlobalConfig } from 'motion/react'
 import { act, type ReactNode } from 'react'
 import type { Root } from 'react-dom/client'
-import { MemoryRouter, useLocation } from 'react-router'
+import {
+  MemoryRouter,
+  type NavigateFunction,
+  useLocation,
+  useNavigate,
+} from 'react-router'
 
 const FIXTURES = join(
   import.meta.dir,
@@ -61,10 +66,15 @@ let overview: ConnectorsOverview
 let reply: Reply | undefined
 let sent: [call: string, ...details: unknown[]][]
 let reads: number
+/** The page's own reads, the ones that may reach the provider. */
+let pageReads: number
+/** Set to make the page's own reads fail while the sidebar's still answer. */
+let pageReadFails: boolean
 let toasts: { title?: ReactNode; description?: ReactNode }[]
 let opened: unknown[]
 let captured: unknown[]
 let address: string
+let navigate: NavigateFunction
 
 /** Records a change, then makes its answer what later reads return too. */
 async function change(...call: [string, ...unknown[]]) {
@@ -79,9 +89,19 @@ async function change(...call: [string, ...unknown[]]) {
 mock.module('@/modules/api/client', () => ({
   ...api,
   apiClient: async () => ({
-    getConnectors: async ({ query }: { query?: string } = {}) => {
+    getConnectors: async ({
+      query,
+      refresh,
+    }: {
+      query?: string
+      refresh?: string
+    } = {}) => {
       if (!query) {
         reads += 1
+        if (refresh === 'foreground') {
+          pageReads += 1
+          if (pageReadFails) throw new TypeError('Failed to fetch')
+        }
         return overview
       }
       const everything = [...overview.connectors, NOTION]
@@ -110,6 +130,9 @@ mock.module('@/modules/analytics/posthog', () => ({
 }))
 
 const { connectToastHost } = await import('@/modules/toast/toast')
+const { useWaitingConnectAsk } = await import(
+  '@/modules/attention/attention.hooks'
+)
 const { Connectors } = await import('./Connectors')
 
 /** An app only a search knows: no account, and not featured. */
@@ -144,6 +167,8 @@ beforeEach(async () => {
   reply = undefined
   sent = []
   reads = 0
+  pageReads = 0
+  pageReadFails = false
   toasts = []
   opened = []
   captured = []
@@ -265,10 +290,21 @@ async function settle(ms = 0) {
 function Address() {
   const { pathname, search } = useLocation()
   address = `${pathname}${search}`
+  navigate = useNavigate()
   return null
 }
 
-async function mount(name?: string, at = '/connectors') {
+/** The part of the sidebar that watches for asks, with its real hook and poll. */
+function Sidebar() {
+  useWaitingConnectAsk()
+  return null
+}
+
+async function mount(
+  name?: string,
+  at = '/connectors',
+  beside: ReactNode = null,
+) {
   if (name) overview = fixture(name)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   await act(async () => {
@@ -276,6 +312,7 @@ async function mount(name?: string, at = '/connectors') {
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={[at]}>
           <Address />
+          {beside}
           <Connectors />
         </MemoryRouter>
       </QueryClientProvider>,
@@ -289,6 +326,26 @@ async function poll(next: ConnectorsOverview) {
   overview = next
   await act(async () => {
     await client.refetchQueries({ queryKey: ['api', 'connectors'] })
+  })
+  await settle()
+}
+
+/** The sidebar's own poll, without waiting five seconds. The page isn't asked to read. */
+async function sidebarPoll(next: ConnectorsOverview) {
+  overview = next
+  await act(async () => {
+    await client.refetchQueries({
+      queryKey: ['api', 'connectors'],
+      exact: true,
+    })
+  })
+  await settle()
+}
+
+/** What a notification does to a tab already on the page: only its address changes. */
+async function follow(link: string) {
+  await act(async () => {
+    await navigate(link)
   })
   await settle()
 }
@@ -652,6 +709,88 @@ describe('asked by an agent', () => {
     overview = withRequest('request-asked', { connector: 'notion' })
     await mount()
     expect(heading()).toBe('Connect Notion')
+  })
+})
+
+describe('an ask that arrives while the page is already open', () => {
+  const LINK = '/connectors?request=req_asked_1'
+  const title = () => container.querySelector('h1')
+  const open = () => mount('accounts', '/connectors', <Sidebar />)
+
+  it('tests that the first ask opens its form, and its link brings it back, on the same page', async () => {
+    await open()
+    const before = title()
+    expect(before).not.toBeNull()
+    expect(dialog()).toBeNull()
+
+    await sidebarPoll(fixture('request-asked'))
+    expect(heading()).toBe('Connect Google Calendar')
+    expect(field().value).toBe('work')
+    expect(clean(shown())).toContain('Block the showtime on your work calendar')
+
+    await press('Escape')
+    expect(dialog()).toBeNull()
+    await follow(LINK)
+    expect(heading()).toBe('Connect Google Calendar')
+    expect(title()).toBe(before)
+    expect(sent).toEqual([])
+  })
+
+  it('tests that a link opens the form before the sidebar has heard of the ask', async () => {
+    await open()
+    const before = title()
+    overview = fixture('request-asked')
+    await follow(LINK)
+    expect(heading()).toBe('Connect Google Calendar')
+    expect(field().value).toBe('work')
+    expect(title()).toBe(before)
+    expect(pageReads).toBe(2)
+  })
+
+  it('tests that the next ask surfaces after the first one is over', async () => {
+    await open()
+    await sidebarPoll(fixture('request-asked'))
+    reply = fixture('ended-cancelled')
+    await click(button('Not now'))
+    expect(dialog()).toBeNull()
+
+    await sidebarPoll(
+      withRequest('request-asked', { id: 'req_asked_2', connector: 'notion' }),
+    )
+    expect(heading()).toBe('Connect Notion')
+    await follow('/connectors?request=req_asked_2')
+    expect(heading()).toBe('Connect Notion')
+  })
+
+  it('tests that a page read that failed is made again at the next poll', async () => {
+    await open()
+    pageReadFails = true
+    await sidebarPoll(fixture('request-asked'))
+    expect(dialog()).toBeNull()
+
+    pageReadFails = false
+    await sidebarPoll(fixture('request-asked'))
+    expect(heading()).toBe('Connect Google Calendar')
+  })
+
+  it('tests that polls without a new ask never make the page read', async () => {
+    await open()
+    expect(pageReads).toBe(1)
+    for (let count = 0; count < 3; count += 1) {
+      await sidebarPoll(fixture('accounts'))
+    }
+    expect(pageReads).toBe(1)
+
+    // A link to a request that is over is looked up once, then left alone.
+    await follow('/connectors?request=req_over')
+    expect(pageReads).toBe(2)
+    for (let count = 0; count < 3; count += 1) {
+      await sidebarPoll(fixture('accounts'))
+    }
+    // Longer than the poll of an open request, which must not have started.
+    await settle(2200)
+    expect(pageReads).toBe(2)
+    expect(dialog()).toBeNull()
   })
 })
 
