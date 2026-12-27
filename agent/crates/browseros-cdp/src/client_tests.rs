@@ -143,6 +143,11 @@ async fn serve_browser(stream: TcpStream) {
             }),
             // Never answered, like an evaluation whose promise never settles.
             Some("Fixture.never") => continue,
+            Some("Target.attachToTarget") => {
+                // The session was created, but its id arrives past the client's normal timeout.
+                tokio::time::sleep(Duration::from_millis(2100)).await;
+                json!({"sessionId":"late"})
+            }
             // Answers with the exact text the params give, `{id}` replaced by the request's id,
             // as Chromium writes a reply serde cannot read.
             Some("Fixture.answer_raw") => {
@@ -440,6 +445,15 @@ async fn bound_raw_send_rejects_invalid_parameters_without_mutation() {
         .await
         .unwrap_or_else(|err| panic!("query browser state: {err}"));
     assert_eq!(state["mutations"], 0);
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn an_observer_keeps_its_reply_slot_until_the_browser_identifies_the_session() {
+    let browser = LoopbackBrowser::start().await;
+    let client = browser.connect().await;
+    let reply = client.attach_observer_at_epoch(client.epoch(), "tab").await;
+    assert_eq!(reply, Ok(json!({"sessionId":"late"})));
     client.disconnect().await;
 }
 

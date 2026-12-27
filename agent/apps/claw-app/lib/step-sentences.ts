@@ -304,8 +304,17 @@ function pageLabel(
   return hostOf(url)
 }
 
+function isProfileSelection(row: RecordedCall, meta: Args) {
+  return (
+    row.toolName === 'browser_target' &&
+    meta.browserMethod === 'neo.selectProfile'
+  )
+}
+
 export function isBehindTheScenes(dispatch: RecordedCall): boolean {
   const { tool, args } = normalizeCall(dispatch)
+  const meta = parseMeta(dispatch.resultMeta)
+  if (meta.isError === true && isProfileSelection(dispatch, meta)) return false
   if (ALWAYS_HIDDEN.has(tool) || BROWSER_CHECKS.has(tool)) return true
   if (LISTING_TOOLS.has(tool)) {
     const action = stringArg(args, 'action') ?? 'list'
@@ -392,6 +401,53 @@ function describeNavigation(tool: string, args: Args, page?: string): string {
   return target ? `Opened ${target}` : 'Opened a new page'
 }
 
+const SCRIPT_FAILURES = {
+  invalidProfile: {
+    script:
+      'Invalid profile selection. Check the profile ID, exact unique name or window options.',
+    step: 'Profile selection failed in this script',
+    matches: isProfileSelection,
+  },
+  eventTimeout: {
+    script:
+      'Timed out waiting for a browser event. Check what happened before retrying.',
+    step: 'The event wait timed out in this script',
+    matches: (row: RecordedCall) => row.toolName === 'sdk.operation',
+  },
+} as const
+
+/** Only the server can link an uncaught error to an operation. Never show
+ * raw diagnostic data or infer what event a script was waiting for. */
+function scriptFailure(row: ToolDispatchRow, meta: Args) {
+  if (
+    meta.isError !== true ||
+    meta.cancelled === true ||
+    meta.cancellationKind ||
+    connectorStepOf(meta)
+  )
+    return
+  const reason = meta.scriptFailure
+  if (typeof reason !== 'string' || !Object.hasOwn(SCRIPT_FAILURES, reason))
+    return
+  const label = SCRIPT_FAILURES[reason as keyof typeof SCRIPT_FAILURES]
+  if (
+    (isSdkRun(row) && stringArg(meta, 'sdkRunId')) ||
+    (row.parentDispatchId && label.matches(row, meta))
+  )
+    return label
+}
+
+/** Keep expanded and copied details on the same closed vocabulary as the
+ * sentence. Other audit fields, including legacy rows, retain their bytes. */
+export function stepResultMeta(row: ToolDispatchRow) {
+  const meta = parseJson(row.resultMeta)
+  if (!isArgs(meta)) return undefined
+  if (!Object.hasOwn(meta, 'scriptFailure')) return row.resultMeta
+  // Re-encode even accepted values so duplicate JSON keys cannot expose earlier bytes.
+  if (!scriptFailure(row, meta)) delete meta.scriptFailure
+  return JSON.stringify(meta)
+}
+
 /** One recorded call as a past-tense sentence. */
 export function describeStep(dispatch: ToolDispatchRow): string {
   const meta = parseMeta(dispatch.resultMeta)
@@ -404,6 +460,12 @@ export function describeStep(dispatch: ToolDispatchRow): string {
   const connector = connectorStepOf(meta)
   if (connector) return describeConnectorStep(connector)
   if (meta.isError === true) {
+    const failure = scriptFailure(dispatch, meta)
+    if (failure)
+      return dispatch.toolName === 'run' ? failure.script : failure.step
+    if (isProfileSelection(dispatch, meta)) {
+      return 'Couldn’t select the browser profile'
+    }
     const where = hostOf(dispatch.url) ?? page
     return where ? `Something went wrong on ${where}` : 'Something went wrong'
   }
@@ -570,6 +632,56 @@ function sdkRunKey(
   return undefined
 }
 
+type ParentRunEntry = ToolDispatchRow | 'ambiguous'
+
+export type ParentRunIndex = ReadonlyMap<string, ParentRunEntry>
+
+/** Top-level `run` dispatches are the only rows eligible for local run-source lookup. */
+export function isTopLevelRun(row: ToolDispatchRow): boolean {
+  return row.toolName === 'run' && row.parentDispatchId == null
+}
+
+export function parentRunKey(sessionId: string, dispatchKey: string): string {
+  return `${sessionId}\0${dispatchKey}`
+}
+
+/**
+ * Index top-level `run` rows by `(sessionId, dispatchKey)` across the full session list.
+ * Duplicate keys mark the entry ambiguous so callers refuse to guess which run owns a child.
+ */
+export function indexParentRuns(
+  dispatches: readonly ToolDispatchRow[],
+): ParentRunIndex {
+  const index = new Map<string, ParentRunEntry>()
+  for (const row of dispatches) {
+    if (!isTopLevelRun(row) || !row.dispatchKey) continue
+    const key = parentRunKey(row.sessionId, row.dispatchKey)
+    index.set(key, index.has(key) ? 'ambiguous' : row)
+  }
+  return index
+}
+
+/** Collapse the repeated failure only in summaries. Keep orphaned, caught
+ * and ambiguous steps visible even if runs were interleaved or truncated. */
+export function repeatedScriptFailures(dispatches: readonly ToolDispatchRow[]) {
+  const parents = indexParentRuns(dispatches)
+  const repeated = new Set<ToolDispatchRow>()
+  for (const row of dispatches) {
+    if (!row.parentDispatchId) continue
+    const parent = parents.get(
+      parentRunKey(row.sessionId, row.parentDispatchId),
+    )
+    if (!parent || parent === 'ambiguous') continue
+    const reason = scriptFailure(row, parseMeta(row.resultMeta))
+    if (
+      reason &&
+      reason === scriptFailure(parent, parseMeta(parent.resultMeta))
+    )
+      repeated.add(row)
+  }
+  return repeated
+}
+
 /** Resolve correlation before rendering because records from different runs can interleave. */
 function indexRunParents(dispatches: readonly ToolDispatchRow[]) {
   const sdkParents = new Set<string>()
@@ -583,6 +695,25 @@ function indexRunParents(dispatches: readonly ToolDispatchRow[]) {
     }
   }
   return { sdkParents, parentsWithChildren }
+}
+
+/** A successful script with visible children is a wrapper. Keep a failed
+ * script visible even when all of its individual operations succeeded. */
+function isRunWrapper(
+  row: ToolDispatchRow,
+  next: ToolDispatchRow | undefined,
+  runKey: StepContext['runKey'] | undefined,
+  failed: boolean,
+  { sdkParents, parentsWithChildren }: ReturnType<typeof indexRunParents>,
+) {
+  if (row.toolName !== 'run') return false
+  if (runKey === undefined)
+    return isScriptCall(next) && sdkRunKey(next, sdkParents) === undefined
+  return (
+    !failed &&
+    row.dispatchKey !== undefined &&
+    parentsWithChildren.has(row.dispatchKey)
+  )
 }
 
 /** Catalog rows retain their sentence-based folding. SDK rows also need a shared run and tab. */
@@ -642,7 +773,8 @@ export function describeSteps(
   dispatches: readonly ToolDispatchRow[],
   options: { includeHidden?: boolean } = {},
 ): DescribedSteps {
-  const { sdkParents, parentsWithChildren } = indexRunParents(dispatches)
+  const runs = indexRunParents(dispatches)
+  const repeated = repeatedScriptFailures(dispatches)
   const steps: DescribedStep[] = []
   let hiddenCount = 0
   let previousContext: StepContext | undefined
@@ -655,18 +787,14 @@ export function describeSteps(
     const cancelled =
       meta.cancelled === true ||
       meta.cancellationKind === 'cockpit.operator-cancelled'
-    const runKey = sdkRunKey(dispatch, sdkParents)
-    const next = dispatches[index + 1]
-    // The SDK parent carries the failure even when all its operations succeeded.
-    const hidden =
+    const runKey = sdkRunKey(dispatch, runs.sdkParents)
+    const background =
       isBehindTheScenes(dispatch) ||
-      (dispatch.toolName === 'run' &&
-        (runKey === undefined
-          ? isScriptCall(next) && sdkRunKey(next, sdkParents) === undefined
-          : !isError &&
-            dispatch.dispatchKey !== undefined &&
-            parentsWithChildren.has(dispatch.dispatchKey)))
-    hiddenCount += Number(hidden)
+      isRunWrapper(dispatch, dispatches[index + 1], runKey, isError, runs)
+    // The script already explains this failed step. It remains a visible
+    // action in All steps and does not count as background work.
+    hiddenCount += Number(background)
+    const hidden = background || repeated.has(dispatch)
     if (hidden && !options.includeHidden) continue
     const runMark = trackRun(dispatch, hidden)
     // pursue is stamped with its start, so the calls it made sort after it.

@@ -289,7 +289,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.selectProfile",
-        description: "({ browserProfileId?, name?, windowId?, strict? }) → { bound, binding, previous? }. Select a saved profile or window for later runs; pass windowId: null to clear only the window selection. Same plan and browser requirement as neo.listProfiles.",
+        description: "({ browserProfileId?, name?, windowId?, strict? }) → { bound, binding, previous? }. Select a profile or window starting with the next run. Use a browserProfileId from neo.listProfiles() or an exact, unique name. Pass windowId: null to clear only the window selection. Same plan and browser requirement as neo.listProfiles.",
         tool: "browser_target",
         gate: None,
         handler: Handler::Browser(BrowserAction::SelectProfile),

@@ -11,7 +11,7 @@ use crate::{
     ids::DispatchId,
     services::{
         audit::AuditEvent,
-        neo::{OperationName, OperationOutcome, RunOperation, RunOutcome},
+        neo::{OperationName, OperationOutcome, RunOperation, RunOutcome, ScriptFailure},
         screenshots::{PendingJpeg, StepPicture},
         skill_draft::redact::sanitize_page,
     },
@@ -174,17 +174,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
                 // The cockpit reads positional arguments as a script call.
                 // Preserve that shape without storing the script's values.
                 args_json: json!(["[redacted]"]).to_string(),
-                result_meta: operation.host_meta.clone().unwrap_or_else(|| {
-                    let mut meta = json!({
-                        "isError": matches!(operation.outcome, Some(OperationOutcome::Error)),
-                        "cancelled": matches!(operation.outcome, Some(OperationOutcome::Cancelled)),
-                        "siteHost": site_host,
-                    });
-                    if let Some(tokens) = operation.page_tokens {
-                        meta["pageTokens"] = json!(tokens);
-                    }
-                    meta.to_string()
-                }),
+                result_meta: step_meta(operation, site_host),
                 duration_ms: operation.duration_ms.unwrap_or(0).max(0),
                 created_at: Some(operation.started_at),
                 dispatch_id: DispatchId::new(),
@@ -206,6 +196,39 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
         "SDK run steps projection completed"
     );
     PendingSteps { notes, events }
+}
+
+/// Preserve the host's separate allow-list (especially connector rows).
+/// The optional label is computed from the SDK trace, never from host text.
+fn step_meta(operation: &RunOperation, site_host: Option<&str>) -> String {
+    let mut meta = if let Some(raw) = &operation.host_meta {
+        if operation.script_failure.is_none() {
+            return raw.clone();
+        }
+        let Ok(object @ serde_json::Value::Object(_)) = serde_json::from_str(raw) else {
+            return raw.clone();
+        };
+        object
+    } else {
+        let mut meta = json!({
+            "isError": matches!(operation.outcome, Some(OperationOutcome::Error)),
+            "cancelled": matches!(operation.outcome, Some(OperationOutcome::Cancelled)),
+            "siteHost": site_host,
+        });
+        if let Some(tokens) = operation.page_tokens {
+            meta["pageTokens"] = json!(tokens);
+        }
+        meta
+    };
+    if let Some(reason) = operation.script_failure {
+        // Encoding invalid input can fail before the host records its
+        // allow-listed method. The exact trace match proves that method too.
+        if matches!(reason, ScriptFailure::InvalidProfile) {
+            meta["browserMethod"] = json!("neo.selectProfile");
+        }
+        meta["scriptFailure"] = json!(reason);
+    }
+    meta.to_string()
 }
 
 fn site_host(raw: &str) -> Option<String> {

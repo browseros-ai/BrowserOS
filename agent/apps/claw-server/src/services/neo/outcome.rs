@@ -58,10 +58,57 @@ pub(super) fn outcome(reply: CallToolResult) -> Result<RunOutcome, EngineUnavail
     })
 }
 
+/// The only fields needed to correlate the script's failure with the trace.
+/// Read separately from mandatory run metadata so missing or newer fields
+/// can never turn an otherwise usable MCP reply into an engine error.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EscapingError<'a> {
+    pub operation_id: &'a str,
+    pub code: &'a str,
+}
+
+impl RunOutcome {
+    pub(super) fn escaping_error(&self) -> Option<EscapingError<'_>> {
+        if self.status != RunStatus::Error || self.reply.is_error != Some(true) {
+            return None;
+        }
+        let error = self.reply.meta.as_ref()?.0.get(RUN_META)?.get("error")?;
+        let escaping = EscapingError::deserialize(error).ok()?;
+        let id: neo_trace::OperationId = escaping.operation_id.parse().ok()?;
+        (id.seq > 0 && id.run.to_string() == self.run_id).then_some(escaping)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn history_ignores_unusable_error_links_without_changing_the_reply() -> anyhow::Result<()> {
+        let run = neo_trace::RunId::new();
+        let other = neo_trace::OperationId::new(neo_trace::RunId::new(), 1);
+        for error in [
+            json!(null),
+            json!({"code":"wait_timeout"}),
+            json!({"code":"wait_timeout","operationId":other}),
+            json!({"code":"wait_timeout","operationId":7}),
+            json!({"code":"invalid_input","operationId":"unknown"}),
+            json!({"code":[],"operationId":neo_trace::OperationId::new(run, 1)}),
+        ] {
+            let value = json!({
+                "content":[], "isError": true,
+                "_meta": { RUN_META: {
+                    "id":run, "status":"error", "effects":"none", "tasks":[], "error":error
+                }}
+            });
+            let result = outcome(serde_json::from_value(value.clone())?)?;
+            assert!(result.escaping_error().is_none());
+            assert_eq!(serde_json::to_value(result.reply)?, value);
+        }
+        Ok(())
+    }
 
     #[test]
     fn run_reply_preserves_value_and_failed_task_touches() -> Result<(), Box<dyn std::error::Error>>

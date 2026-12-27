@@ -150,6 +150,13 @@ struct Inner {
     link_task: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Only passive root attaches outlive the configured request timeout. Their
+/// reply identifies a browser resource the observer must eventually release.
+enum ReplyDeadline {
+    Request,
+    Disconnect,
+}
+
 impl CdpClient {
     pub async fn connect(opts: ConnectOptions) -> Result<Self, CdpError> {
         let (events_tx, _) = broadcast::channel(4096);
@@ -250,7 +257,7 @@ impl CdpClient {
         params: Value,
         session: Option<&SessionId>,
     ) -> Result<Value, CdpError> {
-        self.send_with_epoch(None, method, params, session)
+        self.send_with_epoch(None, method, params, session, ReplyDeadline::Request)
             .await?
             .decode()
     }
@@ -265,9 +272,15 @@ impl CdpClient {
         params: Value,
         session: Option<&SessionId>,
     ) -> Result<Value, CdpError> {
-        self.send_with_epoch(Some(expected_epoch), method, params, session)
-            .await?
-            .decode()
+        self.send_with_epoch(
+            Some(expected_epoch),
+            method,
+            params,
+            session,
+            ReplyDeadline::Request,
+        )
+        .await?
+        .decode()
     }
 
     /// Sends one command and returns its result as the text the browser wrote, for a caller
@@ -280,7 +293,8 @@ impl CdpClient {
         params: Value,
         session: Option<&SessionId>,
     ) -> Result<RawReply, CdpError> {
-        self.send_with_epoch(None, method, params, session).await
+        self.send_with_epoch(None, method, params, session, ReplyDeadline::Request)
+            .await
     }
 
     /// [`Self::send_raw`] on the socket incarnation `expected_epoch`, as [`Self::send_at_epoch`].
@@ -291,8 +305,32 @@ impl CdpClient {
         params: Value,
         session: Option<&SessionId>,
     ) -> Result<RawReply, CdpError> {
-        self.send_with_epoch(Some(expected_epoch), method, params, session)
-            .await
+        self.send_with_epoch(
+            Some(expected_epoch),
+            method,
+            params,
+            session,
+            ReplyDeadline::Request,
+        )
+        .await
+    }
+
+    /// Attach once per target on a background task. The caller must keep
+    /// polling until the session can be detached or its socket is gone.
+    pub async fn attach_observer_at_epoch(
+        &self,
+        expected_epoch: u64,
+        target: &str,
+    ) -> Result<Value, CdpError> {
+        self.send_with_epoch(
+            Some(expected_epoch),
+            "Target.attachToTarget",
+            json!({"targetId": target, "flatten": true}),
+            None,
+            ReplyDeadline::Disconnect,
+        )
+        .await?
+        .decode()
     }
 
     async fn send_with_epoch(
@@ -301,6 +339,7 @@ impl CdpClient {
         method: &str,
         params: Value,
         session: Option<&SessionId>,
+        deadline: ReplyDeadline,
     ) -> Result<RawReply, CdpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let mut frame = serde_json::Map::new();
@@ -319,6 +358,7 @@ impl CdpClient {
             method,
             session,
             Message::Text(Value::Object(frame).to_string().into()),
+            deadline,
         )
         .await
     }
@@ -389,6 +429,7 @@ impl CdpClient {
                 method,
                 session,
                 Message::Text(frame.into()),
+                ReplyDeadline::Request,
             )
             .await?;
         Ok(response.into_json())
@@ -465,6 +506,7 @@ impl CdpClient {
         method: &str,
         session: Option<&SessionId>,
         message: Message,
+        deadline: ReplyDeadline,
     ) -> Result<RawReply, CdpError> {
         let (reply, rx) = oneshot::channel();
         let pending = Pending {
@@ -503,6 +545,9 @@ impl CdpClient {
         };
 
         send_result?;
+        if let ReplyDeadline::Disconnect = deadline {
+            return rx.await.unwrap_or(Err(CdpError::ConnectionLost));
+        }
         match timeout(self.inner.opts.request_timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_closed)) => Err(CdpError::ConnectionLost),

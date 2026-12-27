@@ -8,6 +8,7 @@ import {
   indexParentRuns,
   isRedactedArgsPlaceholder,
   isTopLevelRun,
+  logEntryText,
   otherRunArgs,
   preciseOffset,
   runSourceErrorMessage,
@@ -243,5 +244,35 @@ describe('runSourceErrorMessage', () => {
     expect(runSourceErrorMessage(new Error('network'))).toBe(
       'Could not load the script.',
     )
+  })
+})
+
+describe('copying script failures', () => {
+  it('copies the same fixed explanation and rejects unexpected diagnostic values', () => {
+    const row = makeRow({
+      toolName: 'run',
+      argsJson: '{"code":"[redacted]"}',
+      resultMeta: JSON.stringify({
+        sdkRunId: 'r',
+        isError: true,
+        scriptFailure: 'eventTimeout',
+      }),
+    })
+    expect(logEntryText(row, 0)).toContain('waiting for a browser event')
+    const malformed = {
+      ...row,
+      resultMeta: JSON.stringify({
+        sdkRunId: 'r',
+        isError: true,
+        scriptFailure: { message: 'secret-canary' },
+      }),
+    }
+    expect(logEntryText(malformed, 0)).not.toContain('secret-canary')
+    const truncated = {
+      ...malformed,
+      resultMeta: malformed.resultMeta.slice(0, -1),
+    }
+    expect(logEntryText(truncated, 0)).not.toContain('secret-canary')
+    expect(logEntryText(malformed, 0)).toContain('Something went wrong')
   })
 })

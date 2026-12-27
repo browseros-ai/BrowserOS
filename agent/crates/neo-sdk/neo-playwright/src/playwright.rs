@@ -547,14 +547,15 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::time;
 
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use browseros_core::{TabId, TargetId};
 
     use super::Playwright;
-    use crate::events::EventScope;
-    use crate::test_env::{self, TestEnv};
+    use crate::events::{EventHub, EventScope};
+    use crate::test_env::{self, EnvCall, TestEnv};
     use crate::test_support::{
         ProbeAnswer, SCRIPTED_MAIN, ScriptedRun, ScriptedTab, TabScript, TestResult,
     };
@@ -612,6 +613,168 @@ mod tests {
         assert!(pw.withholds_replay(id), "the receiver was unknown");
         assert!(!pw.withholds_picture(id), "this was ordinary script input");
         assert_eq!(tab.sent("Input.insertText"), 2, "both inserts should land");
+        Ok(())
+    }
+
+    struct DelayedMethod(&'static str, Duration);
+    impl TabScript for DelayedMethod {
+        fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
+            ProbeAnswer::unexpected()
+        }
+
+        fn delay(&self, method: &str, _params: &Value) -> Duration {
+            if method == self.0 {
+                self.1
+            } else {
+                Duration::ZERO
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_observer_attach_does_not_block_other_tabs() -> TestResult {
+        let tab = ScriptedTab::new(DelayedMethod(
+            "Target.attachToTarget",
+            Duration::from_secs(10),
+        ));
+        let run = ScriptedRun::over(&tab).await?;
+        let pw = &run.playwright;
+        for _ in 0..3 {
+            time::sleep(Duration::from_millis(300)).await;
+            tab.emit(
+                "Target.targetCreated",
+                json!({ "targetInfo": {
+                    "type": "page", "targetId": "other", "url": "https://other.test/"
+                }}),
+            );
+            assert!(
+                pw.synchronize_events(pw.event_fence(), &EventScope::Every)
+                    .await,
+                "the watcher should consume events before the attach reply"
+            );
+        }
+        assert_eq!(
+            tab.sent("Target.attachToTarget"),
+            1,
+            "ticks must share the in-flight attach"
+        );
+        assert_eq!(
+            tab.slowed_in_flight(),
+            1,
+            "the browser still owes the reply"
+        );
+        time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            tab.sent("Target.setAutoAttach"),
+            1,
+            "the released session observes workers once"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_frames_reuses_an_unanswered_sync_even_with_no_new_events() -> TestResult {
+        let tab = ScriptedTab::new(DelayedMethod("Target.getTargets", Duration::from_secs(4)));
+        let mut run = ScriptedRun::over(&tab).await?;
+        // Give the reader a complete, older main-only snapshot while the
+        // real watcher is stuck. Returning it would detach a newer iframe.
+        let (hub, mut writer) = EventHub::new();
+        let target = TargetId(SCRIPTED_MAIN.to_owned());
+        writer.seed_frames(
+            &target,
+            json!({"frameTree":{"frame":{
+                "id":SCRIPTED_MAIN, "loaderId":"old", "url":"https://old.test/"
+            }}}),
+        );
+        assert!(hub.tab_frames(&target).is_some_and(|list| list.whole));
+        Arc::get_mut(&mut run.playwright)
+            .ok_or("sole reader")?
+            .events = hub;
+        time::sleep(Duration::from_millis(10)).await;
+        let op = Op::from_name("page.frames").ok_or("page.frames is an op")?;
+        let frames = || {
+            run.playwright.invoke(
+                &run.env,
+                op,
+                json!({"call":{"timeoutMs":1000},"page":run.page}),
+            )
+        };
+        assert_eq!(frames().await?, json!({}));
+        let retry = time::Instant::now();
+        assert_eq!(frames().await?, json!({}));
+        let notes = run
+            .env
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                EnvCall::Note(note) if note.starts_with("frame tree ") => Some(note),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|note| note.contains("watcher")));
+        assert_eq!(retry.elapsed(), Duration::ZERO);
+        Ok(())
+    }
+
+    /// Stall discovery independently of attach. An event after the watcher
+    /// subscribed keeps this tab's fence ahead of the log until it recovers.
+    #[tokio::test(start_paused = true)]
+    async fn page_frames_leaves_time_for_fallback_and_recovers() -> TestResult {
+        let tab = ScriptedTab::new(DelayedMethod("Target.getTargets", Duration::from_secs(4)));
+        let run = ScriptedRun::over(&tab).await?;
+        time::sleep(Duration::from_millis(10)).await;
+        tab.emit(
+            "Target.targetInfoChanged",
+            json!({"targetInfo":{
+                "type":"page","targetId":SCRIPTED_MAIN,"url":"https://a.test/"
+            }}),
+        );
+        let pw = &run.playwright;
+        let op = Op::from_name("page.frames").ok_or("page.frames is an op")?;
+        let frames = || {
+            pw.invoke(
+                &run.env,
+                op,
+                json!({"call":{"timeoutMs":1000},"page":run.page}),
+            )
+        };
+        let start = time::Instant::now();
+        assert_eq!(
+            frames().await?,
+            json!({}),
+            "an unknown tree preserves the prelude cache"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "reserve time for fallback"
+        );
+        assert!(run.env.calls().contains(&EnvCall::FramesIncomplete));
+        let retry = time::Instant::now();
+        assert_eq!(frames().await?, json!({}));
+        assert_eq!(
+            retry.elapsed(),
+            Duration::ZERO,
+            "no second wait for the stalled fence"
+        );
+        time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            frames().await?.pointer("/frames/0/id"),
+            Some(&json!(SCRIPTED_MAIN))
+        );
+        let missing = pw
+            .invoke(
+                &run.env,
+                op,
+                json!({"call":{},"page":{"$neo":"page","tab":404}}),
+            )
+            .await;
+        assert!(missing.is_err(), "a closed tab fails admission");
+        run.env.abort("cancelled");
+        assert!(
+            frames().await.is_err(),
+            "a cancelled read cannot use the cache"
+        );
         Ok(())
     }
 

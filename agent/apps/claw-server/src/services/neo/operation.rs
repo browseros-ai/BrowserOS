@@ -56,6 +56,15 @@ impl ConnectorAudit {
     }
 }
 
+/// Shared History is broadly readable. Only these fixed labels may cross
+/// from an escaping SDK error to the script and its exact failing step.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ScriptFailure {
+    InvalidProfile,
+    EventTimeout,
+}
+
 /// SDK metadata shared by replay ownership claims and redacted cockpit child rows.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +73,9 @@ pub struct RunOperation {
     pub id: String,
     #[serde(skip)]
     pub(crate) host_meta: Option<String>,
+    // Host collection enriches host_meta independently after the trace is read.
+    #[serde(skip)]
+    pub(crate) script_failure: Option<ScriptFailure>,
     #[serde(skip)]
     pub(crate) page_tokens: Option<usize>,
     pub parent_id: Option<String>,
@@ -118,6 +130,7 @@ impl RunOperation {
             id,
             name: OperationName::host(method),
             host_meta: None,
+            script_failure: None,
             page_tokens: None,
             tab_id: tab.map(|tab| tab.0),
             parent_id: None,
@@ -235,6 +248,7 @@ impl RunOperation {
     pub(super) fn from_trace(
         row: neo_trace::OperationRow,
         page_state: Option<&neo_trace::PageState>,
+        escaping: Option<&super::outcome::EscapingError<'_>>,
     ) -> Self {
         use neo_trace::{Delivery, Effect, Outcome};
         let started_at = row.started_at.millis();
@@ -250,8 +264,27 @@ impl RunOperation {
                 title: page_title,
             },
         );
+        let id = row.id.to_string();
+        // Classify before unknown operations collapse to sdk.operation. The
+        // exact id includes the run, so a caught error cannot explain another
+        // throw, even if both errors have the same code.
+        let script_failure = escaping.and_then(|escaped| {
+            let error = row.error.as_ref()?;
+            if escaped.operation_id != id
+                || escaped.code != error.code
+                || !matches!(row.outcome, Some(Outcome::Error))
+            {
+                return None;
+            }
+            match (row.name.as_str(), error.code.as_str()) {
+                ("neo.selectProfile", "invalid_input") => Some(ScriptFailure::InvalidProfile),
+                ("events.wait", "wait_timeout") => Some(ScriptFailure::EventTimeout),
+                _ => None,
+            }
+        });
         Self {
-            id: row.id.to_string(),
+            id,
+            script_failure,
             parent_id: row.parent.map(|id| id.to_string()),
             host_meta: None,
             page_tokens: None,
@@ -457,7 +490,7 @@ pub enum OperationOutcome {
 
 impl From<neo_trace::OperationRow> for RunOperation {
     fn from(row: neo_trace::OperationRow) -> Self {
-        Self::from_trace(row, None)
+        Self::from_trace(row, None, None)
     }
 }
 

@@ -19,7 +19,11 @@ import {
   CollapsibleIndicator,
   CollapsibleTrigger,
 } from '@/components/motion/collapsible'
-import { describeStep, isBehindTheScenes } from '@/lib/step-sentences'
+import {
+  describeStep,
+  isBehindTheScenes,
+  stepResultMeta,
+} from '@/lib/step-sentences'
 import { cn } from '@/lib/utils'
 import { type ToolDispatchRow, useRunSource } from '@/modules/api/audit.hooks'
 import {
@@ -66,7 +70,7 @@ export function StepLogRow({
     : childScriptNotice
       ? undefined
       : row.argsJson
-  const details = [argsForDetails, row.resultMeta]
+  const details = [argsForDetails, stepResultMeta(row)]
     .filter((json): json is string => Boolean(json))
     .map(prettyJson)
     .join('\n\n')
@@ -100,7 +104,8 @@ export function StepLogRow({
         </span>
         <span
           className={cn(
-            'truncate text-[14px]',
+            'min-w-0 text-[14px]',
+            outcome === 'failed' ? 'text-pretty' : 'truncate',
             outcome === 'failed'
               ? 'text-red-ink'
               : hidden

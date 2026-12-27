@@ -55,12 +55,13 @@
 //!   entries reach no listener there either: one is passed on only under a console lease on its
 //!   tab (`event_op.rs`, `lease_runtime`, says why).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, iter, mem};
 
-use browseros_cdp::CdpEvent;
+use browseros_cdp::{CdpError, CdpEvent};
 use browseros_core::{
     BrowserSession, BrowserView, CoreError, FrameId, PageId, ProtocolSession, RuntimeLease,
     SessionId, TabId, TargetId,
@@ -258,21 +259,29 @@ impl Requests {
         fence: EventFence,
         scope: EventScope,
     ) -> bool {
-        let (done, wait) = oneshot::channel();
-        if self
-            .sender
-            .send(WatcherRequest {
-                closed,
-                handed_back,
-                fence,
-                scope,
-                done,
-            })
-            .is_err()
-        {
-            return true;
-        }
+        let wait = self.queue(closed, handed_back, fence, scope);
         time::timeout(SYNCHRONIZE_BOUND, wait).await.is_ok()
+    }
+
+    /// Queue independently of the caller's deadline so a frame read that
+    /// stops waiting can still tell when its request was answered.
+    fn queue(
+        &self,
+        closed: Option<TargetId>,
+        handed_back: Option<(TargetId, String)>,
+        fence: EventFence,
+        scope: EventScope,
+    ) -> oneshot::Receiver<()> {
+        let (done, wait) = oneshot::channel();
+        // If the watcher is gone, dropping the sender resolves the wait too.
+        let _ = self.sender.send(WatcherRequest {
+            closed,
+            handed_back,
+            fence,
+            scope,
+            done,
+        });
+        wait
     }
 }
 
@@ -292,6 +301,17 @@ impl WatcherHandle {
         self.requests
             .ask(None, None, fence, EventScope::Every)
             .await;
+    }
+
+    /// A tab-scoped synchronization whose acknowledgment can outlast
+    /// the frame enumeration that asked for it.
+    pub(crate) fn synchronize_tab(&self, target: TargetId) -> oneshot::Receiver<()> {
+        self.requests.queue(
+            None,
+            None,
+            self.requests.fence(),
+            EventScope::Tabs(vec![target]),
+        )
     }
 
     /// A handle no watcher answers, for tests.
@@ -459,6 +479,10 @@ struct Watcher {
     /// a tab no session of core's is on reports its frames too; crash recovery observes commits on
     /// one, including after reconnect. Page `Runtime` always stays off.
     root_observers: HashMap<SessionId, RootObserver>,
+    /// The loop owns registration. A task waiting on CDP owns only the eventual reply.
+    observer_tx: Option<UnboundedSender<ObserverReply>>,
+    observing: HashMap<TargetId, PendingObserver>,
+    observer_retry: HashMap<TargetId, Instant>,
     /// Core may attach concurrently. One source per native target prevents each CDP session
     /// from publishing the same lifecycle transition; OOPIFs have their own native target.
     lifecycle_sources: LifecycleSources,
@@ -529,6 +553,12 @@ enum LineItem {
         read: TreeRead,
         answer: TreeAnswer,
     },
+    /// Apply an attach reply only after earlier events, including a detach or
+    /// close behind a seed. Like a read it holds no broadcast position itself.
+    Observer {
+        started: u64,
+        reply: Box<ObserverReply>,
+    },
     /// An event of the tab read at broadcast `position` and held behind the reads before it.
     Event { position: u64, event: Arc<CdpEvent> },
     /// The tab's `load` or `DOMContentLoaded`, read at broadcast `position` while its main frame
@@ -542,7 +572,7 @@ impl LineItem {
     fn position(&self) -> Option<u64> {
         match self {
             Self::Event { position, .. } | Self::Load { position, .. } => Some(*position),
-            Self::Read { .. } => None,
+            Self::Read { .. } | Self::Observer { .. } => None,
         }
     }
 }
@@ -648,8 +678,26 @@ enum FrameLog {
     On { lease: LogLease },
 }
 
+/// Chromium can announce both our session and core's before our attach answers.
+/// Until the reply identifies ours, remember their wire order without making a
+/// silent session the lifecycle source. A detached candidate leaves `sessions`.
+#[derive(Default)]
+struct PendingObserver {
+    ticket: Arc<()>,
+    early: Vec<SessionId>,
+}
+
+/// Carries the passive session back to the sole writer. Until registration,
+/// dropping a successful reply detaches it, even after watcher shutdown.
+struct ObserverReply {
+    target: TargetId,
+    ticket: Arc<()>,
+    observer: Result<RootObserver, CdpError>,
+}
+
 /// The watcher owns only this root attachment, fenced to the socket that created it.
 struct RootObserver {
+    session: SessionId,
     target: TargetId,
     root: ProtocolSession,
     recovery: RecoveryObservation,
@@ -674,6 +722,22 @@ impl Drop for RootObserver {
         if let RecoveryObservation::Enabling(task) = &self.recovery {
             task.abort();
         }
+        // A late reply may be rejected or sit in the channel when the watcher stops.
+        // In every case the reply owns cleanup until the watcher takes the observer.
+        if let Ok(runtime) = Handle::try_current() {
+            let root = self.root.clone();
+            let session = self.session.clone();
+            runtime.spawn(async move {
+                let _ = time::timeout(
+                    Duration::from_secs(1),
+                    root.send_value(
+                        "Target.detachFromTarget",
+                        json!({"sessionId": session.as_str()}),
+                    ),
+                )
+                .await;
+            });
+        }
     }
 }
 
@@ -682,24 +746,6 @@ impl Drop for Watcher {
         // An attach still out would otherwise outlive the watcher by up to its bound.
         for attach in self.attaching.values() {
             attach.abort();
-        }
-        let observers = mem::take(&mut self.root_observers);
-        if observers.is_empty() {
-            return;
-        }
-        if let Ok(runtime) = Handle::try_current() {
-            runtime.spawn(async move {
-                for (session, observer) in observers {
-                    let _ = time::timeout(
-                        Duration::from_secs(1),
-                        observer.root.send_value(
-                            "Target.detachFromTarget",
-                            json!({"sessionId": session.as_str()}),
-                        ),
-                    )
-                    .await;
-                }
-            });
         }
     }
 }
@@ -914,6 +960,9 @@ impl Watcher {
             recorded: RecordedReports::default(),
             worker_script_events: None,
             root_observers: HashMap::new(),
+            observer_tx: None,
+            observing: HashMap::new(),
+            observer_retry: HashMap::new(),
             lifecycle_sources: LifecycleSources::default(),
             frames: HashMap::new(),
             contexts: HashMap::new(),
@@ -946,6 +995,8 @@ impl Watcher {
         let (mut bindings, calls_before) = self.browser.cdp_events_targeted_counted(BINDING_CALLED);
         let (seeded, mut trees) = mpsc::unbounded_channel();
         self.seeded = Some(seeded);
+        let (observer_tx, mut observers) = mpsc::unbounded_channel();
+        self.observer_tx = Some(observer_tx);
         let (recovering, mut recovered) = mpsc::unbounded_channel();
         self.recovering = Some(recovering);
         self.progress.start(before, calls_before);
@@ -956,10 +1007,7 @@ impl Watcher {
             tokio::select! {
                 received = events.recv() => match received {
                     Ok(event) => {
-                        if let Some(event) = self.hold(event) {
-                            self.handle(&event).await;
-                        }
-                        self.progress.handled(1);
+                        self.ingest(event).await;
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         self.lost_events();
@@ -1006,6 +1054,13 @@ impl Watcher {
                     // answered once the line lets it go (`answer_deferred`).
                     self.deferred.extend(batch);
                     self.answer_deferred();
+                }
+                Some(reply) = observers.recv() => {
+                    // Apply already broadcast closes, detaches and URL changes before
+                    // deciding whether this session is still allowed to observe.
+                    let fence = EventFence(self.browser.cdp_events_broadcast());
+                    self.drain_through(&mut events, fence).await;
+                    self.observer_ready(reply).await;
                 }
                 Some(opened) = found.recv() => self.found(opened),
                 Some(order) = orders.recv() => self.order(order).await,
@@ -1089,6 +1144,26 @@ impl Watcher {
         self.baselines.events_lost();
     }
 
+    async fn ingest(&mut self, event: Arc<CdpEvent>) {
+        // An unacknowledged observer has no Page, Runtime or auto-attach.
+        // These reports therefore identify a concurrent foreground session,
+        // even before core finishes enabling its domains and caches the session.
+        if (event.method.starts_with("Page.")
+            || event.method.starts_with("Runtime.")
+            || event.method == "Target.attachedToTarget")
+            && let Some(session) = &event.session_id
+        {
+            self.promote_candidate(session).await;
+        }
+        if event.method == "Browser.downloadWillBegin" && !self.observing.is_empty() {
+            self.seed_download_candidates().await;
+        }
+        if let Some(event) = self.hold(event) {
+            self.handle(&event).await;
+        }
+        self.progress.handled(1);
+    }
+
     /// Handles the queued broadcast events up to `fence`: every event broadcast before whoever
     /// asked took it. It stops there even while more are queued, so a page that keeps sending
     /// events (frames that attach and detach all the time) cannot hold a request past the
@@ -1098,10 +1173,7 @@ impl Watcher {
             // Counted as the run loop counts, so ops waiting on `progress` see these too.
             match events.try_recv() {
                 Ok(event) => {
-                    if let Some(event) = self.hold(event) {
-                        self.handle(&event).await;
-                    }
-                    self.progress.handled(1);
+                    self.ingest(event).await;
                 }
                 Err(TryRecvError::Lagged(skipped)) => {
                     self.lost_events();
@@ -1261,27 +1333,7 @@ impl Watcher {
             }
         }
         if changed {
-            // Whatever the tabs did while the old socket was down went unseen.
-            self.refused_tabs.clear();
-            self.baselines.events_lost();
-            self.writer.reset_frame_lists();
-            for id in self.worker_sessions.values().cloned().collect::<Vec<_>>() {
-                self.close_worker(&id);
-            }
-            self.worker_sessions.clear();
-            self.worker_runtime.clear();
-            self.frame_logs.clear();
-            self.recorded.clear();
-            self.worker_script_events = None;
-            self.root_observers.clear();
-            self.sessions.clear();
-            self.lifecycle_sources = LifecycleSources::default();
-            self.read_retries.clear();
-            self.failed_reads.clear();
-            self.frames.clear();
-            self.contexts.clear();
-            self.pending_dialogs.clear();
-            self.writer.hub().dialogs().forget_sessions();
+            self.reset_sessions();
         }
         self.browser
             .cdp(
@@ -1300,6 +1352,35 @@ impl Watcher {
             )
             .await;
         Ok(())
+    }
+
+    /// All sessions, including observer replies still in flight, belong to the
+    /// old socket. Discard their ownership before accepting new attachments.
+    fn reset_sessions(&mut self) {
+        // Whatever the tabs did while the old socket was down went unseen.
+        self.refused_tabs.clear();
+        self.baselines.events_lost();
+        self.writer.reset_frame_lists();
+        for id in self.worker_sessions.values().cloned().collect::<Vec<_>>() {
+            self.close_worker(&id);
+        }
+        self.worker_sessions.clear();
+        self.worker_runtime.clear();
+        self.frame_logs.clear();
+        self.recorded.clear();
+        self.worker_script_events = None;
+        self.observing.clear();
+        self.observer_retry.clear();
+        self.page_sessions.clear();
+        self.root_observers.clear();
+        self.sessions.clear();
+        self.lifecycle_sources = LifecycleSources::default();
+        self.read_retries.clear();
+        self.failed_reads.clear();
+        self.frames.clear();
+        self.contexts.clear();
+        self.pending_dialogs.clear();
+        self.writer.hub().dialogs().forget_sessions();
     }
 
     async fn handle(&mut self, event: &CdpEvent) {
@@ -1568,6 +1649,8 @@ impl Watcher {
 
     fn destroyed(&mut self, target: &TargetId) {
         self.refused_tabs.forget(target);
+        self.observing.remove(target);
+        self.observer_retry.remove(target);
         self.root_observers
             .retain(|_, observer| observer.target != *target);
         self.close_worker(target.as_str());
@@ -1601,6 +1684,7 @@ impl Watcher {
         for session in &sessions {
             self.dialog_closed(session);
             self.sessions.remove(session);
+            self.page_sessions.remove(session);
             self.frame_logs.remove(session);
             self.recorded.forget(session);
             self.lifecycle_sources.detach(session);
@@ -1969,26 +2053,12 @@ impl Watcher {
                     return;
                 }
                 let target = TargetId(target_info.target_id);
-                self.lifecycle_sources.attach(&session_id, &target);
-                self.sessions.insert(session_id.clone(), target.clone());
-                self.page_sessions.insert(session_id.clone());
-                if self.lifecycle_sources.accepts(&session_id) {
-                    self.start_seed(&target, &session_id, TreeRead::Page).await;
-                } else if self.writer.hub().main_frame(&target).is_none()
-                    && let Some(source) = self.lifecycle_sources.primary.get(&target).cloned()
-                {
-                    // A run is about to act on a tab whose source never brought a tree (its
-                    // reads and their retries all failed, and the tab neither loaded nor
-                    // committed since): read once more, through the source, so the run's tab
-                    // has its main frame. Nothing goes out while a read of the source is in
-                    // the tab's line (`start_seed`).
-                    let read = if self.root_observers.contains_key(&source) {
-                        TreeRead::Frame
-                    } else {
-                        TreeRead::Page
-                    };
-                    self.start_seed(&target, &source, read).await;
+                if let Some(pending) = self.observing.get_mut(&target) {
+                    pending.early.push(session_id.clone());
+                    self.sessions.insert(session_id, target);
+                    return;
                 }
+                self.core_page(session_id, target).await;
             }
             "iframe" => {
                 if let Some(parent) = parent
@@ -2155,6 +2225,67 @@ impl Watcher {
         }
     }
 
+    /// A browser-level download can precede every domain event on its
+    /// foreground session. Consult only core's local registry before placing
+    /// the begin, so a seed can name a pre-existing same-process child.
+    async fn seed_download_candidates(&mut self) {
+        let candidates: Vec<_> = self
+            .observing
+            .values()
+            .flat_map(|pending| &pending.early)
+            .filter(|session| {
+                !self.page_sessions.contains(*session) && self.sessions.contains_key(*session)
+            })
+            .cloned()
+            .collect();
+        for session in candidates {
+            if self.view.page_for_session(&session).await.is_some() {
+                self.promote_candidate(&session).await;
+            }
+        }
+    }
+
+    /// A foreground domain event or core's own registry proves this is
+    /// not the unarmed observer. A passive attach notification alone cannot.
+    async fn promote_candidate(&mut self, session: &SessionId) {
+        if let Some(target) = self.sessions.get(session)
+            && self
+                .observing
+                .get(target)
+                .is_some_and(|pending| pending.early.contains(session))
+        {
+            self.core_page(session.clone(), target.clone()).await;
+        }
+    }
+
+    /// Enter a foreground page only once its session is distinguishable from
+    /// the passive attach. Its first event must follow its seed in the tab line.
+    async fn core_page(&mut self, session_id: SessionId, target: TargetId) {
+        if self.page_sessions.contains(&session_id) {
+            return;
+        }
+        self.lifecycle_sources.attach(&session_id, &target);
+        self.sessions.insert(session_id.clone(), target.clone());
+        self.page_sessions.insert(session_id.clone());
+        if self.lifecycle_sources.accepts(&session_id) {
+            self.start_seed(&target, &session_id, TreeRead::Page).await;
+        } else if self.writer.hub().main_frame(&target).is_none()
+            && let Some(source) = self.lifecycle_sources.primary.get(&target).cloned()
+        {
+            // A run is about to act on a tab whose source never brought a tree (its
+            // reads and their retries all failed, and the tab neither loaded nor
+            // committed since): read once more, through the source, so the run's tab
+            // has its main frame. Nothing goes out while a read of the source is in
+            // the tab's line (`start_seed`).
+            let read = if self.root_observers.contains_key(&source) {
+                TreeRead::Frame
+            } else {
+                TreeRead::Page
+            };
+            self.start_seed(&target, &source, read).await;
+        }
+    }
+
     /// The tab a session belongs to: from the attach events, else from core's page registry
     /// (a session attached before the watcher started).
     async fn target_of(&mut self, session: &SessionId) -> Option<TargetId> {
@@ -2192,14 +2323,18 @@ impl Watcher {
                     self.observe_recovery(&page.target_id).await;
                     continue;
                 }
-                if self.browser.pages.is_agent_created(&page.page_id).await
-                    || self
-                        .browser
-                        .pages
-                        .get_attached_session(page.page_id.clone())
-                        .await
-                        .is_some()
+                if let Some(core) = self
+                    .browser
+                    .pages
+                    .get_attached_session(page.page_id.clone())
+                    .await
                 {
+                    if let Some(session) = core.session_id() {
+                        self.promote_candidate(session).await;
+                    }
+                    continue;
+                }
+                if self.browser.pages.is_agent_created(&page.page_id).await {
                     continue;
                 }
                 // One door check covers both attaches of an untouched tab: core's full page
@@ -2248,44 +2383,123 @@ impl Watcher {
         self.attaching.insert(target, attach);
     }
 
-    /// Attaches the watcher's own root observer to the untouched tab `target`. It auto-attaches
-    /// the tab's workers and out-of-process frames, as on main. Once the tab's URL is one the door
-    /// allows ([`Self::door_verdict`]), now or on a later `Target.targetInfoChanged`, it is also
-    /// the tab's lifecycle source unless a session of core's came first: `Page` goes on with the
-    /// seed read, sent together, through the tab's line (`seed_observer`), so such a tab reports
-    /// its frames' commits and its tracker lists them before any run reads its tree. `Runtime`
-    /// stays off. Nothing here waits for the tab's renderer: the attach is the browser's to
-    /// answer, and the auto-attach and the seed go out on tasks of their own, so a busy tab
-    /// holds only its line.
+    /// Only one passive attach per tab. Do not time out and reissue this write:
+    /// the browser can already have created the session whose id we still need.
+    /// A browser rejection backs off across discovery passes.
     async fn observe_workers(&mut self, target: TargetId) {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Observed {
-            session_id: SessionId,
+        if self.observing.contains_key(&target)
+            || self.observer_of(&target).is_some()
+            || self
+                .observer_retry
+                .get(&target)
+                .is_some_and(|at| *at > Instant::now())
+        {
+            return;
         }
-        let root = ProtocolSession::root(self.browser.connection()).at_connection_epoch();
-        let reply = root
-            .send_value(
-                "Target.attachToTarget",
-                json!({"targetId": target.as_str(), "flatten": true}),
-            )
-            .await;
-        let Some(Observed { session_id }) = reply.ok().and_then(parse::<Observed>) else {
+        self.observer_retry.remove(&target);
+        let pending = PendingObserver::default();
+        let ticket = Arc::clone(&pending.ticket);
+        self.observing.insert(target.clone(), pending);
+        let connection = self.browser.connection();
+        let root = ProtocolSession::root(Arc::clone(&connection)).at_connection_epoch();
+        let attach = async move {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Observed {
+                session_id: SessionId,
+            }
+            let observer = connection
+                .attach_observer_at_epoch(root.connection_epoch(), target.as_str())
+                .await
+                .and_then(|value| serde_json::from_value::<Observed>(value).map_err(CdpError::from))
+                .map(|observed| RootObserver {
+                    session: observed.session_id,
+                    target: target.clone(),
+                    root,
+                    recovery: RecoveryObservation::Off,
+                    after_crash: false,
+                });
+            ObserverReply {
+                target,
+                ticket,
+                observer,
+            }
+        };
+        if let Some(tx) = self.observer_tx.clone() {
+            drop(tokio::spawn(async move {
+                let _ = tx.send(attach.await);
+            }));
+        } else {
+            // Standalone event-handler tests have no loop to consume replies.
+            self.observer_ready(attach.await).await;
+        }
+    }
+
+    /// Draining the broadcast can put earlier events behind a tree read.
+    /// The reply must join that same line before checking session ownership.
+    async fn observer_ready(&mut self, reply: ObserverReply) {
+        if let Some(line) = self.lines.get_mut(&reply.target) {
+            line.push_back(LineItem::Observer {
+                started: self.progress.events_handled(),
+                reply: Box::new(reply),
+            });
+        } else {
+            self.register_observer(reply).await;
+        }
+    }
+
+    /// An attachment outlives neither its tab nor its socket. Old replies must
+    /// not retire a replacement request, even if discovery saw the same id.
+    async fn register_observer(&mut self, reply: ObserverReply) {
+        let ObserverReply {
+            target,
+            ticket,
+            observer,
+        } = reply;
+        let Entry::Occupied(entry) = self.observing.entry(target.clone()) else {
             return;
         };
-        self.root_observers.insert(
-            session_id.clone(),
-            RootObserver {
-                target: target.clone(),
-                root,
-                // On once its seed came back with a tree, which needs its `Page.enable` to have
-                // succeeded (`read_tree`); `Page` then stays on across a renderer crash (the
-                // browser restores a session's domains on the new renderer), so crash recovery
-                // has nothing left to enable on it (`observe_recovery`).
-                recovery: RecoveryObservation::Off,
-                after_crash: false,
-            },
-        );
+        if !Arc::ptr_eq(&entry.get().ticket, &ticket) {
+            return;
+        }
+        let observer = match observer {
+            Ok(observer) => observer,
+            // A malformed success or ambiguous transport failure gives us no
+            // safe id to detach. Retain the ticket until close or reconnect:
+            // never create a duplicate or mistake the silent session for core.
+            Err(CdpError::Json(_) | CdpError::Timeout { .. } | CdpError::Transport(_)) => return,
+            Err(error) => {
+                let early = entry.remove().early;
+                self.observer_retry
+                    .insert(target.clone(), Instant::now() + RESEED_BACKOFF);
+                if matches!(error, CdpError::Protocol { .. } | CdpError::SessionGone) {
+                    // The browser rejected our attach. The announcements
+                    // received before that reply therefore belong to core.
+                    for session in early {
+                        if self.sessions.get(&session) == Some(&target) {
+                            self.core_page(session, target.clone()).await;
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        let early = entry.remove().early;
+        let session_id = observer.session.clone();
+        if observer.root.connection_epoch() != self.browser.connection().connection_epoch()
+            || self.observer_of(&target).is_some()
+        {
+            return;
+        }
+        for other in &early {
+            if *other != session_id && self.sessions.contains_key(other) {
+                self.core_page(other.clone(), target.clone()).await;
+            }
+        }
+        if early.contains(&session_id) && !self.sessions.contains_key(&session_id) {
+            return;
+        }
+        self.root_observers.insert(session_id.clone(), observer);
         self.sessions.insert(session_id.clone(), target.clone());
         let session = self
             .browser
@@ -2309,7 +2523,11 @@ impl Watcher {
             .await;
         };
         drop(tokio::spawn(arm));
-        if self.door_verdict(&target) == Some(false) {
+        // A recovery observer survives the external reload. Its children
+        // need auto-attach too, even if the crash preceded this reply.
+        if self.crashes.is_crashed(&target) {
+            self.enable_recovery(&target, session_id).await;
+        } else if self.door_verdict(&target) == Some(false) {
             self.seed_observer(&target, &session_id).await;
         }
     }
@@ -2342,43 +2560,14 @@ impl Watcher {
             // A surviving foreground Page session already observes external recovery.
             return;
         }
-        let existing = self
-            .root_observers
-            .iter()
-            .find_map(|(id, observer)| (observer.target == *target).then(|| id.clone()));
-        let session = if let Some(session) = existing {
-            session
+        if let Some(session) = self.observer_of(target) {
+            self.enable_recovery(target, session).await;
         } else {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Observed {
-                session_id: SessionId,
-            }
-            let root = ProtocolSession::root(self.browser.connection()).at_connection_epoch();
-            let reply = time::timeout(
-                RECOVERY_OBSERVE_WAIT,
-                root.send_value(
-                    "Target.attachToTarget",
-                    json!({"targetId": target.as_str(), "flatten": true}),
-                ),
-            )
-            .await;
-            let Some(observed) = reply.ok().and_then(Result::ok).and_then(parse::<Observed>) else {
-                return;
-            };
-            self.root_observers.insert(
-                observed.session_id.clone(),
-                RootObserver {
-                    target: target.clone(),
-                    root,
-                    recovery: RecoveryObservation::Off,
-                    after_crash: false,
-                },
-            );
-            self.sessions
-                .insert(observed.session_id.clone(), target.clone());
-            observed.session_id
-        };
+            self.observe_workers(target.clone()).await;
+        }
+    }
+
+    async fn enable_recovery(&mut self, target: &TargetId, session: SessionId) {
         let refused = self.door_verdict(target) == Some(true);
         let Some(observer) = self.root_observers.get_mut(&session) else {
             return;
@@ -2577,7 +2766,10 @@ impl Watcher {
         if self.door_verdict(tab) == Some(true) {
             return false;
         }
-        let protocol = self.browser.protocol_session(session.clone());
+        let protocol = self
+            .browser
+            .protocol_session(session.clone())
+            .at_connection_epoch();
         let Some(seeded) = self.seeded.clone() else {
             if let Some(tree) = read_tree(&protocol, read).await {
                 self.writer.seed_frames(tab, tree);
@@ -2906,7 +3098,9 @@ impl Watcher {
             let next = self.lines.iter_mut().find_map(|(tab, line)| {
                 let ready = match line.front() {
                     Some(LineItem::Read { answer, .. }) => matches!(answer, TreeAnswer::Back(_)),
-                    Some(LineItem::Event { .. } | LineItem::Load { .. }) => true,
+                    Some(
+                        LineItem::Event { .. } | LineItem::Load { .. } | LineItem::Observer { .. },
+                    ) => true,
                     None => false,
                 };
                 if ready {
@@ -2943,6 +3137,14 @@ impl Watcher {
                         self.retry_later(&tab, session, read);
                     }
                     self.release_downloads().await;
+                }
+                LineItem::Observer { reply, .. } => {
+                    // A seed started here must precede events read after the reply.
+                    let later = self.lines.remove(&tab);
+                    self.register_observer(*reply).await;
+                    if let Some(later) = later {
+                        self.lines.entry(tab).or_default().extend(later);
+                    }
                 }
                 LineItem::Load { kind, .. } => self.record_load(tab, kind),
                 LineItem::Event { event, position } => {
@@ -3588,7 +3790,9 @@ fn place_by_position(line: &mut TabLine, position: u64, item: LineItem) {
             | LineItem::Load {
                 position: queued, ..
             } => *queued < position,
-            LineItem::Read { started, .. } => *started <= position,
+            LineItem::Read { started, .. } | LineItem::Observer { started, .. } => {
+                *started <= position
+            }
         })
         .map_or(0, |last| last + 1);
     line.insert(at, item);
@@ -4935,6 +5139,13 @@ mod crash_tests {
         assert!(
             !watcher.crashes.is_crashed(&target),
             "an external reload can clear remembered refusal after reconnect"
+        );
+        assert!(
+            connection
+                .calls()?
+                .iter()
+                .any(|call| call.method == "Target.setAutoAttach"),
+            "the recovered observer must follow workers and child frames"
         );
         assert!(
             !connection
@@ -6413,6 +6624,224 @@ mod seed_tests {
         );
         assert!(calls.iter().any(|method| method == "Target.setAutoAttach"));
         assert!(!calls.iter().any(|method| method.starts_with("Runtime.")));
+        Ok(())
+    }
+
+    /// Hold the replies on the watcher's return channel. Both attach notifications
+    /// arrive before the passive reply, and core already has a live frame.
+    #[tokio::test]
+    async fn a_foreground_session_reports_while_the_observer_reply_is_missing() -> TestResult {
+        let connection =
+            TestConnection::new([("Target.attachToTarget", json!({"sessionId":"passive"}))]);
+        connection.always("Page.getFrameTree", tree_with("tab", None))?;
+        connection.always("Page.enable", json!({}))?;
+        let (hub, mut watcher, mut trees) = watcher(&connection);
+        let (tx, mut replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        read(&mut watcher, target_created("tab", "https://a.test/")).await;
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        let reply = replies.recv().await.ok_or("no observer reply")?;
+        for id in ["passive", "core"] {
+            watcher.ingest(Arc::new(page_attached(id, "tab"))).await;
+        }
+        let frame = json!({"frameId":"early","parentFrameId":"tab"});
+        watcher
+            .ingest(Arc::new(on("core", "Page.frameAttached", frame.clone())))
+            .await;
+        answer_next(&mut watcher, &mut trees).await?;
+        assert_eq!(records(&hub), ["frameattached early"]);
+        assert!(page_domain_calls(&connection, &SessionId::from("passive"))?.is_empty());
+        watcher.observer_ready(reply).await;
+        answer_next(&mut watcher, &mut trees).await?;
+        read(&mut watcher, on("passive", "Page.frameAttached", frame)).await;
+        assert_eq!(
+            records(&hub),
+            ["frameattached early"],
+            "only the primary publishes"
+        );
+        assert!(!watcher.page_sessions.contains(&SessionId::from("passive")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_early_core_session_s_console_harvest_is_never_live() -> TestResult {
+        let connection = TestConnection::new([]);
+        let (_, mut watcher, _trees) = watcher(&connection);
+        let (tx, _replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        watcher.ingest(Arc::new(page_attached("core", "tab"))).await;
+        watcher
+            .ingest(Arc::new(on(
+                "core",
+                "Runtime.consoleAPICalled",
+                json!({"type":"log","args":[]}),
+            )))
+            .await;
+        assert!(watcher.replayed(&SessionId::from("core"), None, &json!({})));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_early_core_session_seeds_an_existing_child_before_its_download() -> TestResult {
+        let connection = TestConnection::new([]);
+        connection.always(
+            "Browser.getTabs",
+            json!({ "tabs": [{ "tabId": 7, "targetId": "tab", "windowId": 1,
+            "url": "https://a.test/", "title": "A", "isActive": false,
+            "isLoading": false, "loadProgress": 1.0, "isPinned": false, "isHidden": false }] }),
+        )?;
+        for method in [
+            "Page.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+            "Target.setAutoAttach",
+            "Runtime.runIfWaitingForDebugger",
+        ] {
+            connection.always(method, json!({}))?;
+        }
+        connection.always("Page.getFrameTree", tree_with("tab", Some("child")))?;
+        let (hub, mut watcher, mut trees) = watcher(&connection);
+        let (tx, _replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        read(&mut watcher, target_created("tab", "https://a.test/")).await;
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        let page = watcher
+            .view
+            .list_pages()
+            .await?
+            .pages
+            .into_iter()
+            .next()
+            .ok_or("missing page")?;
+        let core = watcher.browser.pages.get_session(page.page_id).await?;
+        watcher
+            .ingest(Arc::new(page_attached(core.session_id.as_str(), "tab")))
+            .await;
+        for event in download("child") {
+            watcher.ingest(Arc::new(event)).await;
+        }
+        assert!(
+            download_pages(&hub).is_empty(),
+            "the seed should hold the begin"
+        );
+        answer_next(&mut watcher, &mut trees).await?;
+        assert_eq!(download_pages(&hub), [Some("tab".to_owned())]);
+        assert!(completed(&hub));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_early_core_session_survives_an_observer_rejection() -> TestResult {
+        let connection = TestConnection::new([("Target.attachToTarget", cdp_error("refused"))]);
+        connection.always("Page.getFrameTree", tree_with("tab", None))?;
+        let (hub, mut watcher, mut trees) = watcher(&connection);
+        let (tx, mut replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        read(&mut watcher, target_created("tab", "https://a.test/")).await;
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        watcher.ingest(Arc::new(page_attached("core", "tab"))).await;
+        watcher
+            .observer_ready(replies.recv().await.ok_or("missing reply")?)
+            .await;
+        let frame = json!({"frameId":"early","parentFrameId":"tab"});
+        watcher
+            .ingest(Arc::new(on("core", "Page.frameAttached", frame)))
+            .await;
+        assert!(watcher.page_sessions.contains(&SessionId::from("core")));
+        answer_next(&mut watcher, &mut trees).await?;
+        assert_eq!(records(&hub), ["frameattached early"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_detach_held_behind_a_core_seed_retires_the_observer_before_arming() -> TestResult {
+        let connection =
+            TestConnection::new([("Target.attachToTarget", json!({"sessionId":"passive"}))]);
+        connection.always("Page.getFrameTree", tree_with("tab", None))?;
+        let (_, mut watcher, mut trees) = watcher(&connection);
+        let (tx, mut replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        read(&mut watcher, target_created("tab", "https://a.test/")).await;
+        watcher.observe_workers(TargetId("tab".to_owned())).await;
+        for id in ["passive", "core"] {
+            watcher.ingest(Arc::new(page_attached(id, "tab"))).await;
+        }
+        let frame = json!({"frameId":"early","parentFrameId":"tab"});
+        watcher
+            .ingest(Arc::new(on("core", "Page.frameAttached", frame)))
+            .await;
+        watcher
+            .ingest(Arc::new(CdpEvent {
+                method: "Target.detachedFromTarget".to_owned(),
+                params: json!({"sessionId":"passive"}),
+                session_id: None,
+            }))
+            .await;
+        watcher
+            .observer_ready(replies.recv().await.ok_or("missing reply")?)
+            .await;
+        answer_next(&mut watcher, &mut trees).await?;
+        settle().await;
+        assert!(
+            connection
+                .calls()?
+                .iter()
+                .all(|call| call.session.as_ref() != Some(&SessionId::from("passive")))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_observer_replies_are_retired_without_arming_a_stale_session() -> TestResult {
+        let connection = TestConnection::new([]);
+        let (_, mut watcher, _trees) = watcher(&connection);
+        let (tx, mut replies) = mpsc::unbounded_channel();
+        watcher.observer_tx = Some(tx);
+        let target = TargetId("tab".to_owned());
+        let mut attach = async |watcher: &mut Watcher| {
+            read(watcher, target_created("tab", "https://a.test/")).await;
+            watcher.observe_workers(target.clone()).await;
+            replies.recv().await.ok_or("no observer reply")
+        };
+        let closed = attach(&mut watcher).await?;
+        watcher.destroyed(&target);
+        let old_socket = attach(&mut watcher).await?;
+        watcher.reset_sessions();
+        let detached = attach(&mut watcher).await?;
+        let session = &detached.observer.as_ref().map_err(Clone::clone)?.session;
+        read(&mut watcher, page_attached(session.as_str(), "tab")).await;
+        read(
+            &mut watcher,
+            CdpEvent {
+                method: "Target.detachedFromTarget".to_owned(),
+                params: json!({"sessionId":session.as_str()}),
+                session_id: None,
+            },
+        )
+        .await;
+        watcher.observer_ready(old_socket).await;
+        watcher.observer_ready(closed).await;
+        watcher.observer_ready(detached).await;
+        let pending = attach(&mut watcher).await?;
+        drop(watcher);
+        drop(pending);
+        settle().await;
+        let calls = connection.calls()?;
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.method != "Target.setAutoAttach"
+                    && !call.method.starts_with("Page."))
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.method == "Target.detachFromTarget")
+                .count(),
+            4,
+            "closed, stale, detached and unclaimed sessions are retired"
+        );
         Ok(())
     }
 

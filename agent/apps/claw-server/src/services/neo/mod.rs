@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
-pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName};
+pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName, ScriptFailure};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;
 pub use session_tasks::TaskKey;
@@ -536,11 +536,12 @@ impl NeoEngine {
         {
             match sdk.operations(id).await {
                 Ok(rows) => {
+                    let escaping = outcome.escaping_error();
                     return rows
                         .into_iter()
                         .map(|row| {
                             let page = outcome.page_states.get(&row.id);
-                            RunOperation::from_trace(row, page)
+                            RunOperation::from_trace(row, page, escaping.as_ref())
                         })
                         .collect();
                 }

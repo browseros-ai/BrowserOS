@@ -19,7 +19,7 @@ import {
   CenterMorphModalTrigger,
 } from '@/components/motion/center-morph-modal'
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs'
-import { isBehindTheScenes } from '@/lib/step-sentences'
+import { isBehindTheScenes, repeatedScriptFailures } from '@/lib/step-sentences'
 import type { ToolDispatchRow } from '@/modules/api/audit.hooks'
 import { StepLogRow } from './StepLogRow'
 import {
@@ -138,7 +138,10 @@ export function StepLogDialog({
 
   const activeFilter: Filter =
     view.filter === 'scripts' && runs.length === 0 ? 'all' : view.filter
-  const main = dispatches.filter((row) => !isBehindTheScenes(row))
+  const repeated = repeatedScriptFailures(dispatches)
+  const main = dispatches.filter(
+    (row) => !repeated.has(row) && !isBehindTheScenes(row),
+  )
   const rows =
     activeFilter === 'scripts'
       ? runs

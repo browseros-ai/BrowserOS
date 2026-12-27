@@ -255,7 +255,7 @@ impl<M> OpCtx<M> {
     }
 
     /// The op read a tab's frame tree that was not whole: sdk-playwright's
-    /// `OpEnv::frames_incomplete`. Only the trace reads it, so a host can find the run.
+    /// `OpEnv::frames_incomplete`. The trace records it and the observer avoids a second wait.
     pub(crate) fn mark_frames_incomplete(&self) {
         self.core
             .state

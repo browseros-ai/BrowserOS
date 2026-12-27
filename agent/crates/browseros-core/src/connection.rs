@@ -46,6 +46,21 @@ pub trait CdpConnection: Send + Sync {
         Box::pin(async move { Err(unsupported_epoch_transport(method)) })
     }
 
+    /// A background observer needs the session id even after a slow attach.
+    /// Transports with a request timeout must retain this reply until disconnect.
+    fn attach_observer_at_epoch<'a>(
+        &'a self,
+        expected_epoch: u64,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<Value, CdpError>> {
+        self.send_at_epoch(
+            expected_epoch,
+            "Target.attachToTarget",
+            serde_json::json!({"targetId": target, "flatten": true}),
+            None,
+        )
+    }
+
     /// Raw JSON has the same atomic publication contract as `send_at_epoch`.
     fn send_raw_json_at_epoch<'a>(
         &'a self,
@@ -169,6 +184,18 @@ impl CdpConnection for CdpClient {
         Box::pin(async move {
             CdpClient::send_at_epoch(self, expected_epoch, method, params, session).await
         })
+    }
+
+    fn attach_observer_at_epoch<'a>(
+        &'a self,
+        expected_epoch: u64,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<Value, CdpError>> {
+        Box::pin(CdpClient::attach_observer_at_epoch(
+            self,
+            expected_epoch,
+            target,
+        ))
     }
 
     fn send_raw_json_at_epoch<'a>(
