@@ -15,10 +15,11 @@ use crate::{
         capture::{CaptureHub, CdpPortTransport, LiveSessionTabs},
         cockpit::{CockpitQuery, SessionVisualService, TabActivityRecord, TabActivityService},
         connectors::{
-            Connectors, Deps as ConnectorDeps, EngineTabs, PlanRules as ConnectorPlanRules,
-            ProviderFactory as ConnectorProviderFactory, RULES as CONNECTOR_RULES,
+            Connectors, Deps as ConnectorDeps, EngineTabs,
+            HostedProviderFactory as ConnectorHostedProviderFactory,
+            PlanRules as ConnectorPlanRules, RULES as CONNECTOR_RULES,
             ReadDirsFn as ConnectorReadDirsFn, Waits as ConnectorWaits,
-            default_provider_factory_from_env,
+            default_hosted_provider_factory,
         },
         harness::HarnessService,
         harness_skills::{ManagedSkills, managed_skills},
@@ -245,26 +246,55 @@ impl AppState {
         home_dir: PathBuf,
         billing_config: Option<crate::services::billing::BillingConfig>,
     ) -> AppResult<Self> {
+        let decisions = Arc::new(crate::services::decisions::Decisions::for_build());
+        let hosted_factory = default_hosted_provider_factory(decisions.url());
         Self::new_inner(
             config,
             home_dir,
             billing_config,
-            default_provider_factory_from_env(),
+            None,
+            decisions,
+            hosted_factory,
             ConnectorWaits::default(),
             CONNECTOR_RULES,
-            ConnectorDeps::env_key_from_process(),
         )
         .await
     }
 
-    /// Test-only constructor injecting a custom connectors provider factory, waits, and plan rules
-    /// while preserving identical `EngineTabs`, SQLite database, and composed stop hooks.
+    /// Test-only constructor injecting a custom hosted connector factory, billing handle, waits,
+    /// and plan rules while preserving identical `EngineTabs`, SQLite database, and stop hooks.
     #[cfg(any(test, debug_assertions))]
     pub async fn new_with_test_connectors(
         config: Arc<Config>,
         home_dir: PathBuf,
+        billing: crate::services::billing::Billing,
+        hosted_provider_factory: Option<ConnectorHostedProviderFactory>,
+        waits: ConnectorWaits,
+        rules: ConnectorPlanRules,
+    ) -> AppResult<Self> {
+        Self::new_inner(
+            config,
+            home_dir,
+            None,
+            Some(billing),
+            Arc::new(crate::services::decisions::Decisions::for_build()),
+            hosted_provider_factory,
+            waits,
+            rules,
+        )
+        .await
+    }
+
+    /// Test-only constructor wiring custom decisions, billing config, and hosted connector factory
+    /// so tests can run against an in-process relay without mutating global environment variables.
+    #[cfg(any(test, debug_assertions))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_test_hosted_connectors(
+        config: Arc<Config>,
+        home_dir: PathBuf,
         billing_config: Option<crate::services::billing::BillingConfig>,
-        provider_factory: ConnectorProviderFactory,
+        decisions: Arc<crate::services::decisions::Decisions>,
+        hosted_provider_factory: Option<ConnectorHostedProviderFactory>,
         waits: ConnectorWaits,
         rules: ConnectorPlanRules,
     ) -> AppResult<Self> {
@@ -272,22 +302,25 @@ impl AppState {
             config,
             home_dir,
             billing_config,
-            provider_factory,
+            None,
+            decisions,
+            hosted_provider_factory,
             waits,
             rules,
-            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn new_inner(
         config: Arc<Config>,
         home_dir: PathBuf,
         billing_config: Option<crate::services::billing::BillingConfig>,
-        connector_factory: ConnectorProviderFactory,
+        billing_override: Option<crate::services::billing::Billing>,
+        decisions: Arc<crate::services::decisions::Decisions>,
+        connector_hosted_factory: Option<ConnectorHostedProviderFactory>,
         connector_waits: ConnectorWaits,
         connector_rules: ConnectorPlanRules,
-        connector_env_key: Option<crate::services::billing::Secret>,
     ) -> AppResult<Self> {
         tokio::fs::create_dir_all(&config.browserclaw_dir).await?;
         let store = JsonStore::new(config.browserclaw_dir.clone());
@@ -451,14 +484,17 @@ impl AppState {
             tab_activity.clone(),
         ));
         let neo = NeoEngine::disabled("the Playwright engine has not been started");
-        let billing = Arc::new(
-            crate::services::billing::Billing::open(
-                billing_config,
-                config.browserclaw_dir.clone(),
-                shutdown.child_token(),
-            )
-            .await,
-        );
+        let billing = Arc::new(match billing_override {
+            Some(billing) => billing,
+            None => {
+                crate::services::billing::Billing::open(
+                    billing_config,
+                    config.browserclaw_dir.clone(),
+                    shutdown.child_token(),
+                )
+                .await
+            }
+        });
         let connector_tabs = Arc::new(EngineTabs::new(
             browser.clone(),
             tab_registry.clone(),
@@ -482,14 +518,12 @@ impl AppState {
         });
         let connectors = Arc::new(Connectors::new(ConnectorDeps {
             db: database,
-            data_dir: config.browserclaw_dir.clone(),
             tabs: connector_tabs,
             billing: (*billing).clone(),
             rules: connector_rules,
             waits: connector_waits,
-            provider_factory: connector_factory,
+            hosted_provider_factory: connector_hosted_factory,
             cancel: shutdown.child_token(),
-            env_key: connector_env_key,
             read_dirs,
         }));
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
@@ -515,7 +549,6 @@ impl AppState {
                 let _ = session_efficiency.queue_finalize(session_id);
             }
         }));
-        let decisions = Arc::new(crate::services::decisions::Decisions::for_build());
         Ok(Self {
             config,
             audit_log,
@@ -597,6 +630,7 @@ impl AppState {
             .features
             .iter()
             .any(|enabled| enabled == ULTRAFAST_FEATURE);
+        self.connectors.sync_with_plan().await;
         let changed = self.ultrafast.set(on);
         // Outside the change check: a switch pinned on at startup never reports a change, and the
         // guide only re-installs when its own state moves.
@@ -823,11 +857,11 @@ mod tests {
             AuditLog, Connectors, Database, SessionTabLedger, Sessions, register_takeovers,
         };
         use crate::identity::{ClientIdentity, ClientInfo};
-        use crate::services::billing::{Billing, Secret};
+        use crate::services::billing::Billing;
         use crate::services::connectors::provider::synthetic::Synthetic;
         use crate::services::connectors::{
             Access, Confirm, ConnectAsk, ConnectState, Deps, FakePersonTabs, RULES, RequestId,
-            SYNTHETIC_DEFAULT_KEY, Waits,
+            Waits,
         };
         use crate::services::help::HelpOpenParams;
         use browseros_core::TabId;
@@ -859,19 +893,14 @@ mod tests {
         tabs.add_cockpit_tab(cockpit_tab, 1, Some("live-profile-1".to_string()));
         let connectors = Arc::new(Connectors::new(Deps {
             db,
-            data_dir: browserclaw_dir,
             tabs,
-            billing: Billing::default(),
+            billing: Billing::for_test(true),
             rules: RULES,
             waits: Waits::default(),
-            provider_factory: synth.factory(),
+            hosted_provider_factory: Some(synth.hosted_factory()),
             cancel: CancellationToken::new(),
-            env_key: None,
             read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
         }));
-        connectors
-            .set_key(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string()), false)
-            .await?;
 
         // Install the exact production stop-hook composition from `app.rs`.
         let _ = register_takeovers(&sessions, help.clone(), connectors.clone());

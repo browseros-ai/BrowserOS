@@ -17,14 +17,14 @@ use browseros_core::TabId;
 use claw_server::{
     db::connectors::{AccountRow, AccountRowState, WriteRowState},
     services::{
-        billing::Secret,
+        billing::Billing,
         connectors::{
             Access, AccountId, Confirm, MAX_FILE_BYTES, ProviderAccount, ProviderAccountId,
             ProviderAccountStatus, ProviderError, RULES as CONNECTOR_RULES, RejectKind, RequestId,
-            SYNTHETIC_DEFAULT_KEY, SetupStatus, Waits as ConnectorWaits,
+            SetupStatus, Waits as ConnectorWaits,
             provider::synthetic::{
-                DEFAULT_FILE_HOST, DEFAULT_PROJECT, RecordedRequest, Synthetic,
-                SyntheticLinkOutcome, SyntheticOutcome,
+                DEFAULT_FILE_HOST, DEFAULT_HOSTED_USER, DEFAULT_PROJECT, RecordedRequest,
+                Synthetic, SyntheticLinkOutcome, SyntheticOutcome,
             },
         },
         flow::{self, FlowStatus, store},
@@ -80,28 +80,26 @@ fn default_world() -> World {
 async fn start_connector_harness(
     ultrafast: bool,
     waits: ConnectorWaits,
-) -> anyhow::Result<(DesktopHarness, Synthetic, String)> {
+) -> anyhow::Result<(DesktopHarness, Synthetic, Billing, String)> {
     let synthetic = Synthetic::with_default_fixture();
+    let billing = Billing::for_test(false);
     let harness = DesktopHarness::start_configured(
         default_world(),
         ultrafast,
         DesktopOptions {
-            connectors: Some((synthetic.factory(), waits, CONNECTOR_RULES)),
+            billing: Some(billing.clone()),
+            connectors: Some((synthetic.hosted_factory(), waits, CONNECTOR_RULES)),
             ..Default::default()
         },
     )
     .await?;
     let session = harness.connect("Claude Code").await?;
-    Ok((harness, synthetic, session))
+    Ok((harness, synthetic, billing, session))
 }
 
-async fn save_synthetic_key(harness: &DesktopHarness) -> anyhow::Result<()> {
-    harness
-        .state
-        .connectors
-        .set_key(Secret::new(SYNTHETIC_DEFAULT_KEY.to_owned()), false)
-        .await?;
-    Ok(())
+async fn enable_hosted_connectors(harness: &DesktopHarness, billing: &Billing) {
+    billing.set_ultrafast_for_test(true).await;
+    harness.state.connectors.sync_with_plan().await;
 }
 
 async fn seed_account(
@@ -112,12 +110,11 @@ async fn seed_account(
     address: &str,
     access: Access,
 ) -> anyhow::Result<(AccountId, ProviderAccountId)> {
-    let user_id = harness.state.connectors.provider_user_id().await;
     let local_id = AccountId::generate();
     let provider_id = ProviderAccountId::generate();
     synthetic.add_account(
         DEFAULT_PROJECT,
-        user_id,
+        DEFAULT_HOSTED_USER,
         ProviderAccount {
             id: provider_id.clone(),
             connector: connector.to_owned(),
@@ -289,10 +286,10 @@ fn captured_server_logs() -> &'static LogBuffer {
 #[tokio::test]
 async fn search_and_connect_answer_address_never_identity_and_gate_off_refuses()
 -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(false, ConnectorWaits::default()).await?;
 
-    // Before saving a key, every connector method throws UNSUPPORTED with delivery not_sent.
+    // Before Ultrafast entitlement is active, every connector method throws UNSUPPORTED with delivery not_sent.
     let gated = harness
         .run(
             &session,
@@ -324,7 +321,7 @@ async fn search_and_connect_answer_address_never_identity_and_gate_off_refuses()
         ])
     );
 
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -396,9 +393,9 @@ async fn search_and_connect_answer_address_never_identity_and_gate_off_refuses()
 #[tokio::test]
 async fn reviewed_read_reports_no_effect_while_unreviewed_read_and_change_mark_sent_once()
 -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(false, ConnectorWaits::default()).await?;
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -579,8 +576,8 @@ async fn every_row_of_design_7_8_gives_stated_answer_and_run_delivery() -> anyho
         account_list_ttl: Duration::ZERO,
         ..ConnectorWaits::default()
     };
-    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
-    save_synthetic_key(&harness).await?;
+    let (harness, synthetic, billing, session) = start_connector_harness(false, waits).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -915,7 +912,8 @@ async fn every_row_of_design_7_8_gives_stated_answer_and_run_delivery() -> anyho
         "401 account refusal must release the change row"
     );
 
-    // Row 6: 401 on run AND 401 on project account list -> KeyRejected, UNSUPPORTED, row released.
+    // Row 6: 401 on run AND 401 on project account list -> ProviderRefused(Permission)
+    // (`host_error`), write row released, setup stays Ready (no KeyRejected state in proxy-only mode).
     synthetic.push_action_outcome(
         "GOOGLECALENDAR_CREATE_EVENT",
         SyntheticOutcome::Unauthorized,
@@ -935,10 +933,12 @@ async fn every_row_of_design_7_8_gives_stated_answer_and_run_delivery() -> anyho
         )
         .await?;
     let r6_val = DesktopHarness::run_json(&r6);
-    assert_eq!(r6_val["code"], "unsupported", "{r6_val}");
+    assert_eq!(r6_val["code"], "host_error", "{r6_val}");
+    assert_eq!(r6_val["delivery"], "done", "{r6_val}");
+    assert_eq!(r6_val["retryable"], false, "{r6_val}");
     assert_eq!(
         harness.state.connectors.setup_status().await,
-        SetupStatus::KeyRejected
+        SetupStatus::Ready
     );
     assert!(
         harness
@@ -947,13 +947,7 @@ async fn every_row_of_design_7_8_gives_stated_answer_and_run_delivery() -> anyho
             .list_writes_for_test()
             .await?
             .is_empty(),
-        "401 key rejection must release the change row"
-    );
-    // Any subsequent successful accounts() call clears KeyRejected back to Ready.
-    let _ = harness.state.connectors.search(Default::default()).await?;
-    assert_eq!(
-        harness.state.connectors.setup_status().await,
-        SetupStatus::Ready
+        "401 refusal must release the change row"
     );
 
     // Row 7: HTTP 200 failure / dropped reply -> reviewed read: HOST_ERROR retryable not_sent;
@@ -1098,9 +1092,9 @@ async fn every_row_of_design_7_8_gives_stated_answer_and_run_delivery() -> anyho
 #[tokio::test]
 async fn sdk_timeout_dropping_change_in_flight_leaves_unknown_at_once_and_next_call_unresolved()
 -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(false, ConnectorWaits::default()).await?;
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -1182,9 +1176,9 @@ async fn sdk_timeout_dropping_change_in_flight_leaves_unknown_at_once_and_next_c
 #[tokio::test]
 async fn missing_account_and_held_action_throw_expected_errors_with_zero_provider_requests()
 -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(false, ConnectorWaits::default()).await?;
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -1280,9 +1274,9 @@ async fn missing_account_and_held_action_throw_expected_errors_with_zero_provide
 #[tokio::test]
 async fn begin_read_only_refuses_connector_calls_including_reviewed_reads_with_zero_requests()
 -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(false, ConnectorWaits::default()).await?;
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -1348,9 +1342,9 @@ async fn begin_read_only_refuses_connector_calls_including_reviewed_reads_with_z
 
 #[tokio::test]
 async fn provider_reply_with_neo_keys_reaches_script_as_plain_object() -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(false, ConnectorWaits::default()).await?;
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -1460,8 +1454,8 @@ async fn connect_account_lifecycle_fresh_read_only_grant_and_terminal_outcomes()
         authorize_poll_interval: Duration::from_millis(20),
         ..ConnectorWaits::default()
     };
-    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
-    save_synthetic_key(&harness).await?;
+    let (harness, synthetic, billing, session) = start_connector_harness(false, waits).await?;
+    enable_hosted_connectors(&harness, &billing).await;
 
     // 1. Agent asks to connect googlecalendar as `work` -> waits chunk then returns `waiting`.
     let t0 = tokio::time::Instant::now();
@@ -1715,8 +1709,8 @@ async fn consent_tab_stays_hidden_across_pages_active_tab_listings_and_recent_hi
         authorize_poll_interval: Duration::from_millis(50),
         ..ConnectorWaits::default()
     };
-    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
-    save_synthetic_key(&harness).await?;
+    let (harness, synthetic, billing, session) = start_connector_harness(false, waits).await?;
+    enable_hosted_connectors(&harness, &billing).await;
 
     // Keep the link pending (`Abandon`) so the consent tab remains open while we inspect.
     synthetic.push_link_outcome(SyntheticLinkOutcome::Abandon);
@@ -1853,9 +1847,9 @@ async fn consent_tab_stays_hidden_across_pages_active_tab_listings_and_recent_hi
 
 #[tokio::test]
 async fn saved_flow_naming_connector_method_is_refused() -> anyhow::Result<()> {
-    let (harness, synthetic, session) =
+    let (harness, synthetic, billing, session) =
         start_connector_harness(true, ConnectorWaits::default()).await?;
-    save_synthetic_key(&harness).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -1975,8 +1969,8 @@ async fn audit_rows_cover_all_design_11_pairs_and_leak_no_canaries_or_16_reply_k
         authorize_poll_interval: Duration::from_millis(20),
         ..ConnectorWaits::default()
     };
-    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
-    save_synthetic_key(&harness).await?;
+    let (harness, synthetic, billing, session) = start_connector_harness(false, waits).await?;
+    enable_hosted_connectors(&harness, &billing).await;
 
     // Plant canary addresses on local/synthetic accounts.
     let addr_canary_personal = "CANARY_ADDR_PERSONAL_991@example.test";
@@ -2347,8 +2341,8 @@ async fn file_read_saves_attachment_hides_canary_and_attaches_via_set_input_file
         account_list_ttl: Duration::ZERO,
         ..ConnectorWaits::default()
     };
-    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
-    save_synthetic_key(&harness).await?;
+    let (harness, synthetic, billing, session) = start_connector_harness(false, waits).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,
@@ -2705,8 +2699,8 @@ async fn file_read_failure_modes_in_run_return_done_with_note_and_write_no_file(
         account_list_ttl: Duration::ZERO,
         ..ConnectorWaits::default()
     };
-    let (harness, synthetic, session) = start_connector_harness(false, waits).await?;
-    save_synthetic_key(&harness).await?;
+    let (harness, synthetic, billing, session) = start_connector_harness(false, waits).await?;
+    enable_hosted_connectors(&harness, &billing).await;
     seed_account(
         &harness,
         &synthetic,

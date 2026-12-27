@@ -73,7 +73,7 @@ ConnectorsForbidden:
       schema:
         $ref: ./schemas/common.yaml#/ApiError
 ConnectorsNotSetUp:
-  description: not_set_up, when no provider key is configured on this computer.
+  description: not_set_up, when hosted connectors are not active on this computer.
   content:
     application/json:
       schema:

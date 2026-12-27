@@ -13,14 +13,9 @@ import {
   it,
   mock,
 } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type {
-  ConnectorsCatalog,
-  ConnectorsOverview,
-  SaveConnectorsSetupRequest,
-} from '@browseros/claw-api'
-import { ApiResponseError } from '@browseros/claw-api-client'
+import type { ConnectorsCatalog, ConnectorsOverview } from '@browseros/claw-api'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { parseHTML } from 'linkedom'
 import { act } from 'react'
@@ -36,24 +31,16 @@ function fixture<T = ConnectorsOverview>(name: string): T {
   return JSON.parse(readFileSync(join(FIXTURES, `${name}.json`), 'utf8')) as T
 }
 
-/** Shaped like a project key, and like nothing else on the page. */
-const KEY = 'ak_synthetic_0123456789'
-
 const api = await import('@/modules/api/client')
 const posthog = await import('@/modules/analytics/posthog')
 
 let overview: () => Promise<ConnectorsOverview>
 /** The full list of apps. It can't be read unless a test says otherwise. */
 let catalog: () => Promise<ConnectorsCatalog>
-let save: (body: SaveConnectorsSetupRequest) => Promise<ConnectorsOverview>
-let remove: () => Promise<ConnectorsOverview>
 let queries: (string | undefined)[]
 let refreshes: (string | undefined)[]
 let catalogReads: (string | undefined)[]
-let saves: SaveConnectorsSetupRequest[]
-let removals: number
 let captured: unknown[]
-let toasts: unknown[]
 
 mock.module('@/modules/api/client', () => ({
   ...api,
@@ -80,14 +67,6 @@ mock.module('@/modules/api/client', () => ({
       catalogReads.push(refresh)
       return catalog()
     },
-    saveConnectorsSetup: (body: SaveConnectorsSetupRequest) => {
-      saves.push(body)
-      return save(body)
-    },
-    removeConnectorsSetup: () => {
-      removals += 1
-      return remove()
-    },
   }),
 }))
 mock.module('@/modules/analytics/posthog', () => ({
@@ -96,7 +75,7 @@ mock.module('@/modules/analytics/posthog', () => ({
   capture: (...event: unknown[]) => captured.push(event),
 }))
 
-const { connectToastHost } = await import('@/modules/toast/toast')
+const { followPlan } = await import('@/modules/api/connectors.hooks')
 const { Connectors } = await import('./Connectors')
 
 afterAll(() => mock.restore())
@@ -111,6 +90,7 @@ const globalNames = [
   'requestAnimationFrame',
   'cancelAnimationFrame',
   'getComputedStyle',
+  'ResizeObserver',
 ] as const
 const globalDescriptors = new Map(
   globalNames.map((name) => [
@@ -122,7 +102,7 @@ const globalDescriptors = new Map(
 let root: Root
 let container: HTMLElement
 let client: QueryClient
-let disconnectToasts: () => void
+let restoreFocus: () => void
 
 function define(name: string, value: unknown) {
   Object.defineProperty(globalThis, name, {
@@ -132,9 +112,25 @@ function define(name: string, value: unknown) {
   })
 }
 
-/** A refusal as the API client raises it. */
-function refusal(status: number, body: Record<string, unknown>) {
-  return new ApiResponseError(new Response(null, { status }), body)
+/** Has `focus()` move `document.activeElement`, which linkedom leaves out. */
+function trackFocus(document: Document, proto: HTMLElement): () => void {
+  let active: Element | null = null
+  Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    // What leaves the page can't keep focus; a browser gives it to the body.
+    get: () => (active?.isConnected ? active : document.body),
+  })
+  const focus = Object.getOwnPropertyDescriptor(proto, 'focus')
+  Object.defineProperty(proto, 'focus', {
+    configurable: true,
+    value(this: Element) {
+      if (!this.closest('[inert]')) active = this
+    },
+  })
+  return () => {
+    if (focus) Object.defineProperty(proto, 'focus', focus)
+    else Reflect.deleteProperty(proto, 'focus')
+  }
 }
 
 beforeEach(async () => {
@@ -142,22 +138,10 @@ beforeEach(async () => {
   catalog = async () => {
     throw new TypeError('Failed to fetch')
   }
-  save = async () => fixture('connectors-ready-empty')
-  remove = async () => fixture('connectors-not-set-up')
   queries = []
   refreshes = []
   catalogReads = []
-  saves = []
-  removals = 0
   captured = []
-  toasts = []
-  disconnectToasts = connectToastHost({
-    show: (input) => {
-      toasts.push(input)
-      return 'toast'
-    },
-    update: () => undefined,
-  })
   const dom = parseHTML(
     '<!doctype html><html><body><div id="root"></div></body></html>',
   )
@@ -172,6 +156,17 @@ beforeEach(async () => {
   )
   define('cancelAnimationFrame', (id: number) => clearTimeout(id))
   define('getComputedStyle', () => ({ getPropertyValue: () => '' }))
+  define(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  )
+  restoreFocus = trackFocus(
+    dom.document as unknown as Document,
+    dom.window.HTMLElement.prototype as unknown as HTMLElement,
+  )
   define('IS_REACT_ACT_ENVIRONMENT', true)
   container = dom.document.getElementById('root') as unknown as HTMLElement
   const { createRoot } = await import('react-dom/client')
@@ -181,7 +176,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount())
   client.clear()
-  disconnectToasts()
+  restoreFocus()
   for (const [name, descriptor] of globalDescriptors) {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor)
     else Reflect.deleteProperty(globalThis, name)
@@ -205,6 +200,7 @@ async function settle(ms = 0) {
 async function mount(name?: string) {
   if (name) overview = async () => fixture(name)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  followPlan(client)
   await open()
 }
 
@@ -273,47 +269,6 @@ async function type(input: Element | null, value: string) {
   })
 }
 
-const keyField = () =>
-  container.querySelector('input[type="password"]') as HTMLInputElement | null
-
-async function submitKey(key: string) {
-  await type(keyField(), key)
-  await act(async () => {
-    container
-      .querySelector('form')
-      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-  })
-  await settle()
-}
-
-/** Everything reachable from a value, functions' own bodies aside. */
-function holds(value: unknown, needle: string, seen = new Set()): boolean {
-  if (typeof value === 'string') return value.includes(needle)
-  if (typeof value !== 'object' || value === null || seen.has(value)) {
-    return false
-  }
-  seen.add(value)
-  return Reflect.ownKeys(value).some((key) => {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)
-    return holds(descriptor?.value, needle, seen)
-  })
-}
-
-function expectKeyNowhere() {
-  // linkedom mirrors an input's value into its markup, which a browser does
-  // not, so the field itself is left out while it is still on the page.
-  const markup = container.cloneNode(true) as HTMLElement
-  markup.querySelector('input[type="password"]')?.remove()
-  expect(markup.innerHTML).not.toContain(KEY)
-  const cached = [
-    ...client.getQueryCache().getAll(),
-    ...client.getMutationCache().getAll(),
-  ].map((entry) => entry.state)
-  expect(holds(cached, KEY)).toBe(false)
-  expect(holds(captured, KEY)).toBe(false)
-  expect(holds(toasts, KEY)).toBe(false)
-}
-
 // ---------------------------------------------------------------------------
 
 interface StateCase {
@@ -322,27 +277,15 @@ interface StateCase {
   hides?: string[]
 }
 
+const TRAFFIC =
+  'What your agents search for, send and receive in these apps passes through BrowserOS’s service and Composio.'
+const HOSTED = `Included with ultrafast. Connectors run through Composio. ${TRAFFIC}`
+
 const STATES: StateCase[] = [
   {
-    fixture: 'connectors-not-set-up',
-    shows: [
-      'Connect your apps',
-      'Neo uses Composio to sign in to your apps and act in them.',
-      'Composio project key',
-      'In Composio: Settings, Project Settings, API Keys. It starts with ak_.',
-      'What your agents search for, send and receive in these apps passes through Composio.',
-      'Where is my key?',
-    ],
-    hides: ['Your apps', 'More apps', 'Search apps', 'Key saved'],
-  },
-  {
-    fixture: 'connectors-key-rejected',
-    shows: [
-      'Composio didn’t accept that key. Copy it again and paste it here.',
-      'Your apps',
-      'work@example.test',
-    ],
-    hides: ['More apps', 'Search apps', 'Reconnect', 'Add another account'],
+    fixture: 'connectors-hosted-on',
+    shows: ['work@example.test', 'More apps', HOSTED],
+    hides: ['Connect your apps', 'Get ultrafast', 'aren’t available'],
   },
   {
     fixture: 'connectors-unreachable',
@@ -351,9 +294,40 @@ const STATES: StateCase[] = [
       'Your accounts are still saved.',
       'Try again',
       'work@example.test',
-      'Key saved',
+      HOSTED,
     ],
-    hides: ['More apps', 'Search apps', 'Add another account'],
+    hides: [
+      'More apps',
+      'Search apps',
+      'Add another account',
+      'Get ultrafast',
+      'aren’t available',
+    ],
+  },
+  {
+    fixture: 'connectors-hosted-needs-plan',
+    shows: [
+      'Connect your apps',
+      'Connectors come with ultrafast. There’s nothing to set up: sign in to an app and choose what your agents may do.',
+      TRAFFIC,
+      'Get ultrafast',
+    ],
+    hides: ['Included with', 'Your apps', 'More apps', 'Search apps', 'saved'],
+  },
+  {
+    fixture: 'connectors-not-set-up',
+    shows: [
+      'Connectors aren’t available',
+      'This version of BrowserOS neo doesn’t include them.',
+    ],
+    hides: [
+      'ultrafast',
+      'Composio',
+      'Your apps',
+      'More apps',
+      'Search apps',
+      'saved',
+    ],
   },
   {
     fixture: 'connectors-ready-empty',
@@ -363,8 +337,7 @@ const STATES: StateCase[] = [
       'More apps',
       'Gmail',
       'Read mail, search threads, and send messages.',
-      'Key saved',
-      'Connectors run through Composio.',
+      HOSTED,
     ],
   },
   {
@@ -393,11 +366,6 @@ const STATES: StateCase[] = [
     fixture: 'connectors-plan-required',
     shows: ['Add another account', 'Get ultrafast'],
   },
-  {
-    fixture: 'connectors-environment-key',
-    shows: ['Key from the environment', 'CLAW_CONNECTORS_KEY'],
-    hides: ['Key saved', 'Replace', 'Remove', 'Composio project key'],
-  },
 ]
 
 /** Raw colours don't follow the theme, so a state built from tokens reads in both. */
@@ -415,10 +383,9 @@ for (const theme of ['light', 'dark'] as const) {
         for (const words of state.hides ?? []) {
           expect(text()).not.toContain(words)
         }
-        // A logo's tile stays light on purpose; everything else follows the theme.
-        const classes = [...container.querySelectorAll('[class]')]
-          .filter((element) => !element.querySelector(':scope > img'))
-          .map((element) => element.getAttribute('class') ?? '')
+        const classes = [...container.querySelectorAll('[class]')].map(
+          (element) => element.getAttribute('class') ?? '',
+        )
         expect(classes.filter((value) => RAW_COLOR.test(value))).toEqual([])
       })
     }
@@ -525,8 +492,9 @@ describe('an account row', () => {
     )
     expect(address?.className).toContain('wrap-anywhere')
     expect(address?.parentElement?.className).toContain('basis-full')
-    expect(container.innerHTML).not.toContain('truncate')
-    expect(container.innerHTML).not.toContain('whitespace-nowrap')
+    const accounts = section('Your apps')?.innerHTML
+    expect(accounts).not.toContain('truncate')
+    expect(accounts).not.toContain('whitespace-nowrap')
   })
 
   it('tests that an extra account behind a plan links to ultrafast', async () => {
@@ -538,223 +506,212 @@ describe('an account row', () => {
   })
 })
 
-describe('setting up the key', () => {
-  it('tests that the field is masked, not captured, and offered only without an environment key', async () => {
-    await mount('connectors-not-set-up')
-    expect(keyField()?.getAttribute('type')).toBe('password')
-    expect(keyField()?.className).toContain('ph-no-capture')
-    expect(keyField()?.getAttribute('autoComplete')).toBe('off')
-    await act(async () => root.render(null))
+describe('where connectors run', () => {
+  const card = (title: string) => {
+    const found = [...container.querySelectorAll('h2')].find(
+      (heading) => clean(heading) === title,
+    )?.parentElement
+    if (!found) throw new Error(`no card called ${title}`)
+    return found
+  }
+  const hostedLine = () =>
+    [...container.querySelectorAll('p')].find((line) => clean(line) === HOSTED)
 
-    await mount('connectors-environment-key')
-    expect(keyField()).toBeNull()
-  })
-
-  it('tests that saving sends the key once and leaves it nowhere', async () => {
-    let finish: (value: ConnectorsOverview) => void = () => undefined
-    save = () =>
-      new Promise((resolve) => {
-        finish = resolve
-      })
-    await mount('connectors-not-set-up')
-    await submitKey(`  ${KEY}\n`)
-    // A second Enter while the first is on its way.
-    await submitKey(KEY)
-    expect(saves).toEqual([{ key: KEY }])
-    expectKeyNowhere()
-
-    await act(async () => finish(fixture('connectors-ready-empty')))
-    await settle()
-
-    expect(saves).toHaveLength(1)
-    expect(keyField()).toBeNull()
-    expect(text()).toContain('Key saved')
-    expect(section('More apps')).not.toBeNull()
-    expect(toasts).toHaveLength(1)
-    expectKeyNowhere()
-  })
-
-  const FAILURES = [
-    {
-      name: 'a rejected key',
-      error: () => refusal(422, { code: 'key_rejected', message: KEY }),
-      line: 'Composio didn’t accept that key. Copy it again and paste it here.',
-      keeps: false,
-    },
-    {
-      name: 'an unreachable provider',
-      error: () => refusal(503, { code: 'provider_unreachable', message: KEY }),
-      line: 'Couldn’t reach Composio, so the key wasn’t saved. Try again.',
-      keeps: true,
-    },
-    {
-      name: 'an open sign-in',
-      error: () => refusal(409, { code: 'request_open', message: KEY }),
-      line: 'Finish or cancel the open sign-in first, then save the key.',
-      keeps: true,
-    },
-    {
-      name: 'a server that does not answer',
-      error: () => new TypeError('Failed to fetch'),
-      line: 'Couldn’t save the key. Check that BrowserOS is running, then try again.',
-      keeps: true,
-    },
-  ]
-  for (const failure of FAILURES) {
-    it(`tests that ${failure.name} says so in the card`, async () => {
-      save = async () => {
-        throw failure.error()
-      }
-      await mount('connectors-not-set-up')
-      await submitKey(KEY)
-
-      expect(clean(container.querySelector('[role="alert"]'))).toBe(
-        failure.line,
+  it('tests that no state asks for a key, mentions one, or links out to where keys are made', async () => {
+    const names = readdirSync(FIXTURES)
+      .filter((file) => /^connectors-(?!catalog|error)/.test(file))
+      .map((file) => file.replace('.json', ''))
+    expect(names.length).toBeGreaterThan(15)
+    for (const name of names) {
+      await mount(name)
+      const fields = [...document.querySelectorAll('input')]
+        .map((input) => input.getAttribute('type'))
+        .filter((type) => !['search', 'text', 'radio'].includes(type ?? ''))
+      expect([name, fields]).toEqual([name, []])
+      expect(clean(document.body)).not.toMatch(
+        /\bkeys?\b|\bak_|CLAW_|environment|your own/i,
       )
-      expect(keyField()?.getAttribute('aria-invalid')).toBe('true')
-      // What can be tried again stays in the masked field, and only there.
-      expect(keyField()?.value).toBe(failure.keeps ? KEY : '')
-      expect(text()).not.toContain(KEY)
-    })
-  }
-
-  it('tests that a login key or an empty field is caught before anything is sent', async () => {
-    await mount('connectors-not-set-up')
-    await submitKey('uak_synthetic')
-    expect(text()).toContain(
-      'That’s your login key. Neo needs the project key, which starts with ak_.',
-    )
-    expect(keyField()?.value).toBe('')
-
-    await submitKey('   ')
-    expect(text()).toContain('Paste your Composio project key.')
-    expect(saves).toEqual([])
-  })
-
-  it('tests that the provider is named by the server, not by the page', async () => {
-    overview = async () => ({
-      ...fixture('connectors-not-set-up'),
-      providerName: 'Another provider',
-    })
-    await mount()
-    expect(text()).toContain('Another provider project key')
-    expect(text()).not.toContain('Composio')
-  })
-
-  it('tests that a saved key that stopped working asks for another', async () => {
-    await mount('connectors-key-rejected')
-    expect(clean(container.querySelector('[role="alert"]'))).toContain(
-      'Composio didn’t accept that key.',
-    )
-    await submitKey(KEY)
-    expect(saves).toEqual([{ key: KEY }])
-    expect(keyField()).toBeNull()
-  })
-})
-
-describe('a key from another project', () => {
-  const refuse = async (body: SaveConnectorsSetupRequest) => {
-    if (body.replaceProject) return fixture('connectors-ready-empty')
-    throw refusal(409, fixture('connectors-error-different-project'))
-  }
-
-  it('tests that it counts the accounts and replaces the project only once agreed to', async () => {
-    save = refuse
-    await mount('connectors-not-set-up')
-    await submitKey(KEY)
-
-    expect(text()).toContain(
-      'This key belongs to a different project. Your 3 accounts would need to be connected again.',
-    )
-    // Nothing more goes out by itself, not even on another Enter in the field.
-    await submitKey(KEY)
-    expect(saves).toEqual([{ key: KEY }])
-    expect(keyField()?.hasAttribute('readOnly')).toBe(true)
-
-    await click(button('Use this key anyway'))
-    expect(saves).toEqual([{ key: KEY }, { key: KEY, replaceProject: true }])
-    expect(keyField()).toBeNull()
-    expectKeyNowhere()
-  })
-
-  it('tests that turning it down empties the field and never replaces', async () => {
-    save = refuse
-    await mount('connectors-not-set-up')
-    await submitKey(KEY)
-    await click(button('Paste another key'))
-
-    expect(keyField()?.value).toBe('')
-    expect(keyField()?.hasAttribute('readOnly')).toBe(false)
-    expect(text()).not.toContain('different project')
-    expect(saves).toEqual([{ key: KEY }])
-  })
-})
-
-describe('a saved key', () => {
-  it('tests that Replace opens the field and closes again once saved', async () => {
-    await mount('connectors-accounts')
-    expect(keyField()).toBeNull()
-    await click(button('Replace the Composio key'))
-    expect(keyField()).not.toBeNull()
-
-    await submitKey(KEY)
-    expect(saves).toEqual([{ key: KEY }])
-    expect(keyField()).toBeNull()
-    expect(text()).toContain('Key saved')
-    expectKeyNowhere()
-  })
-
-  it('tests that Replace can be cancelled without sending anything', async () => {
-    await mount('connectors-accounts')
-    await click(button('Replace the Composio key'))
-    await type(keyField(), KEY)
-    await click(button('Cancel'))
-    expect(keyField()).toBeNull()
-    expect(saves).toEqual([])
-    expectKeyNowhere()
-  })
-
-  it('tests that Remove asks first, then goes back to setup', async () => {
-    await mount('connectors-accounts')
-    await click(button('Remove the Composio key'))
-    expect(removals).toBe(0)
-    expect(text()).toContain('Your accounts stay saved.')
-
-    await click(button('Keep it'))
-    expect(removals).toBe(0)
-    expect(text()).toContain('Key saved')
-
-    await click(button('Remove the Composio key'))
-    await click(button('Remove key'))
-    expect(removals).toBe(1)
-    expect(text()).toContain('Connect your apps')
-  })
-
-  it('tests that during a sign-in Replace and Remove say to finish or cancel it first', async () => {
-    await mount('connectors-request-authorizing')
-    await click(button('Replace the Composio key'))
-    expect(text()).toContain(
-      'Finish or cancel the open sign-in first, then replace the key.',
-    )
-    expect(keyField()).toBeNull()
-
-    await click(button('Remove the Composio key'))
-    expect(text()).toContain(
-      'Finish or cancel the open sign-in first, then remove the key.',
-    )
-    expect(removals).toBe(0)
-  })
-
-  it('tests that a sign-in the page had not seen yet is told apart from other failures', async () => {
-    remove = async () => {
-      throw refusal(409, { code: 'request_open', message: 'open' })
+      expect(document.querySelector('a[href^="http"]')).toBeNull()
+      await act(async () => root.render(null))
     }
-    await mount('connectors-accounts')
-    await click(button('Remove the Composio key'))
-    await click(button('Remove key'))
-    expect(clean(container.querySelector('[role="alert"]'))).toBe(
-      'Finish or cancel the open sign-in first, then remove the key.',
+  })
+
+  it('tests that on a plan the whole list shows with nothing in front of it, and one quiet line after it', async () => {
+    catalog = async () => fixture('connectors-catalog-ready')
+    await mount('connectors-hosted-on')
+    const headings = [...container.querySelectorAll('h2')].map(clean)
+    expect(headings).toEqual(['Your apps', 'More apps · 149'])
+    expect(section('More apps')?.querySelectorAll('li')).toHaveLength(120)
+    expect(section('More apps')?.nextElementSibling).toBe(
+      hostedLine() as Element,
     )
+    expect(hostedLine()?.querySelector('a, button')).toBeNull()
+  })
+
+  it('tests that the provider is named by the server, with a plan and without', async () => {
+    for (const name of [
+      'connectors-hosted-on',
+      'connectors-hosted-needs-plan',
+    ]) {
+      overview = async () => ({
+        ...fixture(name),
+        providerName: 'Another provider',
+      })
+      await mount()
+      expect(text()).toContain(
+        'passes through BrowserOS’s service and Another provider.',
+      )
+      expect(text()).not.toContain('Composio')
+      await act(async () => root.render(null))
+    }
+  })
+
+  it('tests that without the plan there is one way on, and it is the plan', async () => {
+    await mount('connectors-hosted-needs-plan')
+    expect(clean(card('Connect your apps'))).toBe(
+      `Connect your appsConnectors come with ultrafast. There’s nothing to set up: sign in to an app and choose what your agents may do.${TRAFFIC}Get ultrafast`,
+    )
+    const controls = [...container.querySelectorAll('a, button, input')]
+    expect(controls.map(clean)).toEqual(['Get ultrafast'])
+    expect(controls[0]?.getAttribute('href')).toBe('/pro')
+  })
+
+  it('tests that a build without connectors says so and offers nothing, not even the plan', async () => {
+    await mount('connectors-not-set-up')
+    expect(clean(card('Connectors aren’t available'))).toBe(
+      'Connectors aren’t availableThis version of BrowserOS neo doesn’t include them. Your agents can still use your apps by opening their pages.',
+    )
+    expect(container.querySelector('a, button, input')).toBeNull()
+  })
+
+  // Neither is a pair the server should send. Neither may put an app on screen.
+  for (const [hosted, setup, says] of [
+    ['off', 'ready', 'Connectors aren’t available'],
+    ['needs_plan', 'unreachable', 'Connect your apps'],
+  ] as const) {
+    it(`tests that ${hosted} hides the apps even with ${setup} and accounts beside it`, async () => {
+      catalog = async () => fixture('connectors-catalog-ready')
+      overview = async () => ({
+        ...fixture('connectors-accounts'),
+        hosted,
+        setup,
+      })
+      await mount()
+      expect(clean(card(says))).toContain(says)
+      expect(container.querySelector('section, li')).toBeNull()
+      expect(text()).not.toContain('work@example.test')
+    })
+  }
+
+  it('tests that an outage keeps every saved account on screen, with nothing to connect, until another try works', async () => {
+    catalog = async () => fixture('connectors-catalog-ready')
+    await mount('connectors-accounts')
+    const rows = () =>
+      [...container.querySelectorAll('li[data-status]')].map(
+        (item) => `${item.getAttribute('data-status')} ${statusWord(item)}`,
+      )
+    const before = rows()
+    expect(before).toHaveLength(3)
+
+    overview = async () => ({
+      ...fixture('connectors-accounts'),
+      setup: 'unreachable',
+    })
+    catalog = async () => fixture('connectors-catalog-unreachable')
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
+    expect(clean(container.querySelector('[role="alert"]'))).toBe(
+      'Couldn’t check your appsYour accounts are still saved.Try again',
+    )
+    expect(rows()).toEqual(before)
+    expect(section('More apps')).toBeNull()
+    expect(text()).not.toMatch(/Reconnect|Add another account/)
+    expect(hostedLine()).toBeDefined()
+
+    // Still down: the same page, and no other way offered.
+    await click(button('Try again'))
+    expect(refreshes.at(-1)).toBe('retry')
+    expect(rows()).toEqual(before)
+
+    overview = async () => fixture('connectors-accounts')
+    catalog = async () => fixture('connectors-catalog-ready')
+    await click(button('Try again'))
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(clean(section('More apps')?.querySelector('h2'))).toBe(
+      'More apps · 148',
+    )
+    expect(clean(row('personal'))).toContain('Reconnect')
+  })
+
+  /**
+   * Accounts from before connectors ran through BrowserOS belong to another
+   * project at the provider. The server reports them expired, and the page may
+   * not suggest that they came along.
+   */
+  it('tests that accounts from an earlier project ask for a new sign-in and never read as connected', async () => {
+    const earlier = fixture('connectors-accounts')
+    for (const { accounts } of earlier.connectors) {
+      for (const account of accounts) account.status = 'expired'
+    }
+    overview = async () => earlier
+    await mount()
+    expect(section('Your apps')?.textContent).not.toMatch(/connected/i)
+    expect(text()).toContain('2 need sign-in')
+    const rows = [...container.querySelectorAll('li[data-status]')]
+    expect(rows).toHaveLength(3)
+    for (const item of rows) {
+      expect(statusWord(item)).toBe('Sign-in expired')
+      expect(clean(item)).toContain('Reconnect')
+      expect(item.querySelector('[aria-label^="Access for"]')).toBeNull()
+    }
+  })
+
+  it('tests that a list that can’t be refreshed changes the apps and the search, and nothing else', async () => {
+    const heading = () => clean(section('More apps')?.querySelector('h2'))
+    const refresh = async () => {
+      await act(async () => {
+        await client.refetchQueries({ queryKey: ['api'], type: 'active' })
+      })
+      await settle()
+    }
+    const accounts = () => section('Your apps')?.outerHTML
+    const expectSettled = () => {
+      expect(section('More apps')?.nextElementSibling).toBe(
+        hostedLine() as Element,
+      )
+      expect(container.querySelector('[role="alert"]')).toBeNull()
+    }
+    catalog = async () => fixture('connectors-catalog-ready')
+    await mount('connectors-hosted-on')
+    const before = accounts()
+    expect(heading()).toBe('More apps · 149')
+    expectSettled()
+
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await refresh()
+    expect(heading()).toBe('More apps')
+    expect(accounts()).toBe(before)
+    expectSettled()
+    const search = container.querySelector('input[type="search"]')
+    await type(search, 'slack')
+    await settle(300)
+    expect(queries).toContain('slack')
+    expect(clean(section('More apps'))).toContain('Slack')
+    expectSettled()
+
+    // Back again, the page searches by itself: nothing more is asked.
+    catalog = async () => fixture('connectors-catalog-ready')
+    await refresh()
+    const asked = queries.filter(Boolean).length
+    await type(search, 'jira')
+    await settle(300)
+    expect(clean(section('More apps'))).toContain('Jira')
+    expect(queries.filter(Boolean)).toHaveLength(asked)
+    expectSettled()
   })
 })
 
@@ -870,7 +827,6 @@ describe('a search the page can no longer offer', () => {
 
   for (const [failure, says] of [
     ['connectors-unreachable', 'Your accounts are still saved.'],
-    ['connectors-key-rejected', 'Composio didn’t accept that key.'],
   ] as const) {
     it(`tests that ${failure} drops the matches and shows the saved accounts`, async () => {
       await mount('connectors-accounts')
@@ -922,6 +878,24 @@ describe('a search the page can no longer offer', () => {
       expect(text()).not.toContain('Couldn’t search')
       expect(clean(section('Your apps'))).toContain('personal@example.test')
       expect(clean(section('Your apps'))).not.toContain('Google Calendar')
+    })
+  }
+
+  for (const [name, says] of [
+    ['connectors-hosted-needs-plan', 'Get ultrafast'],
+    ['connectors-not-set-up', 'Connectors aren’t available'],
+  ] as const) {
+    it(`tests that a fallback search returning ${name} immediately clears accounts and tiles`, async () => {
+      await mount('connectors-accounts')
+      overview = async () => fixture(name)
+      const callsBefore = queries.length
+      await type(box(), 'gmail')
+      await settle(DEBOUNCED)
+      expect(queries.slice(callsBefore)).toEqual(['gmail'])
+      expect(text()).toContain(says)
+      expect(text()).not.toContain('work@example.test')
+      expect(text()).not.toContain('Slack')
+      expectNoSearchLeft()
     })
   }
 
@@ -1141,9 +1115,7 @@ describe('every app there is', () => {
     expect(summary?.textContent).toBe(hubspot?.summary as string)
     expect(summary?.getAttribute('title')).toBe(hubspot?.summary as string)
 
-    // Trello has no logo, and Figma neither a logo nor a category.
-    expect(tile('Trello').querySelector('img')).toBeNull()
-    expect(clean(tile('Trello').querySelector('[aria-hidden]'))).toBe('T')
+    // Figma has no category.
     expect(clean(tile('Figma'))).toBe(
       'FFigmaBrowse design files, comments, and shared component libraries.Connect',
     )
@@ -1151,36 +1123,34 @@ describe('every app there is', () => {
     expect(text()).toContain('No apps match “undefined”.')
   })
 
-  it('tests that logos load lazily, and one that fails falls back to the letter', async () => {
-    await mountAll()
-    const logo = tile('Slack').querySelector('img')
-    expect(logo?.getAttribute('loading')).toBe('lazy')
-    expect(logo?.parentElement?.className).toContain('bg-white')
-    await act(async () => {
-      logo?.dispatchEvent(new Event('error'))
-    })
-    expect(tile('Slack').querySelector('img')).toBeNull()
+  it('tests that every app is drawn from what is on this computer, whatever logo address comes with it', async () => {
+    await mountAll('connectors-accounts')
+    await click(button('Show all 148 apps'))
+    const sent = fixture<ConnectorsCatalog>('connectors-catalog-ready')
+    expect(sent.apps.filter(({ logoUrl }) => logoUrl)).toHaveLength(145)
+    expect(tiles()).toHaveLength(148)
+
+    // Anything loaded from a logo's host would show it this computer's address.
+    expect(document.querySelector('img, [src], [srcset]')).toBeNull()
+    expect(document.documentElement.innerHTML).not.toContain('//assets.')
     expect(clean(tile('Slack').querySelector('[aria-hidden]'))).toBe('S')
+    const gmail = section('Your apps')?.querySelector('[aria-hidden]')
+    expect(clean(gmail)).toBe('G')
   })
 
   it('tests that a list still in hand is not offered while nothing can be connected', async () => {
-    for (const setup of ['unreachable', 'key_rejected'] as const) {
-      await mountAll()
-      overview = async () => ({
-        ...fixture('connectors-ready-empty'),
-        setup,
-        connectors: [],
-      })
-      await act(async () => {
-        await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
-      })
-      await settle()
-      expect(section('More apps')).toBeNull()
-      expect(clean(section('Your apps'))).toBe(
-        'Your appsNo apps connected yet.',
-      )
-      await act(async () => root.render(null))
-    }
+    await mountAll()
+    overview = async () => ({
+      ...fixture('connectors-ready-empty'),
+      setup: 'unreachable',
+      connectors: [],
+    })
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
+    expect(section('More apps')).toBeNull()
+    expect(clean(section('Your apps'))).toBe('Your appsNo apps connected yet.')
   })
 
   it('tests that Try again reads the list again, once', async () => {
@@ -1211,11 +1181,18 @@ describe('every app there is', () => {
     expect(catalogReads).toHaveLength(2)
   })
 
-  it('tests that the list waits for a key and is read once there is one', async () => {
-    await mountAll('connectors-not-set-up', 'connectors-catalog-not-set-up')
+  it('tests that the list waits for the plan and is read once there is one', async () => {
+    await mountAll(
+      'connectors-hosted-needs-plan',
+      'connectors-catalog-not-set-up',
+    )
     const before = catalogReads.length
+    overview = async () => fixture('connectors-ready-empty')
     catalog = async () => fixture('connectors-catalog-ready')
-    await submitKey(KEY)
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
     expect(catalogReads).toHaveLength(before + 1)
     expect(heading()).toBe('More apps · 150')
   })
@@ -1390,8 +1367,6 @@ describe('keyboard', () => {
       'More for work on Google Calendar',
       'Add another account to Google Calendar',
       'Connect Slack',
-      'Replace the Composio key',
-      'Remove the Composio key',
     ])
     expect(stops()[0]?.getAttribute('type')).toBe('search')
     for (const stop of stops()) {
@@ -1400,7 +1375,12 @@ describe('keyboard', () => {
     }
   })
 
-  for (const name of ['connectors-accounts', 'connectors-not-set-up']) {
+  for (const name of [
+    'connectors-accounts',
+    'connectors-not-set-up',
+    'connectors-hosted-on',
+    'connectors-hosted-needs-plan',
+  ]) {
     it(`tests that no control in ${name} drops its focus outline without a ring instead`, async () => {
       await mount(name)
       for (const stop of stops()) {
@@ -1419,8 +1399,6 @@ describe('what leaves the page', () => {
     await type(container.querySelector('input[type="search"]'), 'gmail')
     await settle(300)
     await click(button('Reconnect personal on Gmail'))
-    await click(button('Replace the Composio key'))
-    await submitKey(KEY)
     expect(captured).toEqual([])
   })
 })

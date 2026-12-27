@@ -23,9 +23,14 @@ import { ConnectDialog } from './ConnectDialog'
 import { type AccountHandlers, ConnectorCard } from './ConnectorCard'
 import { useConnectFlow } from './connect.hooks'
 import { type ConnectorsData, useConnectorsData } from './connectors.data'
+import {
+  type ConnectorsState,
+  connectorsAreOff,
+  STATE_CHANGE,
+} from './connectors.helpers'
 import { MoreApps } from './MoreApps'
 import { RequestCard } from './RequestCard'
-import { SetupSection } from './SetupSection'
+import { HostedLine, PlanCard, UnavailableCard } from './SetupSection'
 
 /**
  * Which apps agents can use without opening a page, as whom, and what else can
@@ -33,13 +38,15 @@ import { SetupSection } from './SetupSection'
  */
 export function Connectors() {
   const data = useConnectorsData()
-  const { overview } = data
-  const setup = overview?.setup
-  const needsKey = setup === 'not_set_up' || setup === 'key_rejected'
+  const { overview, state } = data
+  const isOff = connectorsAreOff(state)
   const flow = useConnectFlow(overview)
   const [target, setTarget] = useState<AccountTarget | null>(null)
+  // An account can't be changed once connectors are off, so its dialog goes too.
+  if (isOff && target) setTarget(null)
   const title = useRef<HTMLHeadingElement>(null)
   useFocusFallback(flow.step !== null || target !== null, title)
+  const change = useStateChange(state)
 
   const handlers: AccountHandlers = {
     onConnect: flow.connect,
@@ -57,7 +64,7 @@ export function Connectors() {
         lede="Apps your agents can use without opening a page. You choose the accounts and what agents may do."
       />
 
-      {data.isError || setup === 'unreachable' ? (
+      {data.isError || state === 'unreachable' ? (
         <UncheckedCard
           line={
             data.isError
@@ -70,20 +77,28 @@ export function Connectors() {
       ) : null}
 
       {data.isLoading ? <ListSkeleton /> : null}
-      {overview && needsKey ? <SetupSection overview={overview} /> : null}
-      <RequestCard flow={flow} />
-      {overview && setup !== 'not_set_up' ? (
-        <ConnectorLists
-          data={data}
-          accountLimit={overview.accountLimit}
-          handlers={handlers}
-          titleRef={title}
-        />
+      {overview && state === 'needs_plan' ? (
+        <PlanCard providerName={overview.providerName} titleRef={title} />
       ) : null}
-      {overview && !needsKey ? <SetupSection overview={overview} /> : null}
+      {state === 'unavailable' ? <UnavailableCard titleRef={title} /> : null}
+      <RequestCard flow={flow} />
+      {overview && !isOff ? (
+        <>
+          <ConnectorLists
+            data={data}
+            accountLimit={overview.accountLimit}
+            handlers={handlers}
+            titleRef={title}
+          />
+          <HostedLine providerName={overview.providerName} />
+        </>
+      ) : null}
 
       <p role="status" className="sr-only">
         {flow.announcement}
+      </p>
+      <p role="status" className="sr-only">
+        {change}
       </p>
       {overview ? (
         <>
@@ -106,7 +121,8 @@ export function Connectors() {
 /**
  * A dialog gives focus back to the button that opened it. That button can be
  * gone by then: a connected app leaves More apps, a disconnected account takes
- * its row along. Focus then goes to the list's heading, not to the page's start.
+ * its row along, and a plan that ends takes them all. Focus then goes to the
+ * heading of what is there instead, not to the page's start.
  */
 function useFocusFallback(
   isOpen: boolean,
@@ -124,9 +140,20 @@ function useFocusFallback(
   }, [isOpen, fallback])
 }
 
+/** What to say when the page turns into another state, and nothing as it opens. */
+function useStateChange(state: ConnectorsState | undefined): string {
+  const [last, setLast] = useState(state)
+  const [said, setSaid] = useState('')
+  if (state !== last) {
+    setLast(state)
+    setSaid(last && state ? STATE_CHANGE[state] : '')
+  }
+  return said
+}
+
 // ---------------------------------------------------------------------------
 
-/** Your apps, then More apps. Finding and connecting apps needs a key that works. */
+/** Your apps, then More apps. Finding and connecting apps needs the service in reach. */
 function ConnectorLists({
   data,
   accountLimit,
@@ -139,7 +166,7 @@ function ConnectorLists({
   titleRef: Ref<HTMLHeadingElement>
 }) {
   const { yours, more, hasEveryApp, search } = data
-  const ready = data.overview?.setup === 'ready'
+  const ready = data.state === 'ready'
   const searching = search.query !== ''
   const settled = searching && !search.isPending && !search.isError
   const found = yours.length + more.length

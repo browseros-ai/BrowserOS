@@ -487,8 +487,6 @@ describe('connectors API schema', () => {
   const operations = [
     ['/api/v1/connectors', 'overview', 'get', 'getConnectors'],
     ['/api/v1/connectors/catalog', 'catalog', 'get', 'getConnectorsCatalog'],
-    ['/api/v1/connectors/setup', 'setup', 'put', 'saveConnectorsSetup'],
-    ['/api/v1/connectors/setup', 'setup', 'delete', 'removeConnectorsSetup'],
     [
       '/api/v1/connectors/requests',
       'requests',
@@ -527,7 +525,7 @@ describe('connectors API schema', () => {
     ],
   ] as const
 
-  test('registers all ten connector routes with their operations and setup conflicts', () => {
+  test('registers only the eight proxy-only connector operations without personal setup routes', () => {
     const openapi = yaml('openapi.yaml') as {
       paths: Record<string, unknown>
       components: {
@@ -547,13 +545,15 @@ describe('connectors API schema', () => {
       >
     >
 
-    expect(operations).toHaveLength(10)
+    expect(operations).toHaveLength(8)
     for (const [route, pathKey, method, operationId] of operations) {
       expect(openapi.paths[route]).toEqual({
         $ref: `./paths/connectors.yaml#/${pathKey}`,
       })
       expect(paths[pathKey]?.[method]?.operationId).toBe(operationId)
     }
+    expect(openapi.paths).not.toHaveProperty('/api/v1/connectors/setup')
+    expect(paths).not.toHaveProperty('setup')
 
     expect(openapi.components.parameters).toMatchObject({
       ConnectorRequestId: { $ref: './parameters.yaml#/ConnectorRequestId' },
@@ -563,20 +563,9 @@ describe('connectors API schema', () => {
       ConnectorsForbidden: { $ref: './responses.yaml#/ConnectorsForbidden' },
       ConnectorsNotSetUp: { $ref: './responses.yaml#/ConnectorsNotSetUp' },
     })
-
-    // Both setup routes can answer 409 request_open while a connect request is open.
-    expect(paths.setup?.put?.responses?.['409']?.description).toContain(
-      'request_open',
-    )
-    expect(paths.setup?.put?.responses?.['409']?.description).toContain(
-      'different_project',
-    )
-    expect(paths.setup?.delete?.responses?.['409']?.description).toContain(
-      'request_open',
-    )
   })
 
-  test('defines exact overview, account, request, ended, confirm and error schemas', () => {
+  test('defines exact proxy-only overview, account, request, ended, confirm and error schemas', () => {
     const schemas = yaml('schemas/connectors.yaml') as Record<
       string,
       {
@@ -591,14 +580,16 @@ describe('connectors API schema', () => {
     expect(schemas.ConnectorsSetupState?.enum).toEqual([
       'ready',
       'not_set_up',
-      'key_rejected',
       'unreachable',
     ])
-    expect(schemas.ConnectorsKeySource?.enum).toEqual([
-      'page',
-      'environment',
-      'none',
+    expect(schemas.ConnectorsHostedState?.enum).toEqual([
+      'on',
+      'needs_plan',
+      'off',
     ])
+    expect(schemas).not.toHaveProperty('ConnectorsKeySource')
+    expect(schemas).not.toHaveProperty('SaveConnectorsSetupRequest')
+    expect(schemas).not.toHaveProperty('ConnectorsSetupConflictError')
     expect(schemas.ConnectorAccess?.enum).toEqual(['read', 'read_and_change'])
     expect(schemas.ConnectorAccountStatus?.enum).toEqual([
       'connected',
@@ -639,20 +630,21 @@ describe('connectors API schema', () => {
       'invalid_label',
       'not_entitled',
       'not_set_up',
-      'key_rejected',
-      'different_project',
       'provider_unreachable',
     ])
 
     expect(schemas.ConnectorsOverview?.required).toEqual([
       'setup',
-      'keySource',
+      'hosted',
       'providerName',
       'accountLimit',
       'connectors',
       'request',
       'ended',
     ])
+    expect(schemas.ConnectorsOverview?.properties).not.toHaveProperty(
+      'keySource',
+    )
     expect(schemas.ConnectorsCatalog?.required).toEqual([
       'setup',
       'connect',
@@ -753,7 +745,7 @@ describe('connectors API schema', () => {
       .filter(([, schema]) => schema.properties && 'key' in schema.properties)
       .map(([name]) => name)
 
-    expect(withKey).toEqual(['SaveConnectorsSetupRequest'])
+    expect(withKey).toEqual([])
 
     const forbiddenFields = [
       'redirect',

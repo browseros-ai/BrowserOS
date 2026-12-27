@@ -23,7 +23,7 @@ import { Card } from '@/components/motion/card'
 import { cn } from '@/lib/utils'
 import { AccessControl, AccountMenu } from './AccountActions'
 import { AccountLabel } from './AccountLabel'
-import { ConnectorLogo } from './ConnectorLogo'
+import { AppInitial } from './AppInitial'
 import {
   ACCESS_LABEL,
   accountCountLine,
@@ -63,7 +63,7 @@ export interface AccountHandlers {
 interface ConnectorCardProps {
   connector: Connector
   accountLimit: number
-  /** False while the key or the provider doesn't work, when no sign-in could start. */
+  /** False while the service can't be reached, when no sign-in could start. */
   canConnect: boolean
   handlers: AccountHandlers
 }
@@ -87,7 +87,7 @@ export function ConnectorCard({
       className="@container relative gap-0 border-border-2 bg-card py-0 shadow-card has-[[aria-expanded=true]]:z-10"
     >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-[18px] py-3.5">
-        <ConnectorLogo connector={connector} />
+        <AppInitial name={name} />
         <h3 className="wrap-anywhere min-w-0 flex-1 font-semibold text-[15.5px] text-cyanotype-ink">
           {name}
         </h3>

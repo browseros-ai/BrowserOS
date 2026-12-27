@@ -1,6 +1,6 @@
 {
   "setup": "unreachable",
-  "keySource": "page",
+  "hosted": "on",
   "providerName": "Composio",
   "accountLimit": 5,
   "connectors": [

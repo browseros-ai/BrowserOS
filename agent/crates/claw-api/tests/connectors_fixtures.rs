@@ -1,7 +1,7 @@
 use claw_api::{
     ApiError, ConfirmConnectorRequest, ConnectorAccess, ConnectorConnectPolicy,
-    ConnectorEndedRequestStatus, ConnectorsCatalog, ConnectorsOverview,
-    ConnectorsSetupConflictError, ConnectorsSetupState, CreateConnectorRequest,
+    ConnectorEndedRequestStatus, ConnectorsCatalog, ConnectorsHostedState, ConnectorsOverview,
+    ConnectorsSetupState, CreateConnectorRequest,
 };
 
 const CATALOG_FIXTURES: &[(&str, &str)] = &[
@@ -29,16 +29,8 @@ const OVERVIEW_FIXTURES: &[(&str, &str)] = &[
         include_str!("../../../contracts/claw-api/fixtures/connectors-not-set-up.json"),
     ),
     (
-        "connectors-key-rejected.json",
-        include_str!("../../../contracts/claw-api/fixtures/connectors-key-rejected.json"),
-    ),
-    (
         "connectors-unreachable.json",
         include_str!("../../../contracts/claw-api/fixtures/connectors-unreachable.json"),
-    ),
-    (
-        "connectors-environment-key.json",
-        include_str!("../../../contracts/claw-api/fixtures/connectors-environment-key.json"),
     ),
     (
         "connectors-ready-empty.json",
@@ -108,6 +100,14 @@ const OVERVIEW_FIXTURES: &[(&str, &str)] = &[
         "connectors-ended-failed.json",
         include_str!("../../../contracts/claw-api/fixtures/connectors-ended-failed.json"),
     ),
+    (
+        "connectors-hosted-on.json",
+        include_str!("../../../contracts/claw-api/fixtures/connectors-hosted-on.json"),
+    ),
+    (
+        "connectors-hosted-needs-plan.json",
+        include_str!("../../../contracts/claw-api/fixtures/connectors-hosted-needs-plan.json"),
+    ),
 ];
 
 #[test]
@@ -134,6 +134,30 @@ fn connectors_overview_fixtures_round_trip() -> Result<(), serde_json::Error> {
     );
     let failed_json = serde_json::to_value(&failed)?;
     assert!(failed_json["ended"].get("cause").is_none());
+
+    let hosted_on: ConnectorsOverview = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-hosted-on.json"
+    ))?;
+    assert_eq!(hosted_on.setup, ConnectorsSetupState::Ready);
+    assert_eq!(hosted_on.hosted, ConnectorsHostedState::On);
+
+    let unreachable: ConnectorsOverview = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-unreachable.json"
+    ))?;
+    assert_eq!(unreachable.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(unreachable.hosted, ConnectorsHostedState::On);
+
+    let hosted_needs_plan: ConnectorsOverview = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-hosted-needs-plan.json"
+    ))?;
+    assert_eq!(hosted_needs_plan.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(hosted_needs_plan.hosted, ConnectorsHostedState::NeedsPlan);
+
+    let hosted_off: ConnectorsOverview = serde_json::from_str(include_str!(
+        "../../../contracts/claw-api/fixtures/connectors-not-set-up.json"
+    ))?;
+    assert_eq!(hosted_off.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(hosted_off.hosted, ConnectorsHostedState::Off);
     Ok(())
 }
 
@@ -197,12 +221,6 @@ fn connectors_error_fixtures_round_trip() -> Result<(), serde_json::Error> {
         "../../../contracts/claw-api/fixtures/connectors-error-label-taken.json"
     ))?;
     assert_eq!(label_taken.code, "label_taken");
-
-    let conflict: ConnectorsSetupConflictError = serde_json::from_str(include_str!(
-        "../../../contracts/claw-api/fixtures/connectors-error-different-project.json"
-    ))?;
-    assert_eq!(conflict.code, "different_project");
-    assert_eq!(conflict.account_count, Some(3));
     Ok(())
 }
 

@@ -51,7 +51,11 @@ import {
   momentOf,
   requestStep,
 } from './connect.steps'
-import { sameAccountLabels } from './connectors.helpers'
+import {
+  connectorsAreOff,
+  connectorsState,
+  sameAccountLabels,
+} from './connectors.helpers'
 
 export interface ConnectFlow {
   /** What the dialog shows, or null while it is closed. */
@@ -101,6 +105,13 @@ export function useConnectFlow(
     connector,
     isShown && draft === null,
   )
+
+  // With connectors off no app can be connected, so what was being filled in,
+  // or offered to try again, ends with them. The server ends its own request.
+  if (overview && connectorsAreOff(connectorsState(overview))) {
+    if (draft) setDraft(null)
+    if (result) setResult(null)
+  }
 
   const open = (next: ConnectDraft) => {
     calls.forgetError()

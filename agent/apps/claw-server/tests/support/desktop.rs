@@ -1952,8 +1952,10 @@ pub(super) struct DesktopOptions<'a> {
     pub(super) version: &'a str,
     pub(super) session_complete_idle: Duration,
     pub(super) decisions_url: Option<url::Url>,
+    pub(super) billing_config: Option<claw_server::services::billing::BillingConfig>,
+    pub(super) billing: Option<claw_server::services::billing::Billing>,
     pub(super) connectors: Option<(
-        claw_server::services::connectors::ProviderFactory,
+        claw_server::services::connectors::HostedProviderFactory,
         claw_server::services::connectors::Waits,
         claw_server::services::connectors::PlanRules,
     )>,
@@ -1965,6 +1967,8 @@ impl Default for DesktopOptions<'_> {
             version: "0.54.0.2",
             session_complete_idle: Duration::from_secs(300),
             decisions_url: None,
+            billing_config: None,
+            billing: None,
             connectors: None,
         }
     }
@@ -2037,6 +2041,8 @@ impl DesktopHarness {
             Arc::new(config),
             ultrafast,
             options.decisions_url,
+            options.billing_config,
+            options.billing,
             options.connectors,
         )
         .await
@@ -2049,28 +2055,62 @@ impl DesktopHarness {
         let config = self.state.config.clone();
         let ultrafast = self.state.ultrafast.is_on();
         drop(self.state);
-        Self::start_server(self.cdp, self.dir, config, ultrafast, None, None).await
+        Self::start_server(
+            self.cdp, self.dir, config, ultrafast, None, None, None, None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_server(
         cdp: SyntheticCdp,
         dir: TempDir,
         config: Arc<Config>,
         ultrafast: bool,
         decisions_url: Option<url::Url>,
+        billing_config: Option<claw_server::services::billing::BillingConfig>,
+        billing: Option<claw_server::services::billing::Billing>,
         connectors: Option<(
-            claw_server::services::connectors::ProviderFactory,
+            claw_server::services::connectors::HostedProviderFactory,
             claw_server::services::connectors::Waits,
             claw_server::services::connectors::PlanRules,
         )>,
     ) -> anyhow::Result<Self> {
         let config_path = dir.path().join("claw-config.json");
-        let mut state = if let Some((factory, waits, rules)) = connectors {
+        let mut state = if let Some(billing) = billing {
+            let (hosted_factory, waits, rules) = match connectors {
+                Some((factory, waits, rules)) => (Some(factory), waits, rules),
+                None => (
+                    None,
+                    claw_server::services::connectors::Waits::default(),
+                    claw_server::services::connectors::RULES,
+                ),
+            };
             AppState::new_with_test_connectors(
                 config,
                 dir.path().join("home"),
-                None,
-                factory,
+                billing,
+                hosted_factory,
+                waits,
+                rules,
+            )
+            .await?
+        } else if billing_config.is_some() || connectors.is_some() {
+            let (hosted_factory, waits, rules) = match connectors {
+                Some((factory, waits, rules)) => (Some(factory), waits, rules),
+                None => (
+                    None,
+                    claw_server::services::connectors::Waits::default(),
+                    claw_server::services::connectors::RULES,
+                ),
+            };
+            let decisions = Arc::new(Decisions::new(decisions_url.clone()));
+            AppState::new_with_test_hosted_connectors(
+                config,
+                dir.path().join("home"),
+                billing_config,
+                decisions,
+                hosted_factory,
                 waits,
                 rules,
             )

@@ -1,6 +1,6 @@
 {
   "setup": "not_set_up",
-  "keySource": "none",
+  "hosted": "off",
   "providerName": "Composio",
   "accountLimit": 5,
   "connectors": [],

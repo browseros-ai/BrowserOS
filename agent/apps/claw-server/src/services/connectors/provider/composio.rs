@@ -1,31 +1,35 @@
-//! Composio REST v3.1 adapter for the [`Provider`] port (design sections 6, 7.5, 7.6, 7.8, 8).
+//! Hosted relay Composio REST v3.1 adapter for the [`Provider`] port.
 //!
-//! All execution runs through a single hardened Tool Router session (`POST /tool_router/session`,
-//! `PATCH /tool_router/session/{id}`, and `POST /tool_router/session/{id}/execute`), never the
-//! direct-execution route. Every billed or risky session extra (`instant`, `manage_connections`,
-//! `workbench` including tool & proxy execution, `proxy_execute`, `execute.enable_multi_execute`)
-//! is switched off by name, and explicit account selection is required.
+//! Every request routes through the BrowserOS hosted decisions-worker relay authenticating with
+//! this computer's signed billing licence (`Authorization: Bearer`, read fresh per request, never
+//! `x-api-key`). All execution runs through a hardened Tool Router session
+//! (`POST /tool_router/session`, `PATCH /tool_router/session/{id}`, and
+//! `POST /tool_router/session/{id}/execute`), never the direct-execution route. Every billed or
+//! risky session extra (`instant`, `manage_connections`, `workbench` including tool & proxy
+//! execution, `proxy_execute`, `execute.enable_multi_execute`) is switched off by name, and
+//! explicit account selection is required.
 //!
 //! `prepare` creates and pins the execution session to the exact account IDs passed by the
-//! module; `run` sends exactly one execution request with no retries and never creates or pins a
-//! session. Consent links run on a second, unpinned session used exclusively for links.
+//! module; `run` sends one execution request and never retries an uncertain delivery. Only a
+//! confirmed relay `401` carrying `x-neo-delivery: not_sent` refreshes the licence once and
+//! sends at most one retry. Consent links run on a second, unpinned session used exclusively
+//! for links.
 //!
-//! Neither the API key (`Secret`) nor OAuth tokens inside connected-account `state` objects are
-//! ever logged, returned in errors, or retained in memory beyond the single projected display
-//! hint.
+//! Neither bearer licences nor OAuth tokens inside connected-account `state` objects are ever
+//! logged, returned in errors, or retained in memory beyond the single projected display hint.
 
 use super::{
-    ActionSpec, BuiltProvider, ConnectorInfo, Link, Provider, ProviderAccount,
-    ProviderAccountStatus, ProviderError, ProviderFactory,
+    ActionSpec, BuiltProvider, ConnectorInfo, HostedProviderFactory, Link, Provider,
+    ProviderAccount, ProviderAccountStatus, ProviderError,
 };
 use crate::services::{
-    billing::Secret,
+    billing::{Billing, Secret},
     connectors::{
         inert::Inert,
         types::{ActionHints, ProviderAccountId, RejectKind},
     },
 };
-use reqwest::{Method, RequestBuilder, StatusCode, header, redirect::Policy};
+use reqwest::{Method, StatusCode, header, redirect::Policy};
 use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -40,8 +44,6 @@ use std::{
 use tokio::sync::Mutex;
 use url::Url;
 
-/// Production Composio REST v3.1 base URL.
-pub const COMPOSIO_API_BASE: &str = "https://backend.composio.dev/api/v3.1";
 /// Provider display name shown on the Connectors page (design section 9).
 pub const COMPOSIO_PROVIDER_NAME: &str = "Composio";
 /// Allow-listed Composio Cloud consent host (design section 8).
@@ -67,15 +69,13 @@ const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Bound on error messages forwarded upward.
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
-/// Connected-account page size (Composio caps `GET /connected_accounts` at 50/page).
-const ACCOUNTS_PAGE_LIMIT: u16 = 50;
 /// Safety bound on pagination loops so a broken cursor cannot loop forever.
 const MAX_ACCOUNT_PAGES: usize = 100;
 const MAX_CATALOG_PAGES: usize = 20;
 /// Maximum HTTP redirects followed inside `fetch_file`, all validated against the allow-list.
 const MAX_FILE_REDIRECTS: usize = 5;
 
-const API_KEY_HEADER: &str = "x-api-key";
+const DELIVERY_HEADER: &str = "x-neo-delivery";
 const RESERVED_INSTANT_ACCOUNT: &str = "instant_account";
 
 /// Configuration for the [`Composio`] adapter.
@@ -100,23 +100,7 @@ pub struct ComposioConfig {
 }
 
 impl ComposioConfig {
-    /// Returns the production configuration targeting Composio REST v3.1, or `None` if the
-    /// built-in constant URL fails to parse.
-    #[must_use]
-    pub fn production() -> Option<Self> {
-        let base_url = Url::parse(COMPOSIO_API_BASE).ok()?;
-        Some(Self {
-            base_url,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            run_timeout: DEFAULT_RUN_TIMEOUT,
-            file_timeout: DEFAULT_FILE_TIMEOUT,
-            consent_hosts: vec![COMPOSIO_CONSENT_HOST.to_string()],
-            file_hosts: vec![COMPOSIO_FILE_HOST.to_string()],
-            file_transport_override: None,
-        })
-    }
-
-    /// Builds a configuration targeting an injected base URL (such as a local fake server)
+    /// Builds a configuration targeting an injected base URL (such as a local fake relay)
     /// while keeping production deadlines and host allow-lists.
     #[must_use]
     pub fn with_base_url(base_url: Url) -> Self {
@@ -130,19 +114,31 @@ impl ComposioConfig {
             file_transport_override: None,
         }
     }
+
+    /// Builds a configuration targeting the decisions worker's hosted connector relay at
+    /// `<worker_url>/v1/connectors` while preserving production deadlines and host allow-lists.
+    #[must_use]
+    pub fn for_relay(worker_url: &Url) -> Option<Self> {
+        let mut base_url = worker_url.clone();
+        {
+            let mut segments = base_url.path_segments_mut().ok()?;
+            segments.pop_if_empty();
+            segments.push("v1");
+            segments.push("connectors");
+        }
+        Some(Self::with_base_url(base_url))
+    }
 }
 
-/// Builds a [`ProviderFactory`] that constructs [`Composio`] adapters using `config`.
+/// Builds a [`HostedProviderFactory`] that constructs relay-mode [`Composio`] adapters
+/// authenticating each request with the computer's signed billing licence.
 #[must_use]
-pub fn composio_factory(config: ComposioConfig) -> ProviderFactory {
-    Arc::new(move |key: &Secret, user_id: &str| {
-        if key.expose().trim().is_empty() || user_id.trim().is_empty() {
-            return None;
-        }
-        let adapter = match Composio::new(config.clone(), key.clone(), user_id.to_string()) {
+pub fn composio_hosted_factory(config: ComposioConfig) -> HostedProviderFactory {
+    Arc::new(move |billing: &Billing| {
+        let adapter = match Composio::new_hosted(config.clone(), billing.clone()) {
             Ok(adapter) => adapter,
             Err(err) => {
-                tracing::warn!(error = %err, "failed to construct Composio adapter");
+                tracing::warn!(error = %err, "failed to construct hosted Composio adapter");
                 return None;
             }
         };
@@ -171,13 +167,34 @@ struct SessionState {
     link_session_id: Option<String>,
 }
 
-/// Composio REST v3.1 implementation of the [`Provider`] port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayDelivery {
+    Relayed,
+    NotSent,
+    Unknown,
+}
+
+struct ApiRequest<'a> {
+    method: Method,
+    segments: &'a [&'a str],
+    query: &'a [(&'a str, String)],
+    body: Option<&'a Value>,
+    timeout: Duration,
+    stage: &'a str,
+}
+
+struct ApiResponse {
+    response: reqwest::Response,
+    /// Bearer sent on this relay attempt, kept strictly to redact from error strings.
+    active_bearer: Option<Secret>,
+}
+
+/// Hosted relay Composio REST v3.1 implementation of the [`Provider`] port.
 pub struct Composio {
     http: reqwest::Client,
     file_http: reqwest::Client,
     config: ComposioConfig,
-    api_key: Secret,
-    user_id: String,
+    billing: Billing,
     sessions: Mutex<SessionState>,
     /// Cache mapping `ProviderAccountId -> connector slug`, learned from `accounts()` and
     /// `link()`, so `prepare(&[ProviderAccountId])` can build Composio's per-toolkit
@@ -189,8 +206,7 @@ impl fmt::Debug for Composio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Composio")
             .field("base_url", &self.config.base_url.as_str())
-            .field("user_id", &self.user_id)
-            .field("api_key", &self.api_key)
+            .field("mode", &"relay")
             .field("consent_hosts", &self.config.consent_hosts)
             .field("file_hosts", &self.config.file_hosts)
             .finish_non_exhaustive()
@@ -198,13 +214,10 @@ impl fmt::Debug for Composio {
 }
 
 impl Composio {
-    /// Creates a new Composio adapter bound to one project `api_key` and one `user_id`.
+    /// Creates a new Composio adapter targeting the hosted decisions-worker relay, sending
+    /// this computer's signed billing licence as `Authorization: Bearer` with no `x-api-key`.
     /// Performs no network requests at construction time.
-    pub fn new(
-        config: ComposioConfig,
-        api_key: Secret,
-        user_id: impl Into<String>,
-    ) -> Result<Self, ProviderError> {
+    pub fn new_hosted(config: ComposioConfig, billing: Billing) -> Result<Self, ProviderError> {
         let http = reqwest::Client::builder()
             .redirect(Policy::none())
             .build()
@@ -220,8 +233,7 @@ impl Composio {
             http,
             file_http,
             config,
-            api_key,
-            user_id: user_id.into(),
+            billing,
             sessions: Mutex::new(SessionState::default()),
             account_connectors: StdMutex::new(HashMap::new()),
         })
@@ -247,28 +259,231 @@ impl Composio {
         Ok(url)
     }
 
-    fn api_request(
+    async fn send_once_with_url(
         &self,
-        method: Method,
-        segments: &[&str],
-        timeout: Duration,
-    ) -> Result<RequestBuilder, ProviderError> {
-        let url = self.endpoint_url(segments)?;
-        Ok(self
+        req: &ApiRequest<'_>,
+        url: Url,
+        bearer: &str,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut builder = self
             .http
-            .request(method, url)
-            .header(API_KEY_HEADER, self.api_key.expose())
-            .timeout(timeout))
+            .request(req.method.clone(), url)
+            .timeout(req.timeout)
+            .bearer_auth(bearer);
+        if !req.query.is_empty() {
+            builder = builder.query(req.query);
+        }
+        if let Some(body) = req.body {
+            builder = builder.json(body);
+        }
+        builder
+            .send()
+            .await
+            .map_err(|err| self.map_transport_error(err, req.stage, Some(bearer)))
     }
 
-    /// Removes any accidental echo of the API key and bounds message length.
-    fn sanitize_message(&self, message: &str) -> String {
-        let key = self.api_key.expose();
-        let cleaned = if !key.is_empty() && message.contains(key) {
-            message.replace(key, "<redacted>")
-        } else {
-            message.to_string()
+    async fn finish_relay_response(
+        &self,
+        response: reqwest::Response,
+        req: &ApiRequest<'_>,
+        bearer: Secret,
+    ) -> Result<ApiResponse, ProviderError> {
+        match parse_relay_delivery(response.headers()) {
+            RelayDelivery::Relayed => Ok(ApiResponse {
+                response,
+                active_bearer: Some(bearer),
+            }),
+            RelayDelivery::Unknown => Err(self
+                .map_relay_unknown(response, req.stage, bearer.expose())
+                .await),
+            RelayDelivery::NotSent => Err(self.map_relay_not_sent(response, bearer.expose()).await),
+        }
+    }
+
+    async fn send_api(&self, req: &ApiRequest<'_>) -> Result<ApiResponse, ProviderError> {
+        let url = self.endpoint_url(req.segments)?;
+        let Some(bearer) = self
+            .billing
+            .signed_licence()
+            .await
+            .map(|signed| Secret::new(signed.bearer()))
+        else {
+            return Err(ProviderError::NotSent(
+                "this computer has no active licence".to_string(),
+            ));
         };
+        let response = self
+            .send_once_with_url(req, url.clone(), bearer.expose())
+            .await?;
+        // Every relay reply carries `x-neo-delivery` (`relayed`, `not_sent`, or `unknown`).
+        // Only a confirmed `not_sent` 401 proves the relay rejected our licence before forwarding
+        // upstream, so only that case may refresh the licence once and send a single retry (even
+        // for mutating execute calls). Uncertain (`unknown` or missing header) replies never retry.
+        if parse_relay_delivery(response.headers()) == RelayDelivery::NotSent
+            && response.status() == StatusCode::UNAUTHORIZED
+            && let Some(fresh) = self
+                .billing
+                .refreshed_bearer_for_relay_401(bearer.expose())
+                .await
+        {
+            drop(response);
+            let fresh = Secret::new(fresh);
+            let retried = self.send_once_with_url(req, url, fresh.expose()).await?;
+            return self.finish_relay_response(retried, req, fresh).await;
+        }
+        self.finish_relay_response(response, req, bearer).await
+    }
+
+    async fn map_relay_not_sent(&self, response: reqwest::Response, bearer: &str) -> ProviderError {
+        let status = response.status();
+        let body = read_body_capped(response, MAX_ERROR_BODY_BYTES, true)
+            .await
+            .unwrap_or_default();
+        let parsed = parse_relay_refusal(&body);
+        let code = parsed.code.as_deref().unwrap_or("");
+        let raw_message = parsed
+            .message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| status.canonical_reason().unwrap_or("relay refused request"));
+
+        if code == "session_gone" {
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::SessionGone,
+                message: self.sanitize_message(raw_message, Some(bearer)),
+            };
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || code == "limit_reached" {
+            let message = match parsed
+                .resets_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(resets_at) => {
+                    let clean_reset = self.sanitize_message(resets_at, Some(bearer));
+                    let clean_raw = self.sanitize_message(raw_message, Some(bearer));
+                    if clean_raw.contains(&clean_reset) {
+                        clean_raw
+                    } else {
+                        let suffix = format!(" (resets at {clean_reset})");
+                        let suffix_len = suffix.chars().count();
+                        let budget = MAX_ERROR_MESSAGE_CHARS.saturating_sub(suffix_len + 3);
+                        let mut chars = clean_raw.chars();
+                        let head: String = chars.by_ref().take(budget).collect();
+                        if chars.next().is_some() {
+                            format!("{head}...{suffix}")
+                        } else {
+                            format!("{head}{suffix}")
+                        }
+                    }
+                }
+                None => self.sanitize_message(raw_message, Some(bearer)),
+            };
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::RateLimit,
+                message,
+            };
+        }
+        if status == StatusCode::UNAUTHORIZED
+            || status == StatusCode::FORBIDDEN
+            || matches!(code, "unauthorized" | "licence_expired" | "not_entitled")
+        {
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::Permission,
+                message: self.sanitize_message(raw_message, Some(bearer)),
+            };
+        }
+        if status == StatusCode::BAD_REQUEST || code == "bad_request" {
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::BadInput,
+                message: self.sanitize_message(raw_message, Some(bearer)),
+            };
+        }
+        if status == StatusCode::NOT_FOUND || code == "not_found" {
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::NotFound,
+                message: self.sanitize_message(raw_message, Some(bearer)),
+            };
+        }
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::TooLarge,
+                message: self.sanitize_message(raw_message, Some(bearer)),
+            };
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            || matches!(code, "connectors_paused" | "connectors_unavailable")
+        {
+            return ProviderError::RelayRefusedBeforeSend {
+                kind: RejectKind::ServiceUnavailable,
+                message: self.sanitize_message(raw_message, Some(bearer)),
+            };
+        }
+
+        ProviderError::RelayRefusedBeforeSend {
+            kind: RejectKind::RelayRefused,
+            message: self.sanitize_message(
+                &format!(
+                    "relay did not send request (HTTP {}): {raw_message}",
+                    status.as_u16()
+                ),
+                Some(bearer),
+            ),
+        }
+    }
+
+    async fn map_relay_unknown(
+        &self,
+        response: reqwest::Response,
+        stage: &str,
+        bearer: &str,
+    ) -> ProviderError {
+        let status = response.status();
+        let has_delivery_header = response.headers().contains_key(DELIVERY_HEADER);
+        let body = read_body_capped(response, MAX_ERROR_BODY_BYTES, true)
+            .await
+            .unwrap_or_default();
+        let parsed = parse_relay_refusal(&body);
+        let detail = parsed
+            .message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|msg| self.sanitize_message(msg, Some(bearer)));
+        if has_delivery_header {
+            match detail {
+                Some(msg) => ProviderError::Unclear(format!(
+                    "relay delivery unknown during {stage} (HTTP {}): {msg}",
+                    status.as_u16()
+                )),
+                None => ProviderError::Unclear(format!(
+                    "relay delivery unknown during {stage} (HTTP {})",
+                    status.as_u16()
+                )),
+            }
+        } else {
+            ProviderError::Unclear(format!(
+                "relay reply missing {DELIVERY_HEADER} header during {stage} (HTTP {})",
+                status.as_u16()
+            ))
+        }
+    }
+
+    /// Removes any accidental echo of the bearer licence and bounds message length.
+    fn sanitize_message(&self, message: &str, active_bearer: Option<&str>) -> String {
+        let mut cleaned = message.to_string();
+        if let Some(bearer) = active_bearer
+            && !bearer.is_empty()
+        {
+            if cleaned.contains(bearer) {
+                cleaned = cleaned.replace(bearer, "<redacted>");
+            }
+            for part in bearer.split('.') {
+                if part.len() >= 12 && cleaned.contains(part) {
+                    cleaned = cleaned.replace(part, "<redacted>");
+                }
+            }
+        }
         let mut chars = cleaned.chars();
         let truncated: String = chars.by_ref().take(MAX_ERROR_MESSAGE_CHARS).collect();
         if chars.next().is_some() {
@@ -281,12 +496,17 @@ impl Composio {
     /// Maps a `reqwest::Error` from sending a request into `NotSent` (when no connection was
     /// opened) vs `Unclear` (timeouts and post-connect failures where the request may have
     /// reached the provider).
-    fn map_transport_error(&self, err: reqwest::Error, stage: &str) -> ProviderError {
+    fn map_transport_error(
+        &self,
+        err: reqwest::Error,
+        stage: &str,
+        active_bearer: Option<&str>,
+    ) -> ProviderError {
         // Never include the URL (which may carry query params) or headers in logs or errors.
         let is_timeout = err.is_timeout();
         let is_connect = err.is_connect();
         let is_builder = err.is_builder();
-        let summary = self.sanitize_message(&err.without_url().to_string());
+        let summary = self.sanitize_message(&err.without_url().to_string(), active_bearer);
         tracing::warn!(stage, is_timeout, is_connect, "composio transport error");
         if is_timeout {
             return ProviderError::Unclear(format!("provider {stage} timed out"));
@@ -300,16 +520,15 @@ impl Composio {
     }
 
     /// Sends a standard metadata/control JSON request (15 s deadline) and returns the raw
-    /// `(status, bytes)` pair, or a mapped transport/size error.
+    /// `(status, bytes, active_bearer)` tuple, or a mapped transport/relay/size error.
     async fn send_metadata(
         &self,
-        request: RequestBuilder,
-        stage: &str,
-    ) -> Result<(StatusCode, Vec<u8>), ProviderError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|err| self.map_transport_error(err, stage))?;
+        req: &ApiRequest<'_>,
+    ) -> Result<(StatusCode, Vec<u8>, Option<Secret>), ProviderError> {
+        let ApiResponse {
+            response,
+            active_bearer,
+        } = self.send_api(req).await?;
         let status = response.status();
         let cap = if status.is_success() {
             MAX_METADATA_BYTES
@@ -321,13 +540,18 @@ impl Composio {
             .map_err(|err| match err {
                 ReadBodyError::TooLarge(bytes) => ProviderError::ReplyTooLarge { bytes },
                 ReadBodyError::Dropped => {
-                    tracing::warn!(stage, %status, "composio connection dropped while reading reply");
+                    tracing::warn!(
+                        stage = req.stage,
+                        %status,
+                        "composio connection dropped while reading reply"
+                    );
                     ProviderError::Unclear(format!(
-                        "provider connection dropped during {stage}"
+                        "provider connection dropped during {}",
+                        req.stage
                     ))
                 }
             })?;
-        Ok((status, body))
+        Ok((status, body, active_bearer))
     }
 
     /// Maps a non-2xx API response into `ProviderError` according to design section 7.8.
@@ -336,6 +560,7 @@ impl Composio {
         status: StatusCode,
         body: &[u8],
         session_scoped: bool,
+        active_bearer: Option<&str>,
     ) -> ProviderError {
         if status == StatusCode::UNAUTHORIZED {
             return ProviderError::Unauthorized;
@@ -355,7 +580,7 @@ impl Composio {
                     .canonical_reason()
                     .unwrap_or("provider refused request")
             });
-        let message = self.sanitize_message(raw_message);
+        let message = self.sanitize_message(raw_message, active_bearer);
 
         if is_no_managed_auth_error(slug, &message) {
             return ProviderError::RefusedBeforeRun {
@@ -424,7 +649,6 @@ impl Composio {
         connected_accounts: Option<&BTreeMap<String, Vec<String>>>,
     ) -> Value {
         let mut body = json!({
-            "user_id": self.user_id,
             "instant": false,
             "manage_connections": {
                 "enable": false
@@ -446,8 +670,8 @@ impl Composio {
                 "max_accounts_per_toolkit": COMPOSIO_MAX_ACCOUNTS_PER_TOOLKIT
             }
         });
-        if let Some(pins) = connected_accounts
-            && let Some(obj) = body.as_object_mut()
+        if let Some(obj) = body.as_object_mut()
+            && let Some(pins) = connected_accounts
         {
             obj.insert("connected_accounts".to_string(), json!(pins));
         }
@@ -459,16 +683,22 @@ impl Composio {
         connected_accounts: Option<&BTreeMap<String, Vec<String>>>,
     ) -> Result<WireSessionResponse, ProviderError> {
         let body = self.build_session_create_body(connected_accounts);
-        let req = self
-            .api_request(
-                Method::POST,
-                &["tool_router", "session"],
-                self.config.request_timeout,
-            )?
-            .json(&body);
-        let (status, bytes) = self.send_metadata(req, "session create").await?;
+        let req = ApiRequest {
+            method: Method::POST,
+            segments: &["tool_router", "session"],
+            query: &[],
+            body: Some(&body),
+            timeout: self.config.request_timeout,
+            stage: "session create",
+        };
+        let (status, bytes, bearer) = self.send_metadata(&req).await?;
         if !status.is_success() {
-            return Err(self.map_http_error(status, &bytes, false));
+            return Err(self.map_http_error(
+                status,
+                &bytes,
+                false,
+                bearer.as_ref().map(Secret::expose),
+            ));
         }
         let parsed: WireSessionResponse = serde_json::from_slice(&bytes).map_err(|_| {
             ProviderError::Unclear("provider returned an unreadable session reply".to_string())
@@ -492,15 +722,18 @@ impl Composio {
         if let Some(version) = expected_config_version {
             body.insert("expected_config_version".to_string(), json!(version));
         }
-        let req = self
-            .api_request(
-                Method::PATCH,
-                &["tool_router", "session", session_id],
-                self.config.request_timeout,
-            )?
-            .json(&Value::Object(body));
-        let (status, bytes) = self.send_metadata(req, "session patch").await?;
+        let body_value = Value::Object(body);
+        let req = ApiRequest {
+            method: Method::PATCH,
+            segments: &["tool_router", "session", session_id],
+            query: &[],
+            body: Some(&body_value),
+            timeout: self.config.request_timeout,
+            stage: "session patch",
+        };
+        let (status, bytes, bearer) = self.send_metadata(&req).await?;
         if !status.is_success() {
+            let active_bearer = bearer.as_ref().map(Secret::expose);
             // On PATCH /tool_router/session/{id}, 404, 410, or 409 (config version conflict)
             // all mean the cached session state cannot be reused.
             if status == StatusCode::NOT_FOUND
@@ -514,10 +747,10 @@ impl Composio {
                     .unwrap_or("provider session is no longer valid");
                 return Err(ProviderError::RefusedBeforeRun {
                     kind: RejectKind::SessionGone,
-                    message: self.sanitize_message(msg),
+                    message: self.sanitize_message(msg, active_bearer),
                 });
             }
-            return Err(self.map_http_error(status, &bytes, true));
+            return Err(self.map_http_error(status, &bytes, true, active_bearer));
         }
         let parsed: WireSessionPatchResponse = serde_json::from_slice(&bytes).map_err(|_| {
             ProviderError::Unclear(
@@ -690,16 +923,27 @@ impl Composio {
             return Ok(Vec::new());
         }
         let joined = slugs.join(",");
-        let req = self
-            .api_request(Method::GET, &["tools"], self.config.request_timeout)?
-            .query(&[
-                ("tool_slugs", joined.as_str()),
-                ("toolkit_versions", "latest"),
-                ("include_deprecated", "false"),
-            ]);
-        let (status, bytes) = self.send_metadata(req, "tools hydrate").await?;
+        let params = [
+            ("tool_slugs", joined),
+            ("toolkit_versions", "latest".to_string()),
+            ("include_deprecated", "false".to_string()),
+        ];
+        let req = ApiRequest {
+            method: Method::GET,
+            segments: &["tools"],
+            query: &params,
+            body: None,
+            timeout: self.config.request_timeout,
+            stage: "tools hydrate",
+        };
+        let (status, bytes, bearer) = self.send_metadata(&req).await?;
         if !status.is_success() {
-            return Err(self.map_http_error(status, &bytes, false));
+            return Err(self.map_http_error(
+                status,
+                &bytes,
+                false,
+                bearer.as_ref().map(Secret::expose),
+            ));
         }
         let page: WireToolsList = serde_json::from_slice(&bytes).map_err(|_| {
             ProviderError::Unclear("provider returned an unreadable tools list".to_string())
@@ -745,12 +989,22 @@ impl Provider for Composio {
             if let Some(ref c) = cursor {
                 params.push(("cursor", c.clone()));
             }
-            let req = self
-                .api_request(Method::GET, &["toolkits"], self.config.request_timeout)?
-                .query(&params);
-            let (status, bytes) = self.send_metadata(req, "catalog").await?;
+            let req = ApiRequest {
+                method: Method::GET,
+                segments: &["toolkits"],
+                query: &params,
+                body: None,
+                timeout: self.config.request_timeout,
+                stage: "catalog",
+            };
+            let (status, bytes, bearer) = self.send_metadata(&req).await?;
             if !status.is_success() {
-                return Err(self.map_http_error(status, &bytes, false));
+                return Err(self.map_http_error(
+                    status,
+                    &bytes,
+                    false,
+                    bearer.as_ref().map(Secret::expose),
+                ));
             }
             let page: WireToolkitsPage = serde_json::from_slice(&bytes).map_err(|_| {
                 ProviderError::Unclear("provider returned an unreadable catalog reply".to_string())
@@ -797,12 +1051,22 @@ impl Provider for Composio {
             if !trimmed_query.is_empty() {
                 params.push(("query", trimmed_query.to_string()));
             }
-            let req = self
-                .api_request(Method::GET, &["tools"], self.config.request_timeout)?
-                .query(&params);
-            let (status, bytes) = self.send_metadata(req, "tools search").await?;
+            let req = ApiRequest {
+                method: Method::GET,
+                segments: &["tools"],
+                query: &params,
+                body: None,
+                timeout: self.config.request_timeout,
+                stage: "tools search",
+            };
+            let (status, bytes, bearer) = self.send_metadata(&req).await?;
             if !status.is_success() {
-                return Err(self.map_http_error(status, &bytes, false));
+                return Err(self.map_http_error(
+                    status,
+                    &bytes,
+                    false,
+                    bearer.as_ref().map(Secret::expose),
+                ));
             }
             let page: WireToolsList = serde_json::from_slice(&bytes).map_err(|_| {
                 ProviderError::Unclear("provider returned an unreadable tools listing".to_string())
@@ -824,26 +1088,23 @@ impl Provider for Composio {
 
         let mut session_id = self.ensure_exec_session_for_search().await?;
         let mut attempt = 0;
-        let search_bytes = loop {
-            let req = self
-                .api_request(
-                    Method::POST,
-                    &["tool_router", "session", &session_id, "search"],
-                    self.config.request_timeout,
-                )?
-                .json(&search_body);
-            let (status, bytes) = self.send_metadata(req, "session search").await?;
-            if status.is_success() {
-                break bytes;
-            }
-            let mapped = self.map_http_error(status, &bytes, true);
-            if matches!(
-                mapped,
-                ProviderError::RefusedBeforeRun {
-                    kind: RejectKind::SessionGone,
-                    ..
+        let (search_bytes, search_bearer) = loop {
+            let req = ApiRequest {
+                method: Method::POST,
+                segments: &["tool_router", "session", &session_id, "search"],
+                query: &[],
+                body: Some(&search_body),
+                timeout: self.config.request_timeout,
+                stage: "session search",
+            };
+            let mapped = match self.send_metadata(&req).await {
+                Ok((status, bytes, bearer)) if status.is_success() => break (bytes, bearer),
+                Ok((status, bytes, bearer)) => {
+                    self.map_http_error(status, &bytes, true, bearer.as_ref().map(Secret::expose))
                 }
-            ) {
+                Err(err) => err,
+            };
+            if mapped.refused_kind() == Some(RejectKind::SessionGone) {
                 self.forget_exec_session_if_matches(&session_id).await;
                 if attempt == 0 {
                     attempt += 1;
@@ -863,7 +1124,9 @@ impl Provider for Composio {
                 .error
                 .as_deref()
                 .unwrap_or("provider search reported failure");
-            return Err(ProviderError::Unclear(self.sanitize_message(msg)));
+            return Err(ProviderError::Unclear(
+                self.sanitize_message(msg, search_bearer.as_ref().map(Secret::expose)),
+            ));
         }
 
         let slugs = collect_search_slugs(&reply, usize::from(limit));
@@ -879,17 +1142,25 @@ impl Provider for Composio {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let req = self.api_request(
-            Method::GET,
-            &["tools", trimmed],
-            self.config.request_timeout,
-        )?;
-        let (status, bytes) = self.send_metadata(req, "action lookup").await?;
+        let req = ApiRequest {
+            method: Method::GET,
+            segments: &["tools", trimmed],
+            query: &[],
+            body: None,
+            timeout: self.config.request_timeout,
+            stage: "action lookup",
+        };
+        let (status, bytes, bearer) = self.send_metadata(&req).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            return Err(self.map_http_error(status, &bytes, false));
+            return Err(self.map_http_error(
+                status,
+                &bytes,
+                false,
+                bearer.as_ref().map(Secret::expose),
+            ));
         }
         let tool: WireTool = serde_json::from_slice(&bytes).map_err(|_| {
             ProviderError::Unclear("provider returned an unreadable tool specification".to_string())
@@ -903,23 +1174,27 @@ impl Provider for Composio {
         let mut seen_cursors: HashSet<String> = HashSet::new();
 
         for _ in 0..MAX_ACCOUNT_PAGES {
-            let mut params: Vec<(&str, String)> = vec![
-                ("user_ids", self.user_id.clone()),
-                ("limit", ACCOUNTS_PAGE_LIMIT.to_string()),
-            ];
+            // The hosted relay supplies its licence-derived provider user id and page limit.
+            let mut params: Vec<(&str, String)> = Vec::new();
             if let Some(ref c) = cursor {
                 params.push(("cursor", c.clone()));
             }
-            let req = self
-                .api_request(
-                    Method::GET,
-                    &["connected_accounts"],
-                    self.config.request_timeout,
-                )?
-                .query(&params);
-            let (status, bytes) = self.send_metadata(req, "accounts list").await?;
+            let req = ApiRequest {
+                method: Method::GET,
+                segments: &["connected_accounts"],
+                query: &params,
+                body: None,
+                timeout: self.config.request_timeout,
+                stage: "accounts list",
+            };
+            let (status, bytes, bearer) = self.send_metadata(&req).await?;
             if !status.is_success() {
-                return Err(self.map_http_error(status, &bytes, false));
+                return Err(self.map_http_error(
+                    status,
+                    &bytes,
+                    false,
+                    bearer.as_ref().map(Secret::expose),
+                ));
             }
             let page: WireAccountsPage = serde_json::from_slice(&bytes).map_err(|_| {
                 ProviderError::Unclear(
@@ -964,27 +1239,32 @@ impl Provider for Composio {
         };
         body.insert("alias".to_string(), json!(effective_alias));
 
-        let req = self
-            .api_request(
-                Method::POST,
-                &["tool_router", "session", &session_id, "link"],
-                self.config.request_timeout,
-            )?
-            .json(&Value::Object(body));
-        let (status, bytes) = self.send_metadata(req, "session link").await?;
-        if !status.is_success() {
-            let mapped = self.map_http_error(status, &bytes, true);
-            if matches!(
-                mapped,
-                ProviderError::RefusedBeforeRun {
-                    kind: RejectKind::SessionGone,
-                    ..
+        let body_value = Value::Object(body);
+        let req = ApiRequest {
+            method: Method::POST,
+            segments: &["tool_router", "session", &session_id, "link"],
+            query: &[],
+            body: Some(&body_value),
+            timeout: self.config.request_timeout,
+            stage: "session link",
+        };
+        let bytes = match self.send_metadata(&req).await {
+            Ok((status, bytes, _bearer)) if status.is_success() => bytes,
+            Ok((status, bytes, bearer)) => {
+                let mapped =
+                    self.map_http_error(status, &bytes, true, bearer.as_ref().map(Secret::expose));
+                if mapped.refused_kind() == Some(RejectKind::SessionGone) {
+                    self.forget_link_session_if_matches(&session_id).await;
                 }
-            ) {
-                self.forget_link_session_if_matches(&session_id).await;
+                return Err(mapped);
             }
-            return Err(mapped);
-        }
+            Err(err) => {
+                if err.refused_kind() == Some(RejectKind::SessionGone) {
+                    self.forget_link_session_if_matches(&session_id).await;
+                }
+                return Err(err);
+            }
+        };
 
         let wire: WireLinkResponse = serde_json::from_slice(&bytes).map_err(|_| {
             ProviderError::Unclear("provider returned an unreadable link response".to_string())
@@ -1031,14 +1311,22 @@ impl Provider for Composio {
                 });
             }
         }
-        let req = self.api_request(
-            Method::DELETE,
-            &["connected_accounts", account.as_str()],
-            self.config.request_timeout,
-        )?;
-        let (status, bytes) = self.send_metadata(req, "account delete").await?;
+        let req = ApiRequest {
+            method: Method::DELETE,
+            segments: &["connected_accounts", account.as_str()],
+            query: &[],
+            body: None,
+            timeout: self.config.request_timeout,
+            stage: "account delete",
+        };
+        let (status, bytes, bearer) = self.send_metadata(&req).await?;
         if !status.is_success() {
-            return Err(self.map_http_error(status, &bytes, false));
+            return Err(self.map_http_error(
+                status,
+                &bytes,
+                false,
+                bearer.as_ref().map(Secret::expose),
+            ));
         }
         self.remove_account_connector(account);
         Ok(())
@@ -1080,13 +1368,7 @@ impl Provider for Composio {
                     Ok(())
                 }
                 Err(err) => {
-                    if matches!(
-                        err,
-                        ProviderError::RefusedBeforeRun {
-                            kind: RejectKind::SessionGone,
-                            ..
-                        }
-                    ) {
+                    if err.refused_kind() == Some(RejectKind::SessionGone) {
                         sessions.exec = None;
                     }
                     Err(err)
@@ -1139,20 +1421,32 @@ impl Provider for Composio {
             "account": account.as_str(),
         });
 
-        let req = self
-            .api_request(
-                Method::POST,
-                &["tool_router", "session", &session_id, "execute"],
-                self.config.run_timeout,
-            )?
-            .json(&body);
+        let req = ApiRequest {
+            method: Method::POST,
+            segments: &["tool_router", "session", &session_id, "execute"],
+            query: &[],
+            body: Some(&body),
+            timeout: self.config.run_timeout,
+            stage: "execute",
+        };
 
-        // Exactly one request. Never retried under any failure.
-        let response = req
-            .send()
-            .await
-            .map_err(|err| self.map_transport_error(err, "execute"))?;
+        // Execution delegates delivery classification to `send_api`: uncertain replies never retry,
+        // while a confirmed `x-neo-delivery: not_sent` 401 refreshes the licence once and retries
+        // once because nothing left the relay.
+        let ApiResponse {
+            response,
+            active_bearer,
+        } = match self.send_api(&req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.refused_kind() == Some(RejectKind::SessionGone) {
+                    self.forget_exec_session_if_matches(&session_id).await;
+                }
+                return Err(err);
+            }
+        };
         let status = response.status();
+        let bearer_ref = active_bearer.as_ref().map(Secret::expose);
 
         if status == StatusCode::UNAUTHORIZED {
             return Err(ProviderError::Unauthorized);
@@ -1168,14 +1462,8 @@ impl Provider for Composio {
             let err_bytes = read_body_capped(response, MAX_ERROR_BODY_BYTES, true)
                 .await
                 .unwrap_or_default();
-            let mapped = self.map_http_error(status, &err_bytes, true);
-            if matches!(
-                mapped,
-                ProviderError::RefusedBeforeRun {
-                    kind: RejectKind::SessionGone,
-                    ..
-                }
-            ) {
+            let mapped = self.map_http_error(status, &err_bytes, true, bearer_ref);
+            if mapped.refused_kind() == Some(RejectKind::SessionGone) {
                 self.forget_exec_session_if_matches(&session_id).await;
             }
             return Err(mapped);
@@ -1203,7 +1491,7 @@ impl Provider for Composio {
                 }
             })?;
 
-        self.parse_execute_reply(&bytes)
+        self.parse_execute_reply(&bytes, bearer_ref)
     }
 
     async fn fetch_file(&self, link: &Url, limit: u64) -> Result<Vec<u8>, ProviderError> {
@@ -1213,14 +1501,13 @@ impl Provider for Composio {
             self.validate_host_against_list(&current, &self.config.file_hosts, "file download")?;
 
             let wire_url = self.rewrite_file_wire_url(&current)?;
-            // Plain download without `x-api-key` and with automatic redirects disabled.
             let response = self
                 .file_http
                 .get(wire_url)
                 .timeout(self.config.file_timeout)
                 .send()
                 .await
-                .map_err(|err| self.map_transport_error(err, "file download"))?;
+                .map_err(|err| self.map_transport_error(err, "file download", None))?;
 
             let status = response.status();
             if is_redirect_status(status) {
@@ -1255,7 +1542,7 @@ impl Provider for Composio {
                 let err_bytes = read_body_capped(response, MAX_ERROR_BODY_BYTES, true)
                     .await
                     .unwrap_or_default();
-                return Err(self.map_http_error(status, &err_bytes, false));
+                return Err(self.map_http_error(status, &err_bytes, false, None));
             }
 
             if let Some(content_len) = response.content_length()
@@ -1292,7 +1579,11 @@ impl Composio {
     /// `data.successfull == false` succeeds. `"failed"`, `"blocked"` (with or without `log_id`),
     /// `"input_required"`, unreadable JSON, and unknown result types all map to `Unclear`
     /// (design sections 7.8 and 8).
-    fn parse_execute_reply(&self, bytes: &[u8]) -> Result<Inert, ProviderError> {
+    fn parse_execute_reply(
+        &self,
+        bytes: &[u8],
+        active_bearer: Option<&str>,
+    ) -> Result<Inert, ProviderError> {
         let value: Value = serde_json::from_slice(bytes).map_err(|_| {
             ProviderError::Unclear("provider returned an unreadable execute body".to_string())
         })?;
@@ -1311,13 +1602,17 @@ impl Composio {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return Err(ProviderError::Unclear(self.sanitize_message(err_str)));
+                    return Err(ProviderError::Unclear(
+                        self.sanitize_message(err_str, active_bearer),
+                    ));
                 }
                 let data = obj.get("data").cloned().unwrap_or(Value::Null);
                 if has_in_band_failure(&data) {
                     let msg = extract_in_band_error(&data)
                         .unwrap_or("provider tool reported an unsuccessful result");
-                    return Err(ProviderError::Unclear(self.sanitize_message(msg)));
+                    return Err(ProviderError::Unclear(
+                        self.sanitize_message(msg, active_bearer),
+                    ));
                 }
                 Ok(Inert::new(data))
             }
@@ -1328,7 +1623,9 @@ impl Composio {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("provider reported a failed tool execution");
-                Err(ProviderError::Unclear(self.sanitize_message(msg)))
+                Err(ProviderError::Unclear(
+                    self.sanitize_message(msg, active_bearer),
+                ))
             }
             Some("blocked") => {
                 // Both `blocked` with a `log_id` and `blocked` without one map to `Unclear`:
@@ -1340,7 +1637,9 @@ impl Composio {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("provider blocked execution; outcome is not certain");
-                Err(ProviderError::Unclear(self.sanitize_message(msg)))
+                Err(ProviderError::Unclear(
+                    self.sanitize_message(msg, active_bearer),
+                ))
             }
             Some("input_required") => Err(ProviderError::Unclear(
                 "provider requested interactive approval input; outcome is not certain".to_string(),
@@ -1350,6 +1649,39 @@ impl Composio {
             )),
         }
     }
+}
+
+fn parse_relay_delivery(headers: &header::HeaderMap) -> RelayDelivery {
+    let mut values = headers.get_all(DELIVERY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return RelayDelivery::Unknown;
+    };
+    if values.next().is_some() {
+        return RelayDelivery::Unknown;
+    }
+    let Ok(raw) = first.to_str() else {
+        return RelayDelivery::Unknown;
+    };
+    match raw.trim() {
+        value if value.eq_ignore_ascii_case("relayed") => RelayDelivery::Relayed,
+        value if value.eq_ignore_ascii_case("not_sent") => RelayDelivery::NotSent,
+        _ => RelayDelivery::Unknown,
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelayRefusal {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
+fn parse_relay_refusal(body: &[u8]) -> RelayRefusal {
+    serde_json::from_slice::<RelayRefusal>(body).unwrap_or_default()
 }
 
 fn has_in_band_failure(data: &Value) -> bool {
@@ -1426,7 +1758,12 @@ fn collect_search_slugs(reply: &WireSessionSearchResponse, limit: usize) -> Vec<
             .chain(result.related_tool_slugs.iter())
         {
             let trimmed = slug.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_uppercase()) {
+            // Exclude provider meta actions (`COMPOSIO_*`) before batch hydration: the hosted
+            // relay refuses any `tool_slugs` batch containing a `COMPOSIO_` slug with 400.
+            if !trimmed.is_empty()
+                && !crate::services::connectors::reviewed::is_meta_action(trimmed)
+                && seen.insert(trimmed.to_ascii_uppercase())
+            {
                 slugs.push(trimmed.to_string());
                 if slugs.len() >= limit {
                     return slugs;
@@ -1441,7 +1778,10 @@ fn collect_search_slugs(reply: &WireSessionSearchResponse, limit: usize) -> Vec<
         fallback.sort();
         for slug in fallback {
             let trimmed = slug.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_uppercase()) {
+            if !trimmed.is_empty()
+                && !crate::services::connectors::reviewed::is_meta_action(trimmed)
+                && seen.insert(trimmed.to_ascii_uppercase())
+            {
                 slugs.push(trimmed.to_string());
                 if slugs.len() >= limit {
                     break;
@@ -1901,35 +2241,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn production_config_uses_v3_1_and_composio_allow_lists() {
-        let Some(cfg) = ComposioConfig::production() else {
-            panic!("production config should parse");
+    fn relay_config_and_redaction_cover_delivery_headers_and_canary_licence() {
+        let Ok(worker) = Url::parse("https://neo-decisions.example.test/") else {
+            panic!("worker url should parse");
         };
-        assert_eq!(cfg.base_url.as_str(), COMPOSIO_API_BASE);
-        assert_eq!(cfg.request_timeout, Duration::from_secs(15));
-        assert_eq!(cfg.run_timeout, Duration::from_secs(60));
-        assert_eq!(cfg.consent_hosts, vec!["connect.composio.dev"]);
-        assert_eq!(cfg.file_hosts, vec!["storage.composio.dev"]);
-        assert!(cfg.file_transport_override.is_none());
-    }
-
-    #[test]
-    fn debug_and_sanitize_never_expose_secret_key() {
-        let canary = "cmp_canary_secret_987654321";
-        let Some(cfg) = ComposioConfig::production() else {
-            panic!("production config should parse");
+        let Some(cfg) = ComposioConfig::for_relay(&worker) else {
+            panic!("relay config should build");
         };
-        let Ok(adapter) = Composio::new(cfg, Secret::new(canary.to_string()), "usr_1") else {
-            panic!("adapter should construct");
-        };
-        let debug_text = format!("{adapter:?}");
-        assert!(
-            !debug_text.contains(canary),
-            "Debug output must never expose the key: {debug_text}"
+        assert_eq!(
+            cfg.base_url.as_str(),
+            "https://neo-decisions.example.test/v1/connectors"
         );
-        let sanitized = adapter.sanitize_message(&format!("upstream echoed {canary} in error"));
-        assert!(!sanitized.contains(canary));
+        assert_eq!(cfg.consent_hosts, vec![COMPOSIO_CONSENT_HOST]);
+        assert_eq!(cfg.file_hosts, vec![COMPOSIO_FILE_HOST]);
+
+        let Ok(adapter) = Composio::new_hosted(cfg, Billing::default()) else {
+            panic!("hosted adapter should construct");
+        };
+        let canary_payload = "eyJjYW5hcnkiOiJsaWNlbmNlX3NlY3JldF85ODc2NTQzMjEifQ";
+        let canary_sig = "sig_canary_9876543210abcdef";
+        let canary_bearer = format!("{canary_payload}.{canary_sig}.test-1");
+        let sanitized = adapter.sanitize_message(
+            &format!("echo {canary_bearer} and {canary_payload} and {canary_sig}"),
+            Some(&canary_bearer),
+        );
+        assert!(!sanitized.contains(&canary_bearer));
+        assert!(!sanitized.contains(canary_payload));
+        assert!(!sanitized.contains(canary_sig));
         assert!(sanitized.contains("<redacted>"));
+
+        let mut headers = header::HeaderMap::new();
+        assert_eq!(parse_relay_delivery(&headers), RelayDelivery::Unknown);
+        headers.insert(DELIVERY_HEADER, header::HeaderValue::from_static("relayed"));
+        assert_eq!(parse_relay_delivery(&headers), RelayDelivery::Relayed);
+        headers.insert(
+            DELIVERY_HEADER,
+            header::HeaderValue::from_static("not_sent"),
+        );
+        assert_eq!(parse_relay_delivery(&headers), RelayDelivery::NotSent);
+        headers.insert(DELIVERY_HEADER, header::HeaderValue::from_static("unknown"));
+        assert_eq!(parse_relay_delivery(&headers), RelayDelivery::Unknown);
+        headers.insert(
+            DELIVERY_HEADER,
+            header::HeaderValue::from_static("something_else"),
+        );
+        assert_eq!(parse_relay_delivery(&headers), RelayDelivery::Unknown);
+
+        // Duplicate delivery headers are treated as ambiguous (`Unknown`).
+        let mut dup = header::HeaderMap::new();
+        dup.append(
+            DELIVERY_HEADER,
+            header::HeaderValue::from_static("not_sent"),
+        );
+        dup.append(DELIVERY_HEADER, header::HeaderValue::from_static("relayed"));
+        assert_eq!(parse_relay_delivery(&dup), RelayDelivery::Unknown);
     }
 
     #[test]
@@ -1975,5 +2340,21 @@ mod tests {
         assert!(!debug.contains("oauth-planted-canary"));
         assert!(!debug.contains("refresh-planted-canary"));
         assert!(!debug.contains("legacy-planted-canary"));
+    }
+
+    #[test]
+    fn collect_search_slugs_filters_composio_meta_actions_before_batching() {
+        let raw = json!({
+            "success": true,
+            "results": [{
+                "primary_tool_slugs": ["COMPOSIO_SEARCH_TOOLS", "GMAIL_FETCH_EMAILS"],
+                "related_tool_slugs": ["composio_multi_execute_tool", "GMAIL_GET_PROFILE"]
+            }]
+        });
+        let Ok(reply) = serde_json::from_value::<WireSessionSearchResponse>(raw) else {
+            panic!("search reply should deserialize");
+        };
+        let slugs = collect_search_slugs(&reply, 2);
+        assert_eq!(slugs, vec!["GMAIL_FETCH_EMAILS", "GMAIL_GET_PROFILE"]);
     }
 }

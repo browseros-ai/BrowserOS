@@ -132,7 +132,7 @@ impl Oracle for LicencedOracle {
         let mut jev = self.jev.lock().await;
         match jev.1.ask_within(state, questions, budget).await {
             Err(JevError::Unauthorized) => {
-                let Some(fresh) = refreshed_bearer(&self.billing, &jev.0).await else {
+                let Some(fresh) = self.billing.refreshed_bearer(&jev.0).await else {
                     return Err(JevError::Unauthorized);
                 };
                 *jev = (fresh.clone(), jev_for(&fresh, &self.endpoint));
@@ -141,13 +141,6 @@ impl Oracle for LicencedOracle {
             answered => answered,
         }
     }
-}
-
-/// A newer licence than `used`, after asking the gateway for one.
-async fn refreshed_bearer(billing: &Billing, used: &str) -> Option<String> {
-    let _ = billing.refresh().await;
-    let fresh = billing.signed_licence().await?.bearer();
-    (fresh != used).then_some(fresh)
 }
 
 /// The field writer on the worker. Only the goal and the field descriptor travel; the worker owns
@@ -198,7 +191,7 @@ impl Writer for WorkerWriter {
         };
         let mut response = self.send(&bearer, &body).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(fresh) = refreshed_bearer(&self.billing, &bearer).await
+            && let Some(fresh) = self.billing.refreshed_bearer(&bearer).await
         {
             response = self.send(&fresh, &body).await?;
         }
@@ -238,7 +231,7 @@ impl WorkerSkillDrafter {
         };
         let mut response = send_skill_draft(&self.http, &self.endpoint, &bearer, request).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            && let Some(fresh) = refreshed_bearer(&self.billing, &bearer).await
+            && let Some(fresh) = self.billing.refreshed_bearer(&bearer).await
         {
             response = send_skill_draft(&self.http, &self.endpoint, &fresh, request).await?;
         }

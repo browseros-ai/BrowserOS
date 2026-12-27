@@ -1,27 +1,20 @@
-//! Connectors cockpit routes: `/api/v1/connectors*` (design section 9).
+//! Connectors cockpit routes: `/api/v1/connectors*`.
 //!
-//! Wires all ten cockpit HTTP routes directly to the single `Connectors` instance held in
-//! `AppState`. Every response DTO comes from the generated `claw_api::models` crate; this
-//! module derives no `Serialize` of its own (enforced by `tests/dependency_boundaries.rs`).
+//! Wires the eight proxy-only cockpit HTTP routes directly to the single `Connectors` instance
+//! held in `AppState`. Every response DTO comes from the generated `claw_api::models` crate;
+//! this module derives no `Serialize` of its own (enforced by `tests/dependency_boundaries.rs`).
 //!
 //! Origin gating lives in `request_context` (`api/http/mod.rs`): every state-changing method
-//! under `/api/v1/connectors` (the setup routes included) requires the exact cockpit extension
-//! `Origin`, while `GET` joins the trusted-origin group beside `/api/v1/plan`.
-//!
-//! Key custody note: JSON parse rejections never forward serde's message text, because serde
-//! can quote invalid input values — which on `PUT /api/v1/connectors/setup` could contain the
-//! pasted provider project key.
+//! under `/api/v1/connectors` requires the exact cockpit extension `Origin`, while `GET` joins
+//! the trusted-origin group beside `/api/v1/plan`.
 
 use super::error;
 use crate::{
     AppState,
     error::{CanonicalError, RequestId},
-    services::{
-        billing::Secret,
-        connectors::{
-            Access, AccountId, Confirm, ConnectAsk, ConnectorError, OverviewFreshness, Refusal,
-            RequestId as ConnectorRequestId,
-        },
+    services::connectors::{
+        Access, AccountId, Confirm, ConnectAsk, ConnectorError, OverviewFreshness, Refusal,
+        RequestId as ConnectorRequestId,
     },
 };
 use axum::{
@@ -32,8 +25,7 @@ use axum::{
 };
 use browseros_core::TabId;
 use claw_api::models::{
-    ConnectorAccess, ConnectorsCatalog, ConnectorsOverview, ConnectorsSetupConflictError,
-    SaveConnectorsSetupRequest, UpdateConnectorAccountRequest,
+    ConnectorAccess, ConnectorsCatalog, ConnectorsOverview, UpdateConnectorAccountRequest,
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -154,48 +146,13 @@ fn overview_freshness(headers: &HeaderMap) -> OverviewFreshness {
     }
 }
 
-/// `PUT /api/v1/connectors/setup` — verify and save or replace the provider project key.
-///
-/// Works without an existing saved key, since that is when setup is needed.
-pub(super) async fn save_setup(
-    Extension(request_id): Extension<RequestId>,
-    State(state): State<AppState>,
-    payload: Result<Json<SaveConnectorsSetupRequest>, JsonRejection>,
-) -> ConnectorsResult {
-    let Json(SaveConnectorsSetupRequest {
-        key,
-        replace_project,
-    }) = body(&request_id, payload, "expected a provider key")?;
-    let overview = state
-        .connectors
-        .set_key(Secret::new(key), replace_project.unwrap_or(false))
-        .await
-        .map_err(|source| fail(&request_id, source))?;
-    Ok(Json(overview))
-}
-
-/// `DELETE /api/v1/connectors/setup` — forget the saved provider project key.
-///
-/// Works without an existing saved key. Refused with 409 `request_open` while a connect
-/// request is open.
-pub(super) async fn remove_setup(
-    Extension(request_id): Extension<RequestId>,
-    State(state): State<AppState>,
-) -> ConnectorsResult {
-    let overview = state
-        .connectors
-        .forget_key()
-        .await
-        .map_err(|source| fail(&request_id, source))?;
-    Ok(Json(overview))
-}
-
 /// `POST /api/v1/connectors/requests` — start connecting a new account or reconnecting one.
 pub(super) async fn create_request(
     Extension(request_id): Extension<RequestId>,
     State(state): State<AppState>,
     payload: Result<Json<CreateRequestBody>, JsonRejection>,
 ) -> ConnectorsResult {
+    state.connectors.sync_with_plan().await;
     if !state.connectors.configured() {
         return Err(not_set_up(&request_id).into());
     }
@@ -270,6 +227,7 @@ pub(super) async fn confirm_request(
     Path(id): Path<String>,
     payload: Result<Json<ConfirmRequestBody>, JsonRejection>,
 ) -> ConnectorsResult {
+    state.connectors.sync_with_plan().await;
     if !state.connectors.configured() {
         return Err(not_set_up(&request_id).into());
     }
@@ -349,6 +307,7 @@ pub(super) async fn update_account(
     Path(id): Path<String>,
     payload: Result<Json<UpdateConnectorAccountRequest>, JsonRejection>,
 ) -> ConnectorsResult {
+    state.connectors.sync_with_plan().await;
     if !state.connectors.configured() {
         return Err(not_set_up(&request_id).into());
     }
@@ -425,8 +384,8 @@ pub(super) async fn disconnect_account(
     Ok(Json(overview))
 }
 
-/// The rejection's own text is never returned: serde can quote the value it choked on, which
-/// on `PUT /api/v1/connectors/setup` could be the pasted provider key.
+/// The rejection's own text is never returned: serde can quote untrusted input bytes directly
+/// into the error message.
 fn body<T>(
     request_id: &RequestId,
     payload: Result<Json<T>, JsonRejection>,
@@ -469,13 +428,6 @@ fn fail(request_id: &RequestId, source: ConnectorError) -> ConnectorsFailure {
             Refusal::RequestOpen => {
                 error(request_id, StatusCode::CONFLICT, "request_open", &message).into_response()
             }
-            Refusal::DifferentProject { account_count } => {
-                let mut conflict =
-                    ConnectorsSetupConflictError::new("different_project".to_string(), message);
-                conflict.request_id = Some(request_id.0.clone());
-                conflict.account_count = Some(i32::try_from(account_count).unwrap_or(i32::MAX));
-                (StatusCode::CONFLICT, Json(conflict)).into_response()
-            }
             Refusal::LimitReached => error(
                 request_id,
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -487,13 +439,6 @@ fn fail(request_id: &RequestId, source: ConnectorError) -> ConnectorsFailure {
                 request_id,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_label",
-                &message,
-            )
-            .into_response(),
-            Refusal::KeyRejected => error(
-                request_id,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "key_rejected",
                 &message,
             )
             .into_response(),

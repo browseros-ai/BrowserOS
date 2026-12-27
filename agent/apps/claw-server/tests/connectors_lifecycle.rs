@@ -21,7 +21,7 @@ use browseros_core::{
 use claw_api::models::{
     ConnectorAccess, ConnectorAccountStatus, ConnectorAddAccountPolicy,
     ConnectorEndedRequestStatus, ConnectorIdentityQuestion, ConnectorRequestPauseReason,
-    ConnectorRequestStatus, ConnectorsKeySource, ConnectorsOverview, ConnectorsSetupState,
+    ConnectorRequestStatus, ConnectorsHostedState, ConnectorsOverview, ConnectorsSetupState,
 };
 use claw_server::{
     AppState, build_router,
@@ -32,16 +32,17 @@ use claw_server::{
     },
     ids::SessionId,
     services::{
-        billing::{Billing, Secret},
+        billing::Billing,
         browser::{BrowserService, TabRegistry},
         connectors::{
             Access, AccountId, Call, Called, Confirm, ConnectAsk, ConnectState, ConnectorError,
             ConnectorInfo, Connectors, Deps, EngineTabs, FakePersonTabs, FakeTabOp,
-            NeedsAccountReason, PersonTabs, PlanRules, ProviderAccount, ProviderAccountId,
-            ProviderAccountStatus, ProviderError, RULES, Refusal, RejectKind, RequestId,
-            SYNTHETIC_DEFAULT_KEY, Tier, Waits,
+            NeedsAccountReason, OverviewFreshness, PersonTabs, PlanRules, ProviderAccount,
+            ProviderAccountId, ProviderAccountStatus, ProviderError, RULES, Refusal, RejectKind,
+            RequestId, Tier, Waits,
             provider::synthetic::{
-                DEFAULT_PROJECT, RecordedRequest, Synthetic, SyntheticLinkOutcome, SyntheticOutcome,
+                DEFAULT_HOSTED_USER, DEFAULT_PROJECT, RecordedRequest, Synthetic,
+                SyntheticLinkOutcome, SyntheticOutcome,
             },
         },
         help::HelpOpenParams,
@@ -61,13 +62,13 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use url::Url;
 
-const DEFAULT_KEY: &str = SYNTHETIC_DEFAULT_KEY;
 const COCKPIT_TAB: TabId = FakePersonTabs::DEFAULT_COCKPIT_TAB;
 
 struct Harness {
     _dir: TempDir,
     data_dir: std::path::PathBuf,
     db: Database,
+    billing: Billing,
     synthetic: Synthetic,
     tabs: Arc<FakePersonTabs>,
     connectors: Connectors,
@@ -76,37 +77,37 @@ struct Harness {
 
 impl Harness {
     async fn new() -> anyhow::Result<Self> {
-        Self::with_options(RULES, fast_waits(), FakePersonTabs::new(), None).await
+        Self::with_options(RULES, fast_waits(), FakePersonTabs::new(), true).await
     }
 
     async fn with_options(
         rules: PlanRules,
         waits: Waits,
         tabs: FakePersonTabs,
-        env_key: Option<Secret>,
+        ultrafast: bool,
     ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let data_dir = dir.path().to_path_buf();
         let db = Database::open(data_dir.join("browserclaw.sqlite")).await?;
+        let billing = Billing::for_test(ultrafast);
         let synthetic = Synthetic::with_default_fixture();
         let tabs = Arc::new(tabs);
         let cancel = CancellationToken::new();
         let connectors = Connectors::new(Deps {
             db: db.clone(),
-            data_dir: data_dir.clone(),
             tabs: tabs.clone(),
-            billing: Billing::default(),
+            billing: billing.clone(),
             rules,
             waits,
-            provider_factory: synthetic.factory(),
+            hosted_provider_factory: Some(synthetic.hosted_factory()),
             cancel: cancel.clone(),
-            env_key,
             read_dirs: Deps::static_read_dirs(vec![data_dir.join("Downloads")]),
         });
         Ok(Self {
             _dir: dir,
             data_dir,
             db,
+            billing,
             synthetic,
             tabs,
             connectors,
@@ -114,11 +115,9 @@ impl Harness {
         })
     }
 
-    async fn save_default_key(&self) -> anyhow::Result<()> {
-        self.connectors
-            .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
-            .await?;
-        Ok(())
+    async fn set_ultrafast(&self, enabled: bool) {
+        self.billing.set_ultrafast_for_test(enabled).await;
+        self.connectors.sync_with_plan().await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -132,12 +131,11 @@ impl Harness {
         access: Access,
         needs_sign_in: bool,
     ) -> anyhow::Result<(AccountId, ProviderAccountId)> {
-        let user_id = self.connectors.provider_user_id().await;
         let local_id = AccountId::generate();
         let provider_id = ProviderAccountId::generate();
         self.synthetic.add_account(
             DEFAULT_PROJECT,
-            user_id,
+            DEFAULT_HOSTED_USER,
             ProviderAccount {
                 id: provider_id.clone(),
                 connector: connector.to_string(),
@@ -218,7 +216,6 @@ where
 async fn agent_ask_continue_authorizing_connected_wakes_all_waiters_and_calls_finish()
 -> anyhow::Result<()> {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
     h.synthetic.push_link_outcome(SyntheticLinkOutcome::Finish {
         display: Some("work@example.test".to_string()),
         confirmed_address: Some("work@example.test".to_string()),
@@ -385,7 +382,6 @@ async fn agent_ask_continue_authorizing_connected_wakes_all_waiters_and_calls_fi
 async fn connect_wait_returns_waiting_while_open_and_join_opens_no_second_tab() -> anyhow::Result<()>
 {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
 
     let first = h
         .connectors
@@ -504,8 +500,7 @@ async fn clocks_continue_at_minute_19_leaves_full_10_minutes_and_each_clock_expi
         authorize_poll_interval: Duration::from_secs(30),
         ..Waits::default()
     };
-    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), true).await?;
 
     // A) Continue at minute 19 leaves a full 10 minutes in `authorizing`.
     let res = h
@@ -606,8 +601,7 @@ async fn clocks_continue_at_minute_19_leaves_full_10_minutes_and_each_clock_expi
         authorize_poll_interval: Duration::from_secs(60),
         ..Waits::default()
     };
-    let h_rescue = Harness::with_options(RULES, rescue_waits, FakePersonTabs::new(), None).await?;
-    h_rescue.save_default_key().await?;
+    let h_rescue = Harness::with_options(RULES, rescue_waits, FakePersonTabs::new(), true).await?;
     let res_c = h_rescue
         .connectors
         .connect(
@@ -664,8 +658,7 @@ async fn clocks_continue_at_minute_19_leaves_full_10_minutes_and_each_clock_expi
     assert_eq!(gmail.accounts[0].status, ConnectorAccountStatus::Connected);
 
     // D) `confirm_identity` clock running out at 10m deletes the new account and leaves old expired.
-    let h_ci = Harness::with_options(RULES, fast_waits(), FakePersonTabs::new(), None).await?;
-    h_ci.save_default_key().await?;
+    let h_ci = Harness::with_options(RULES, fast_waits(), FakePersonTabs::new(), true).await?;
     let (old_id, _old_prov) = h_ci
         .seed_account(
             "googlecalendar",
@@ -741,8 +734,7 @@ async fn rescued_reconnect_after_clock_or_closed_tab_waits_in_confirm_identity()
         authorize_poll_interval: Duration::from_secs(60),
         ..Waits::default()
     };
-    let h1 = Harness::with_options(RULES, clock_waits, FakePersonTabs::new(), None).await?;
-    h1.save_default_key().await?;
+    let h1 = Harness::with_options(RULES, clock_waits, FakePersonTabs::new(), true).await?;
 
     let (old_id, _old_prov) = h1
         .seed_account(
@@ -800,8 +792,7 @@ async fn rescued_reconnect_after_clock_or_closed_tab_waits_in_confirm_identity()
     assert!(!h1.synthetic.has_account(&p1));
 
     // Case 2: Rescued when sign-in tab closes just after turning active, unconfirmed -> confirm_identity.
-    let h2 = Harness::with_options(RULES, fast_waits(), FakePersonTabs::new(), None).await?;
-    h2.save_default_key().await?;
+    let h2 = Harness::with_options(RULES, fast_waits(), FakePersonTabs::new(), true).await?;
     let (old_id2, _) = h2
         .seed_account(
             "gmail",
@@ -864,8 +855,7 @@ async fn continue_again_from_authorizing_and_confirm_identity_replaces_account_a
         authorize_poll_interval: Duration::from_secs(30),
         ..Waits::default()
     };
-    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), true).await?;
 
     let (old_id, _old_prov) = h
         .seed_account(
@@ -952,8 +942,7 @@ async fn continue_again_from_authorizing_and_confirm_identity_replaces_account_a
     h.connectors.cancel(&req_id).await?;
 
     // Now test "Sign in again" (`Continue`) from `confirm_identity` on a fast-polling harness!
-    let h_ci = Harness::with_options(RULES, fast_waits(), FakePersonTabs::new(), None).await?;
-    h_ci.save_default_key().await?;
+    let h_ci = Harness::with_options(RULES, fast_waits(), FakePersonTabs::new(), true).await?;
     let (old_id_ci, _) = h_ci
         .seed_account(
             "gmail",
@@ -1041,7 +1030,6 @@ async fn continue_again_from_authorizing_and_confirm_identity_replaces_account_a
 async fn every_non_success_ending_closes_consent_tab_and_provider_failures_end_at_once()
 -> anyhow::Result<()> {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
 
     // 1. Cancel while pending account just turned Active -> active provider account is deleted, tab closed!
     let res1 = h
@@ -1275,14 +1263,13 @@ async fn every_non_success_ending_closes_consent_tab_and_provider_failures_end_a
 }
 
 // =========================================================================
-// 6. Nothing shifts under an open request: rename, set_key, forget_key
+// 6. Nothing shifts under an open request: rename refused; plan loss clears it
 // =========================================================================
 
 #[tokio::test]
-async fn under_open_request_rename_to_label_and_key_mutations_are_refused_until_ended()
+async fn under_open_request_rename_to_label_is_refused_until_ended_and_plan_loss_clears_request()
 -> anyhow::Result<()> {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
     let (personal_id, _) = h
         .seed_account(
             "gmail",
@@ -1322,26 +1309,7 @@ async fn under_open_request_rename_to_label_and_key_mutations_are_refused_until_
         })
     ));
 
-    // `set_key` and `forget_key` are refused while a request is open.
-    h.synthetic.accept_key("new-valid-key", DEFAULT_PROJECT);
-    assert!(matches!(
-        h.connectors
-            .set_key(Secret::new("new-valid-key".to_string()), false)
-            .await,
-        Err(ConnectorError::Refused {
-            kind: Refusal::RequestOpen,
-            ..
-        })
-    ));
-    assert!(matches!(
-        h.connectors.forget_key().await,
-        Err(ConnectorError::Refused {
-            kind: Refusal::RequestOpen,
-            ..
-        })
-    ));
-
-    // Once the request ends, all three work again!
+    // Once the request ends, rename succeeds.
     h.connectors.cancel(&req_id).await?;
     let ov_renamed = h.connectors.rename(&personal_id, "work").await?;
     let gmail = ov_renamed
@@ -1351,11 +1319,26 @@ async fn under_open_request_rename_to_label_and_key_mutations_are_refused_until_
         .ok_or_else(|| anyhow::anyhow!("gmail missing"))?;
     assert_eq!(gmail.accounts[0].label, "work");
 
-    h.connectors
-        .set_key(Secret::new("new-valid-key".to_string()), false)
+    // Losing Ultrafast while a connect request is open clears the request cleanly.
+    let res2 = h
+        .connectors
+        .connect(
+            ConnectAsk::ByAgent {
+                connector: "googlecalendar".to_string(),
+                label: "work".to_string(),
+                reason: None,
+                asked_by: None,
+                session: SessionId::new("sess-plan-drop"),
+            },
+            Duration::ZERO,
+        )
         .await?;
-    let ov_forgot = h.connectors.forget_key().await?;
-    assert_eq!(ov_forgot.setup, ConnectorsSetupState::NotSetUp);
+    assert!(matches!(res2, ConnectState::Waiting(_)));
+    h.set_ultrafast(false).await;
+    let ov_off = h.connectors.overview(None).await?;
+    assert_eq!(ov_off.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_off.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(ov_off.request.is_none());
     Ok(())
 }
 
@@ -1366,8 +1349,7 @@ async fn under_open_request_rename_to_label_and_key_mutations_are_refused_until_
 #[tokio::test]
 async fn ended_request_remembered_ten_minutes_joined_on_person_start_and_cleared_by_cancel()
 -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), true).await?;
 
     let first = h
         .connectors
@@ -1585,8 +1567,7 @@ async fn place_rules_and_consent_url_validation() -> anyhow::Result<()> {
     fake.add_cockpit_tab(TabId(201), 20, Some("live-ctx-work".to_string()));
     fake.add_web_tab(TabId(202), 20, Some("live-ctx-work".to_string()));
 
-    let h = Harness::with_options(RULES, fast_waits(), fake, None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, fast_waits(), fake, true).await?;
 
     let asked = h
         .connectors
@@ -1750,7 +1731,6 @@ async fn place_rules_and_consent_url_validation() -> anyhow::Result<()> {
 async fn address_reads_hold_prepare_lock_respect_fallbacks_check_address_and_constant_off()
 -> anyhow::Result<()> {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
 
     // Seed one existing connected account so we can test concurrent `call` waiting on `prepare_lock`.
     let (_existing_id, existing_prov) = h
@@ -1969,8 +1949,7 @@ async fn address_reads_hold_prepare_lock_respect_fallbacks_check_address_and_con
         auto_address_read: false,
         ..fast_waits()
     };
-    let h_off = Harness::with_options(RULES, waits_off, FakePersonTabs::new(), None).await?;
-    h_off.save_default_key().await?;
+    let h_off = Harness::with_options(RULES, waits_off, FakePersonTabs::new(), true).await?;
     h_off
         .synthetic
         .push_link_outcome(SyntheticLinkOutcome::Finish {
@@ -2013,8 +1992,7 @@ async fn reconnect_confirmed_equal_at_five_account_limit_and_ultrafast_keeps_id_
         extra_accounts: Tier::Ultrafast,
         changes: Tier::Free,
     };
-    let h = Harness::with_options(gated_rules, fast_waits(), FakePersonTabs::new(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(gated_rules, fast_waits(), FakePersonTabs::new(), true).await?;
 
     // Seed 5 accounts on googlecalendar (at the 5-account limit!), with `work` connected first
     // so we can record a change in the ledger, then expire `work`.
@@ -2120,7 +2098,6 @@ async fn reconnect_confirmed_equal_at_five_account_limit_and_ultrafast_keeps_id_
 async fn standing_access_guard_and_confirm_identity_answers_and_needs_sign_in() -> anyhow::Result<()>
 {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
 
     // 1. Standing-access guard: `work` expired, ReadAndChange, 0 changes in last 24h,
     //    new sign-in address cannot be confirmed -> waits in `confirm_identity`, `work` stays
@@ -2529,7 +2506,6 @@ async fn standing_access_guard_and_confirm_identity_answers_and_needs_sign_in() 
 #[tokio::test]
 async fn rename_enforces_label_rule_is_local_only_and_preserves_ledger() -> anyhow::Result<()> {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
 
     let (work_id, _) = h
         .seed_account(
@@ -2656,8 +2632,7 @@ async fn disconnect_marks_removing_before_provider_retries_failure_allows_label_
         extra_accounts: Tier::Ultrafast,
         changes: Tier::Ultrafast,
     };
-    let h = Harness::with_options(all_gated, fast_waits(), FakePersonTabs::new(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(all_gated, fast_waits(), FakePersonTabs::new(), true).await?;
 
     let (work_id, work_prov) = h
         .seed_account(
@@ -2760,7 +2735,6 @@ async fn disconnect_marks_removing_before_provider_retries_failure_allows_label_
 
     // Now test connecting a NEW account under the SAME label while old row is STILL `removing`!
     let h2 = Harness::new().await?;
-    h2.save_default_key().await?;
     let (old_work_id, _old_prov) = h2
         .seed_account(
             "gmail",
@@ -2846,13 +2820,11 @@ async fn disconnect_marks_removing_before_provider_retries_failure_allows_label_
 async fn untracked_provider_account_is_never_shown_usable_or_deleted_and_rebuild_starts_fresh()
 -> anyhow::Result<()> {
     let h = Harness::new().await?;
-    h.save_default_key().await?;
-    let user_id = h.connectors.provider_user_id().await;
 
     let untracked = ProviderAccountId::new("ca_untracked_stray");
     h.synthetic.add_account(
         DEFAULT_PROJECT,
-        user_id,
+        DEFAULT_HOSTED_USER,
         ProviderAccount {
             id: untracked.clone(),
             connector: "gmail".to_string(),
@@ -2901,21 +2873,18 @@ async fn untracked_provider_account_is_never_shown_usable_or_deleted_and_rebuild
     assert!(!serde_json::to_string(&ov_inflight)?.contains("ca_untracked_stray"));
     assert!(h.synthetic.has_account(&untracked));
 
-    // Drop and rebuild `Connectors` on the same DB + data_dir: in-memory request is gone,
+    // Drop and rebuild `Connectors` on the same DB: in-memory request is gone,
     // repeated ask starts a fresh request with a new id!
-    let data_dir = h.data_dir.clone();
     let db = h.db.clone();
     let synthetic = h.synthetic.clone();
     let rebuilt = Connectors::new(Deps {
         db,
-        data_dir,
         tabs: Arc::new(FakePersonTabs::new()),
-        billing: Billing::default(),
+        billing: Billing::for_test(true),
         rules: RULES,
         waits: fast_waits(),
-        provider_factory: synthetic.factory(),
+        hosted_provider_factory: Some(synthetic.hosted_factory()),
         cancel: CancellationToken::new(),
-        env_key: None,
         read_dirs: Deps::static_read_dirs(vec![h.data_dir.join("Downloads")]),
     });
     assert!(rebuilt.overview(None).await?.request.is_none());
@@ -2947,15 +2916,36 @@ async fn untracked_provider_account_is_never_shown_usable_or_deleted_and_rebuild
 #[tokio::test]
 async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idle_polling()
 -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), None).await?;
-    h.synthetic.set_provider_name("Composio");
-
-    // 1. Not set up matches fixture shape.
-    let ov_not_set_up = h.connectors.overview(None).await?;
+    // 1. Not set up with no worker (`hosted: off`) matches fixture shape byte-for-byte.
+    let no_worker_dir = tempfile::tempdir()?;
+    let no_worker_db = Database::open(no_worker_dir.path().join("browserclaw.sqlite")).await?;
+    let no_worker = Connectors::new(Deps {
+        db: no_worker_db,
+        tabs: Arc::new(FakePersonTabs::new()),
+        billing: Billing::default(),
+        rules: RULES,
+        waits: Waits::default(),
+        hosted_provider_factory: None,
+        cancel: CancellationToken::new(),
+        read_dirs: Deps::static_read_dirs(vec![no_worker_dir.path().join("Downloads")]),
+    });
+    let ov_not_set_up = no_worker.overview(None).await?;
     let fixture_not_set_up: ConnectorsOverview = serde_json::from_str(include_str!(
         "../../../contracts/claw-api/fixtures/connectors-not-set-up.json"
     ))?;
     assert_eq!(ov_not_set_up, fixture_not_set_up);
+
+    // Hosted worker present without Ultrafast reports `not_set_up` + `needs_plan`.
+    let h = Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), false).await?;
+    h.synthetic.set_provider_name("Composio");
+    let ov_needs_plan = h.connectors.overview(None).await?;
+    assert_eq!(ov_needs_plan.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_needs_plan.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(
+        serde_json::to_value(&ov_needs_plan)?
+            .get("keySource")
+            .is_none()
+    );
 
     // Register a non-featured connector ("zendesk") to verify BOSM-39's instruction.
     h.synthetic.register_connector(ConnectorInfo {
@@ -2966,18 +2956,15 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
         category: Some("Support".to_string()),
     });
 
-    const CANARY_KEY: &str = "ak_secret_canary_04";
-    h.synthetic.accept_key(CANARY_KEY, DEFAULT_PROJECT);
-    h.connectors
-        .set_key(Secret::new(CANARY_KEY.to_string()), false)
-        .await?;
+    h.set_ultrafast(true).await;
 
     // 2. Ready empty: featured connectors appear; non-featured ("zendesk") does not yet.
     let ov_empty = h.connectors.overview(None).await?;
     assert_eq!(ov_empty.setup, ConnectorsSetupState::Ready);
-    assert_eq!(ov_empty.key_source, ConnectorsKeySource::Page);
+    assert_eq!(ov_empty.hosted, ConnectorsHostedState::On);
     assert_eq!(ov_empty.provider_name, "Composio");
     assert_eq!(ov_empty.account_limit, 5);
+    assert!(serde_json::to_value(&ov_empty)?.get("keySource").is_none());
     assert!(ov_empty.connectors.iter().any(|c| c.id == "gmail"));
     assert!(ov_empty.connectors.iter().any(|c| c.id == "googlecalendar"));
     assert!(ov_empty.connectors.iter().any(|c| c.id == "slack"));
@@ -3041,7 +3028,7 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
         .ok_or_else(|| anyhow::anyhow!("requested non-featured connector must be in overview"))?;
     assert_eq!(zd.name, "Zendesk");
 
-    // Continue -> authorizing -> check serialized overview never contains key, link, or provider id!
+    // Continue -> authorizing -> check serialized overview never contains consent link or provider id!
     h.connectors
         .confirm(
             &zd_req_id,
@@ -3053,7 +3040,7 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
         .await?;
     let ov_auth = h.connectors.overview(None).await?;
     let auth_json = serde_json::to_string(&ov_auth)?;
-    for forbidden in [CANARY_KEY, "connect.composio.dev", "https://connect", "ca_"] {
+    for forbidden in ["connect.composio.dev", "https://connect", "ca_"] {
         assert!(
             !auth_json.contains(forbidden),
             "overview serialized JSON leaked {forbidden}: {auth_json}"
@@ -3064,16 +3051,10 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
     assert_eq!(round_tripped, ov_auth);
     h.connectors.cancel(&zd_req_id).await?;
 
-    // 6. Accounts ordering (accounts first, then featured) + limit_reached + plan_required.
-    let gated = PlanRules {
-        use_connectors: Tier::Free,
-        extra_accounts: Tier::Ultrafast,
-        changes: Tier::Free,
-    };
-    let h_plan =
-        Harness::with_options(gated, Waits::default(), FakePersonTabs::new(), None).await?;
-    h_plan.save_default_key().await?;
-    h_plan
+    // 6. Accounts ordering (accounts first, then featured) + limit_reached at 5 accounts.
+    let h_order =
+        Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), true).await?;
+    h_order
         .seed_account(
             "slack",
             "team",
@@ -3084,22 +3065,22 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
             false,
         )
         .await?;
-    let ov_plan = h_plan.connectors.overview(None).await?;
+    let ov_order = h_order.connectors.overview(None).await?;
     // `slack` has an account so it comes FIRST before `gmail` and `googlecalendar`!
-    assert_eq!(ov_plan.connectors[0].id, "slack");
+    assert_eq!(ov_order.connectors[0].id, "slack");
     assert_eq!(
-        ov_plan.connectors[0].add_account,
-        ConnectorAddAccountPolicy::PlanRequired
+        ov_order.connectors[0].add_account,
+        ConnectorAddAccountPolicy::Allowed
     );
-    assert_eq!(ov_plan.connectors[1].id, "gmail");
+    assert_eq!(ov_order.connectors[1].id, "gmail");
     assert_eq!(
-        ov_plan.connectors[1].add_account,
+        ov_order.connectors[1].add_account,
         ConnectorAddAccountPolicy::Allowed
     );
 
     // 5 accounts -> limit_reached!
     for i in 1..=5 {
-        h_plan
+        h_order
             .seed_account(
                 "gmail",
                 &format!("acc-{i}"),
@@ -3111,7 +3092,7 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
             )
             .await?;
     }
-    let ov_limit = h_plan.connectors.overview(None).await?;
+    let ov_limit = h_order.connectors.overview(None).await?;
     let gmail_lim = ov_limit
         .connectors
         .iter()
@@ -3122,16 +3103,11 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
         ConnectorAddAccountPolicy::LimitReached
     );
 
-    // 7. Environment key source + duplicate addresses + confirmed/unconfirmed/missing addresses.
-    let h_env = Harness::with_options(
-        RULES,
-        Waits::default(),
-        FakePersonTabs::new(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
-    h_env.synthetic.set_provider_name("Composio");
-    h_env
+    // 7. Duplicate addresses + confirmed/unconfirmed/missing addresses.
+    let h_addrs =
+        Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), true).await?;
+    h_addrs.synthetic.set_provider_name("Composio");
+    h_addrs
         .seed_account(
             "gmail",
             "work",
@@ -3142,7 +3118,7 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
             false,
         )
         .await?;
-    h_env
+    h_addrs
         .seed_account(
             "gmail",
             "personal",
@@ -3153,7 +3129,7 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
             false,
         )
         .await?;
-    h_env
+    h_addrs
         .seed_account(
             "gmail",
             "archive",
@@ -3164,17 +3140,17 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
             false,
         )
         .await?;
-    let ov_env = h_env.connectors.overview(None).await?;
-    assert_eq!(ov_env.setup, ConnectorsSetupState::Ready);
-    assert_eq!(ov_env.key_source, ConnectorsKeySource::Environment);
-    let gmail_env = ov_env
+    let ov_addrs = h_addrs.connectors.overview(None).await?;
+    assert_eq!(ov_addrs.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ov_addrs.hosted, ConnectorsHostedState::On);
+    let gmail_addrs = ov_addrs
         .connectors
         .iter()
         .find(|c| c.id == "gmail")
         .ok_or_else(|| anyhow::anyhow!("gmail missing"))?;
-    assert_eq!(gmail_env.accounts.len(), 3);
+    assert_eq!(gmail_addrs.accounts.len(), 3);
     let by_label = |lbl: &str| {
-        gmail_env
+        gmail_addrs
             .accounts
             .iter()
             .find(|a| a.label == lbl)
@@ -3193,11 +3169,12 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
     assert!(by_label("archive")?.address.is_none());
     assert!(!by_label("archive")?.address_confirmed);
 
-    // 8. Unreachable provider preserves local accounts as Connected (matching connectors-unreachable.json).
+    // 8. Cold outage never marks an unverified local row Connected; once verified on a reachable
+    //    provider, a subsequent warm outage on the same provider preserves Connected (matching
+    //    connectors-unreachable.json).
     let h_unreach =
-        Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), None).await?;
+        Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), true).await?;
     h_unreach.synthetic.set_provider_name("Composio");
-    h_unreach.save_default_key().await?;
     h_unreach
         .seed_account(
             "gmail",
@@ -3210,47 +3187,74 @@ async fn overview_matches_contract_states_hides_secrets_and_is_silent_during_idl
         )
         .await?;
     h_unreach.synthetic.set_unreachable(true);
-    let ov_unreach = h_unreach.connectors.overview(None).await?;
+    let ov_cold_unreach = h_unreach.connectors.overview(None).await?;
+    assert_eq!(ov_cold_unreach.setup, ConnectorsSetupState::Unreachable);
+    let gmail_cold = ov_cold_unreach
+        .connectors
+        .iter()
+        .find(|c| c.id == "gmail")
+        .ok_or_else(|| anyhow::anyhow!("gmail missing in cold unreachable overview"))?;
+    assert_eq!(gmail_cold.accounts.len(), 1);
+    assert_eq!(
+        gmail_cold.accounts[0].status,
+        ConnectorAccountStatus::Expired
+    );
+
+    h_unreach.synthetic.set_unreachable(false);
+    let ov_verified = h_unreach
+        .connectors
+        .overview_with_freshness(None, OverviewFreshness::Retry)
+        .await?;
+    assert_eq!(ov_verified.setup, ConnectorsSetupState::Ready);
+    let gmail_v = ov_verified
+        .connectors
+        .iter()
+        .find(|c| c.id == "gmail")
+        .ok_or_else(|| anyhow::anyhow!("gmail missing in verified overview"))?;
+    assert_eq!(
+        gmail_v.accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
+
+    h_unreach.synthetic.set_unreachable(true);
+    let ov_unreach = h_unreach
+        .connectors
+        .overview_with_freshness(None, OverviewFreshness::Retry)
+        .await?;
     assert_eq!(ov_unreach.setup, ConnectorsSetupState::Unreachable);
     let gmail_u = ov_unreach
         .connectors
         .iter()
         .find(|c| c.id == "gmail")
-        .ok_or_else(|| anyhow::anyhow!("gmail missing in unreachable overview"))?;
+        .ok_or_else(|| anyhow::anyhow!("gmail missing in warm unreachable overview"))?;
     assert_eq!(gmail_u.accounts.len(), 1);
     assert_eq!(
         gmail_u.accounts[0].status,
         ConnectorAccountStatus::Connected
     );
 
-    // 9. Key rejected shows setup=key_rejected and accounts=expired (matching connectors-key-rejected.json).
+    // 9. Ending Ultrafast flips overview to not_set_up + needs_plan while keeping SQLite rows intact.
     h_unreach.synthetic.set_unreachable(false);
-    h_unreach.synthetic.revoke_key(SYNTHETIC_DEFAULT_KEY);
-    // Clear cooldown / trigger rejection via fresh overview with query or fresh harness.
-    let h_rej = Harness::with_options(RULES, Waits::default(), FakePersonTabs::new(), None).await?;
-    h_rej.synthetic.set_provider_name("Composio");
-    h_rej.save_default_key().await?;
-    h_rej
-        .seed_account(
-            "gmail",
-            "work",
-            Some("work@example.test"),
-            true,
-            ProviderAccountStatus::Active,
-            Access::ReadAndChange,
-            false,
-        )
-        .await?;
-    h_rej.synthetic.revoke_key(SYNTHETIC_DEFAULT_KEY);
-    let ov_rej = h_rej.connectors.overview(None).await?;
-    assert_eq!(ov_rej.setup, ConnectorsSetupState::KeyRejected);
-    let gmail_r = ov_rej
+    h_unreach.set_ultrafast(false).await;
+    let ov_lost = h_unreach.connectors.overview(None).await?;
+    assert_eq!(ov_lost.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_lost.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(ov_lost.connectors.is_empty());
+
+    h_unreach.set_ultrafast(true).await;
+    let ov_back = h_unreach.connectors.overview(None).await?;
+    assert_eq!(ov_back.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ov_back.hosted, ConnectorsHostedState::On);
+    let gmail_back = ov_back
         .connectors
         .iter()
         .find(|c| c.id == "gmail")
-        .ok_or_else(|| anyhow::anyhow!("gmail missing in key_rejected overview"))?;
-    assert_eq!(gmail_r.accounts.len(), 1);
-    assert_eq!(gmail_r.accounts[0].status, ConnectorAccountStatus::Expired);
+        .ok_or_else(|| anyhow::anyhow!("gmail missing after plan return"))?;
+    assert_eq!(gmail_back.accounts.len(), 1);
+    assert_eq!(
+        gmail_back.accounts[0].status,
+        ConnectorAccountStatus::Connected
+    );
     Ok(())
 }
 
@@ -3340,15 +3344,9 @@ async fn app_state_holds_connectors_composes_stop_hook_and_ticks_help_events() -
     // Build an AppState-equivalent composed stop-hook test with synthetic provider so we can
     // exercise BOTH `HelpRegistry` AND `Connectors` through real `Sessions` teardowns!
     let h = Harness::new().await?;
-    h.save_default_key().await?;
 
-    // Wire `state.sessions`'s real composed stop hook test via a second AppState with synthetic
-    // env? Even better: test `state.sessions` stop-hook directly on a fresh `Sessions` + `HelpRegistry`
-    // + `Connectors` AND verify `AppState`'s own `sessions` + `help` + `connectors`!
-    // Wait: we can drive `state.connectors` with a synthetic key? In debug builds
-    // `default_provider_factory_from_env()` only uses synthetic when `CLAW_CONNECTORS_SYNTHETIC=1`,
-    // so let's test `help_events` ticking by directly verifying `state.connectors.subscribe_requests()`
-    // on a custom AppState where `connectors` is swapped with our synthetic `Connectors`!
+    // Swap `connectors` on a cloned AppState with our synthetic hosted `Connectors` to verify
+    // `help_events` SSE ticking on real request transitions.
     let mut state_with_synth = state.clone();
     state_with_synth.connectors = Arc::new(h.connectors.clone());
     let router2 = build_router(state_with_synth.clone());
@@ -4206,8 +4204,7 @@ async fn confirm_continue_link_failure_preserves_asked_timer_and_announces_fallb
         authorize_poll_interval: Duration::from_millis(15),
         ..fast_waits()
     };
-    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, waits, FakePersonTabs::new(), true).await?;
 
     // Case 1: link fails from `Asked` — the bumped sequence must not orphan the `Asked` timer.
     let waiting = h

@@ -5,7 +5,6 @@ import type {
   CockpitStats,
   ConnectorsCatalog,
   ConnectorsOverview,
-  ConnectorsSetupConflictError,
   Plan,
   PlanKey,
   PlanKeyFullError,
@@ -358,9 +357,7 @@ describe('plan API fixtures', () => {
 describe('connectors API fixtures', () => {
   const connectorFixtures = {
     'connectors-not-set-up.json': 'ConnectorsOverview',
-    'connectors-key-rejected.json': 'ConnectorsOverview',
     'connectors-unreachable.json': 'ConnectorsOverview',
-    'connectors-environment-key.json': 'ConnectorsOverview',
     'connectors-ready-empty.json': 'ConnectorsOverview',
     'connectors-accounts.json': 'ConnectorsOverview',
     'connectors-addresses.json': 'ConnectorsOverview',
@@ -377,8 +374,9 @@ describe('connectors API fixtures', () => {
     'connectors-ended-cancelled.json': 'ConnectorsOverview',
     'connectors-ended-timed-out.json': 'ConnectorsOverview',
     'connectors-ended-failed.json': 'ConnectorsOverview',
+    'connectors-hosted-on.json': 'ConnectorsOverview',
+    'connectors-hosted-needs-plan.json': 'ConnectorsOverview',
     'connectors-error-not-set-up.json': 'ApiError',
-    'connectors-error-different-project.json': 'ConnectorsSetupConflictError',
     'connectors-error-label-taken.json': 'ApiError',
     'connectors-catalog-ready.json': 'ConnectorsCatalog',
     'connectors-catalog-plan-required.json': 'ConnectorsCatalog',
@@ -424,9 +422,6 @@ describe('connectors API fixtures', () => {
       'connectors-plan-required.json',
     ) as ConnectorsOverview
     const failed = fixture('connectors-ended-failed.json') as ConnectorsOverview
-    const conflict = fixture(
-      'connectors-error-different-project.json',
-    ) as ConnectorsSetupConflictError
 
     expect(empty.setup).toBe('ready')
     expect(empty.connectors.every((c) => c.accounts.length === 0)).toBe(true)
@@ -459,9 +454,44 @@ describe('connectors API fixtures', () => {
 
     expect(failed.ended?.status).toBe('failed')
     expect(failed.ended).not.toHaveProperty('cause')
-    expect(conflict.code).toBe('different_project')
-    expect(conflict.accountCount).toBe(3)
     expect(jsonRoundTrip(accounts)).toEqual(accounts)
+
+    const hostedOn = fixture('connectors-hosted-on.json') as ConnectorsOverview
+    const unreachable = fixture(
+      'connectors-unreachable.json',
+    ) as ConnectorsOverview
+    const hostedNeedsPlan = fixture(
+      'connectors-hosted-needs-plan.json',
+    ) as ConnectorsOverview
+    const hostedOff = fixture(
+      'connectors-not-set-up.json',
+    ) as ConnectorsOverview
+    expect(empty.hosted).toBe('on')
+    expect(accounts.hosted).toBe('on')
+    expect(hostedOn).toMatchObject({
+      setup: 'ready',
+      hosted: 'on',
+      providerName: 'Composio',
+    })
+    expect(hostedOn).not.toHaveProperty('keySource')
+    expect(unreachable).toMatchObject({
+      setup: 'unreachable',
+      hosted: 'on',
+      providerName: 'Composio',
+    })
+    expect(hostedNeedsPlan).toMatchObject({
+      setup: 'not_set_up',
+      hosted: 'needs_plan',
+      providerName: 'Composio',
+      connectors: [],
+    })
+    expect(hostedOff).toMatchObject({
+      setup: 'not_set_up',
+      hosted: 'off',
+      providerName: 'Composio',
+      connectors: [],
+    })
+    expect(jsonRoundTrip(hostedOn)).toEqual(hostedOn)
   })
 
   test('connector catalog fixtures cover ready 150-app list, plan_required, unreachable cache, and not_set_up', () => {

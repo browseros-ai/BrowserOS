@@ -303,10 +303,9 @@ fn assert_connectors_lines(reply: &Value, expected: bool) -> anyhow::Result<()> 
 async fn connectors_gate_follows_key_on_all_three_transports_and_matches_design_section_4()
 -> anyhow::Result<()> {
     use claw_server::services::{
-        billing::Secret,
+        billing::Billing,
         connectors::{
-            RULES as CONNECTOR_RULES, SYNTHETIC_DEFAULT_KEY, Waits as ConnectorWaits,
-            default_provider_factory,
+            RULES as CONNECTOR_RULES, Waits as ConnectorWaits, provider::synthetic::Synthetic,
         },
     };
 
@@ -331,11 +330,13 @@ async fn connectors_gate_follows_key_on_all_three_transports_and_matches_design_
         behavior: Behavior::default(),
         behavior_ignored: Vec::new(),
     });
+    let billing = Billing::for_test(false);
+    let synthetic = Synthetic::with_interactive_fixture();
     let state = AppState::new_with_test_connectors(
         config,
         dir.path().join("home"),
-        None,
-        default_provider_factory(true),
+        billing.clone(),
+        Some(synthetic.hosted_factory()),
         ConnectorWaits::default(),
         CONNECTOR_RULES,
     )
@@ -376,7 +377,7 @@ async fn connectors_gate_follows_key_on_all_three_transports_and_matches_design_
         Ok(())
     }
 
-    // No key saved: three connector lines and instructions pointer absent on all three transports.
+    // No Ultrafast plan: three connector lines and instructions pointer absent on all three transports.
     assert!(!app.state.connectors.configured());
     let instructions_off = ClawMcpService::new(app.state.clone())
         .get_info()
@@ -388,12 +389,10 @@ async fn connectors_gate_follows_key_on_all_three_transports_and_matches_design_
     );
     list_all(&app.router, &session, 10, &mut stdio, false).await?;
 
-    // Save the synthetic key -> adds the three exact design §4 lines, the instructions pointer,
-    // and emits one notice on each transport.
-    app.state
-        .connectors
-        .set_key(Secret::new(SYNTHETIC_DEFAULT_KEY.to_owned()), false)
-        .await?;
+    // Activating Ultrafast turns hosted connectors on -> adds the three exact design §4 lines,
+    // the instructions pointer, and emits one notice on each transport.
+    billing.set_ultrafast_for_test(true).await;
+    app.state.connectors.sync_with_plan().await;
     assert!(app.state.connectors.configured());
     let instructions_on = ClawMcpService::new(app.state.clone())
         .get_info()
@@ -411,21 +410,23 @@ async fn connectors_gate_follows_key_on_all_three_transports_and_matches_design_
 
     timeout(DEADLINE, legacy.next_method(LIST_CHANGED))
         .await
-        .context("legacy HTTP list_changed on key save")??;
+        .context("legacy HTTP list_changed on plan activation")??;
     timeout(DEADLINE, modern.next_method(LIST_CHANGED))
         .await
-        .context("modern HTTP list_changed on key save")??;
+        .context("modern HTTP list_changed on plan activation")??;
     assert_eq!(
         stdio
             .read()
             .await
-            .context("stdio list_changed on key save")?["method"],
+            .context("stdio list_changed on plan activation")?["method"],
         LIST_CHANGED
     );
     list_all(&app.router, &session, 11, &mut stdio, true).await?;
 
-    // Removing the key takes the three lines and instructions pointer away again and sends one notice on each transport.
-    app.state.connectors.forget_key().await?;
+    // Losing Ultrafast takes the three lines and instructions pointer away again and sends one
+    // notice on each transport.
+    billing.set_ultrafast_for_test(false).await;
+    app.state.connectors.sync_with_plan().await;
     assert!(!app.state.connectors.configured());
     let instructions_after = ClawMcpService::new(app.state.clone())
         .get_info()
@@ -435,15 +436,15 @@ async fn connectors_gate_follows_key_on_all_three_transports_and_matches_design_
 
     timeout(DEADLINE, legacy.next_method(LIST_CHANGED))
         .await
-        .context("legacy HTTP list_changed on key remove")??;
+        .context("legacy HTTP list_changed on plan end")??;
     timeout(DEADLINE, modern.next_method(LIST_CHANGED))
         .await
-        .context("modern HTTP list_changed on key remove")??;
+        .context("modern HTTP list_changed on plan end")??;
     assert_eq!(
         stdio
             .read()
             .await
-            .context("stdio list_changed on key remove")?["method"],
+            .context("stdio list_changed on plan end")?["method"],
         LIST_CHANGED
     );
     list_all(&app.router, &session, 12, &mut stdio, false).await?;

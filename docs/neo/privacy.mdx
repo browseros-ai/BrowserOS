@@ -1,10 +1,10 @@
 ---
 title: "Privacy and data"
-description: "BrowserOS neo keeps your history and recordings on your computer. It sends some usage data, which you can turn off. Connectors are optional and send data through a provider. The Ultrafast plan is optional and sends your goal and page content to a service we run. This page covers all four."
+description: "BrowserOS neo keeps your history and recordings on your computer. It sends some usage data, which you can turn off. The Ultrafast plan is optional and sends your goal and page content to a service we run. Connectors come with that plan, and send data through the same service and a provider. This page covers all of it."
 keywords: ["BrowserOS neo privacy", "AI browser privacy", "local-first browser", "AI browser usage data"]
 ---
 
-BrowserOS neo keeps your history and recordings on your computer. You don't need an account, and your history isn't synced to a cloud. This page covers what's kept on your computer, what [usage data](#usage-data) BrowserOS neo sends and how to turn it off, what passes through the connector provider if you use [connectors](#connectors), what [Ultrafast](#ultrafast) sends to a service we run if you're on that plan, and what your AI's own provider handles.
+BrowserOS neo keeps your history and recordings on your computer. You don't need an account, and your history isn't synced to a cloud. This page covers what's kept on your computer, what [usage data](#usage-data) BrowserOS neo sends and how to turn it off, what passes through our service and the connector provider if you use [connectors](#connectors), what else [Ultrafast](#ultrafast) sends if you're on that plan, and what your AI's own provider handles.
 
 ## What stays on your machine
 
@@ -53,36 +53,61 @@ Usage data has no field for any of these:
 
 A task summary, a name in a failed script, or a skill shown in a recording can still mention something on this list, because a person or an agent wrote it.
 
-This list is about usage data only. [Ultrafast](#ultrafast) needs some of these to work, and sends them separately.
+This list is about usage data only. [Connectors](#connectors) and [Ultrafast](#ultrafast) need some of these to work, and send them separately.
 
 ## Connectors
 
-[Connectors](/neo/connectors) let your agents use apps like Gmail without opening a page. They're off until you save a project key. Once you use them, some data has to leave your computer.
+[Connectors](/neo/connectors) let your agents use apps like Gmail without opening a page. They come with the Ultrafast plan and work one way: through a service we run, which passes your agents' calls to Composio, the connector provider. Our service holds the key to Composio, so there's no key for you to enter.
+
+Without the plan, connectors are off and none of this is sent. Once you use them, some data has to leave your computer.
 
 ### What passes through the provider
 
-Connectors run through Composio, the connector provider. This goes from your computer to the connector provider, without passing through our servers:
+This goes to the connector provider:
 
-- What your agents search for, and what you type in **Search apps**
+- What your agents search for
 - The inputs of every action, such as the text of an email an agent sends
 - What the app sends back, such as the messages an agent reads
 
-The connector provider also keeps the sign-in to each app you connect. By default it keeps logs of the calls too, with their inputs and results. How long it keeps them depends on its [data retention rules](https://docs.composio.dev/docs/security/data-retention) and the settings of your project there.
+What you type in **Search apps** normally stays on your computer, because the search looks through a list of apps the page already has. While that list is missing, because it's still loading or couldn't be loaded or refreshed, what you type goes through our service to the connector provider to search there.
 
-BrowserOS neo doesn't send it your labels or access levels. It identifies this computer by a random ID.
+The connector provider also keeps the sign-in to each app you connect. By default it keeps logs of the calls too, with their inputs and results. How long it keeps them depends on its [data retention rules](https://docs.composio.dev/docs/security/data-retention) and the settings of our Composio project.
+
+BrowserOS neo doesn't send it your labels or access levels. It identifies this computer by a code our service makes from this computer's ID.
+
+### What passes through our service
+
+Your agents' searches and actions, and what the apps send back, pass through our service on the way to the connector provider and back.
+
+Two things go straight between your computer and the provider, so it can see your IP address:
+
+- **Signing in.** The sign-in tab opens Composio's page, then the app's own.
+- **Files your agents save**, which download from the provider's storage.
+
+The Connectors page itself loads nothing from the provider or the apps. It shows the first letter of an app's name instead of its logo.
+
+The service doesn't keep the inputs or results of your agents' actions, and doesn't write them in its logs. For each request it logs only the kind of request, how it ended, how long it took, the size of the reply, and a scrambled ID for this computer and for your licence key.
+
+To do its job, it keeps:
+
+- **The key to Composio**, which it never sends to your computer
+- **The IDs Composio gives your accounts and sessions**, so that no other computer can use them
+- **How many calls your licence key has made**, to apply limits
+- **Lists of apps and actions it has looked up**, for up to six hours, so it can answer the same lookup again. A list that came from a search is stored with the words searched for, but not with who searched.
 
 What an agent does in a connected app can also be mentioned in [the task summary](#the-task-summary), which is part of usage data and goes to PostHog.
 
 ### What's kept on your computer
 
-- **Your project key**, in an owner-only file, `~/.browserclaw/connectors.json`, until you replace or remove it. It's sent to the connector provider to approve each call.
 - **Each account's label, access level, and address**, in the local database in `~/.browserclaw/`, until you disconnect the account.
 - **The first result of each change an agent makes**, up to 64 KB, in the same database, for 24 hours or until you disconnect the account. It's kept so a repeat isn't sent twice.
 - **Gmail attachments your agents save**, up to 25 MB each, until you delete them. They go to your Downloads folder by default. If you've set your own list of folders in `files.readDirs`, they go to the first one.
 - **The text of each script an agent runs**, up to 64 KB, in your local history, as for every run. That includes anything written into it, such as a search or a message. It stays as long as the rest of your history.
 - **What a script returns or saves**, which can include app data, in `~/.browserclaw/` or `~/.browseros/`, for up to 24 hours, as for every run.
 
-Anything else an app returns, links included, is passed to your agent as data. Your agent also sees each account's label, address, status, and access level, so it can pick the right one. BrowserOS neo doesn't give it the key.
+Anything else an app returns, links included, is passed to your agent as data. Your agent also sees each account's label, address, status, and access level, so it can pick the right one.
+
+If you saved your own Composio key in an earlier test version, it's still in `~/.browserclaw/connectors.json`. BrowserOS neo no longer reads that file or sends the key anywhere, and doesn't delete it for you. You can delete the file, and delete the key in Composio.
 
 Disconnect your accounts before you delete the files in `~/.browserclaw/`. Deleting the files doesn't remove the sign-ins the connector provider keeps. [Disconnect an account](/neo/connectors#disconnect-an-account) shows how, and how to remove the permission at the app itself.
 
@@ -99,6 +124,8 @@ When you choose **Make it a skill** on a finished task, the same service gets a 
 Our service passes what it gets to AI model providers, which work out the next step or write the skill.
 
 This isn't usage data, so turning off **Share anonymous usage** doesn't stop it. Without the Ultrafast plan, none of it is sent.
+
+Connectors come with the plan and pass through a service we run too. [What passes through our service](#what-passes-through-our-service) says what it sees and keeps.
 
 ## Your AI's own provider
 

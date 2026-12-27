@@ -193,7 +193,6 @@ async fn invoke_search(
                         Refusal::InvalidInput
                         | Refusal::InvalidLabel
                         | Refusal::NotConfigured
-                        | Refusal::KeyRejected
                         | Refusal::PlanRequired(_)
                         | Refusal::UnsupportedAction,
                     ..
@@ -718,7 +717,6 @@ fn map_call_error(error: ConnectorError, is_reviewed_read: bool) -> (HostError, 
                 (HostError::invalid(message), "refused")
             }
             Refusal::NotConfigured
-            | Refusal::KeyRejected
             | Refusal::PlanRequired(_)
             | Refusal::UnsupportedAction
             | Refusal::LimitReached => (HostError::unavailable(message), "refused"),
@@ -742,18 +740,23 @@ fn map_call_error(error: ConnectorError, is_reviewed_read: bool) -> (HostError, 
                 };
                 (HostError::from(message), status)
             }
-            Refusal::ProviderRefused { kind, .. } => (
-                HostError::from(format!(
-                    "provider refused ({}): {message}",
-                    reject_kind_name(kind)
-                )),
-                "refused",
-            ),
+            Refusal::ProviderRefused {
+                kind,
+                confirmed_not_sent,
+                ..
+            } => {
+                let formatted = format!("provider refused ({}): {message}", reject_kind_name(kind));
+                let host_error = if confirmed_not_sent {
+                    HostError::confirmed_not_sent(formatted)
+                } else {
+                    HostError::from(formatted)
+                };
+                (host_error, "refused")
+            }
             Refusal::ProviderUnclear | Refusal::ReplyTooLarge => {
                 (HostError::from(message), "failed")
             }
-            Refusal::DifferentProject { .. }
-            | Refusal::ProviderUnreachable
+            Refusal::ProviderUnreachable
             | Refusal::RequestOpen
             | Refusal::AccountNotFound
             | Refusal::RequestNotFound
@@ -768,7 +771,6 @@ fn map_non_call_error(error: ConnectorError) -> HostError {
         ConnectorError::Refused { kind, message } => match kind {
             Refusal::InvalidInput | Refusal::InvalidLabel => HostError::invalid(message),
             Refusal::NotConfigured
-            | Refusal::KeyRejected
             | Refusal::PlanRequired(_)
             | Refusal::UnsupportedAction
             | Refusal::LimitReached => HostError::unavailable(message),
@@ -791,6 +793,8 @@ fn reject_kind_name(kind: RejectKind) -> &'static str {
         RejectKind::SessionGone => "session_gone",
         RejectKind::NotPrepared => "not_prepared",
         RejectKind::NoManagedAuth => "no_managed_auth",
+        RejectKind::ServiceUnavailable => "service_unavailable",
+        RejectKind::RelayRefused => "relay_refused",
     }
 }
 

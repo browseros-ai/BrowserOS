@@ -231,7 +231,8 @@ impl Settlement {
             ),
         };
         let delivery = match (sent, answer) {
-            (false, Answer::Definite | Answer::Ambiguous) => Delivery::NotSent,
+            (false, Answer::Definite | Answer::Ambiguous | Answer::ConfirmedNotSent)
+            | (true, Answer::ConfirmedNotSent) => Delivery::NotSent,
             (true, Answer::Definite) => Delivery::Done,
             (true, Answer::Ambiguous) => Delivery::Unknown,
         };
@@ -791,6 +792,44 @@ mod tests {
             (ErrorOwner::Host, ErrorCode::CANCELLED),
             "the caller left, so the host owns the cut"
         );
+    }
+
+    #[test]
+    fn confirmed_not_sent_preserves_not_sent_and_retryable_on_writes() {
+        let spec = MethodSpec::new("test.write", Effect::Write);
+        let confirmed = Settlement::decide(
+            true,
+            &spec,
+            Ending::Failed(LeafError::confirmed_not_sent(OperationError::host(
+                ErrorCode::HOST_ERROR,
+                "relay refused before upstream send",
+            ))),
+        );
+        assert_eq!(confirmed.outcome, Outcome::Error);
+        assert_eq!(confirmed.delivery, Delivery::NotSent);
+        assert!(confirmed.retryable);
+
+        let definite = Settlement::decide(
+            true,
+            &spec,
+            Ending::Failed(LeafError::definite(OperationError::host(
+                ErrorCode::HOST_ERROR,
+                "direct refusal after mark_sent",
+            ))),
+        );
+        assert_eq!(definite.delivery, Delivery::Done);
+        assert!(!definite.retryable);
+
+        let ambiguous = Settlement::decide(
+            true,
+            &spec,
+            Ending::Failed(LeafError::ambiguous(OperationError::host(
+                ErrorCode::HOST_ERROR,
+                "delivery unknown",
+            ))),
+        );
+        assert_eq!(ambiguous.delivery, Delivery::Unknown);
+        assert!(!ambiguous.retryable);
     }
 
     #[test]

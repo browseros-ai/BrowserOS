@@ -4,7 +4,7 @@ overview:
     summary: Connectors setup state, catalog, accounts, and open or ended connect request.
     description: >-
       Joins the trusted-origin group beside the plan paths. Returns setup: not_set_up when
-      no provider key is configured.
+      hosted connectors are not active on this computer.
     parameters:
       - name: query
         in: query
@@ -41,80 +41,6 @@ catalog:
               $ref: ../schemas/connectors.yaml#/ConnectorsCatalog
       '403':
         $ref: ../responses.yaml#/ConnectorsForbidden
-      '500':
-        $ref: ../responses.yaml#/InternalError
-setup:
-  put:
-    operationId: saveConnectorsSetup
-    summary: Verify and save or replace the provider project key.
-    description: >-
-      Requires the exact cockpit extension Origin. The key is verified with one provider
-      request, kept in an owner-only file, and never returned. Works without an existing key
-      once the connectors service is wired.
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: ../schemas/connectors.yaml#/SaveConnectorsSetupRequest
-    responses:
-      '200':
-        description: The fresh overview after saving the key.
-        content:
-          application/json:
-            schema:
-              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
-      '400':
-        $ref: ../responses.yaml#/BadRequest
-      '403':
-        $ref: ../responses.yaml#/ConnectorsForbidden
-      '409':
-        description: >-
-          different_project (carrying accountCount) when replacing the key with one from
-          another project while accounts exist, or request_open while a connect request is
-          open.
-        content:
-          application/json:
-            schema:
-              $ref: ../schemas/connectors.yaml#/ConnectorsSetupConflictError
-      '422':
-        description: key_rejected when the provider did not accept the key.
-        content:
-          application/json:
-            schema:
-              $ref: ../schemas/common.yaml#/ApiError
-      '503':
-        description: >-
-          provider_unreachable when the provider could not be reached to verify the key, or
-          not_set_up while placeholder handlers are active.
-        content:
-          application/json:
-            schema:
-              $ref: ../schemas/common.yaml#/ApiError
-      '500':
-        $ref: ../responses.yaml#/InternalError
-  delete:
-    operationId: removeConnectorsSetup
-    summary: Forget the saved provider project key.
-    description: >-
-      Requires the exact cockpit extension Origin. Refused while a connect request is open.
-    responses:
-      '200':
-        description: The fresh overview after removing the saved key.
-        content:
-          application/json:
-            schema:
-              $ref: ../schemas/connectors.yaml#/ConnectorsOverview
-      '403':
-        $ref: ../responses.yaml#/ConnectorsForbidden
-      '409':
-        description: request_open while a connect request is open.
-        content:
-          application/json:
-            schema:
-              $ref: ../schemas/common.yaml#/ApiError
-      '503':
-        $ref: ../responses.yaml#/ConnectorsNotSetUp
       '500':
         $ref: ../responses.yaml#/InternalError
 requests:
@@ -166,7 +92,7 @@ requests:
             schema:
               $ref: ../schemas/common.yaml#/ApiError
       '503':
-        description: not_set_up when no key is configured, or provider_unreachable.
+        description: not_set_up when hosted connectors are not active, or provider_unreachable.
         content:
           application/json:
             schema:
@@ -210,7 +136,7 @@ confirmRequest:
             schema:
               $ref: ../schemas/common.yaml#/ApiError
       '503':
-        description: not_set_up when no key is configured, or provider_unreachable.
+        description: not_set_up when hosted connectors are not active, or provider_unreachable.
         content:
           application/json:
             schema:
@@ -309,7 +235,7 @@ account:
       '404':
         $ref: ../responses.yaml#/NotFound
       '503':
-        description: not_set_up when no key is configured, or provider_unreachable.
+        description: not_set_up when hosted connectors are not active, or provider_unreachable.
         content:
           application/json:
             schema:
@@ -335,7 +261,7 @@ accountAddress:
       '404':
         $ref: ../responses.yaml#/NotFound
       '503':
-        description: not_set_up when no key is configured, or provider_unreachable.
+        description: not_set_up when hosted connectors are not active, or provider_unreachable.
         content:
           application/json:
             schema:

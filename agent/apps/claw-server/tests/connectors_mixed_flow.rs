@@ -27,18 +27,21 @@ use axum::{
     routing::{get, post},
 };
 use claw_api::models::{
-    ConnectorAccountStatus, ConnectorAddAccountPolicy, ConnectorIdentityQuestion,
-    ConnectorRequestStatus, ConnectorsOverview, ConnectorsSetupState,
+    ConnectorAccountStatus, ConnectorIdentityQuestion, ConnectorRequestStatus,
+    ConnectorsHostedState, ConnectorsOverview, ConnectorsSetupState,
 };
 use claw_server::{
     db::connectors::{AccountRow, AccountRowState},
-    services::connectors::{
-        Access, AccountId, PlanRules, ProviderAccount, ProviderAccountId, ProviderAccountStatus,
-        ProviderError, RULES as CONNECTOR_RULES, RejectKind, SYNTHETIC_DEFAULT_KEY, Tier,
-        Waits as ConnectorWaits, default_provider_factory,
-        provider::synthetic::{
-            DEFAULT_FILE_HOST, DEFAULT_PROJECT, RecordedRequest, Synthetic, SyntheticLinkOutcome,
-            SyntheticOutcome,
+    services::{
+        billing::Billing,
+        connectors::{
+            Access, AccountId, PlanRules, ProviderAccount, ProviderAccountId,
+            ProviderAccountStatus, ProviderError, RULES as CONNECTOR_RULES, RejectKind,
+            Waits as ConnectorWaits,
+            provider::synthetic::{
+                DEFAULT_FILE_HOST, DEFAULT_HOSTED_USER, DEFAULT_PROJECT, RecordedRequest,
+                Synthetic, SyntheticLinkOutcome, SyntheticOutcome,
+            },
         },
     },
 };
@@ -320,22 +323,35 @@ fn fast_waits(connect_wait_chunk: Duration) -> ConnectorWaits {
     }
 }
 
-async fn start_harness(
+async fn start_harness_with_billing(
     origin: Option<&str>,
     waits: ConnectorWaits,
     rules: PlanRules,
-) -> anyhow::Result<(DesktopHarness, Synthetic, String)> {
+    ultrafast_entitled: bool,
+) -> anyhow::Result<(DesktopHarness, Synthetic, Billing, String)> {
     let synthetic = Synthetic::with_default_fixture();
+    let billing = Billing::for_test(ultrafast_entitled);
     let harness = DesktopHarness::start_configured(
         world_with_booking(origin),
         false,
         DesktopOptions {
-            connectors: Some((synthetic.factory(), waits, rules)),
+            billing: Some(billing.clone()),
+            connectors: Some((synthetic.hosted_factory(), waits, rules)),
             ..Default::default()
         },
     )
     .await?;
     let session = harness.connect("Claude Code").await?;
+    Ok((harness, synthetic, billing, session))
+}
+
+async fn start_harness(
+    origin: Option<&str>,
+    waits: ConnectorWaits,
+    rules: PlanRules,
+) -> anyhow::Result<(DesktopHarness, Synthetic, String)> {
+    let (harness, synthetic, _billing, session) =
+        start_harness_with_billing(origin, waits, rules, true).await?;
     Ok((harness, synthetic, session))
 }
 
@@ -357,38 +373,6 @@ async fn route_get_overview(harness: &DesktopHarness) -> anyhow::Result<Connecto
     anyhow::ensure!(
         resp.status().is_success(),
         "GET /api/v1/connectors failed: {}",
-        resp.status()
-    );
-    Ok(resp.json().await?)
-}
-
-async fn route_save_key(harness: &DesktopHarness, key: &str) -> anyhow::Result<ConnectorsOverview> {
-    let resp = harness
-        .http
-        .put(api_url(harness, "/api/v1/connectors/setup")?)
-        .header("origin", COCKPIT_ORIGIN)
-        .json(&json!({ "key": key }))
-        .send()
-        .await?;
-    anyhow::ensure!(
-        resp.status().is_success(),
-        "PUT /api/v1/connectors/setup failed: {} {}",
-        resp.status(),
-        resp.text().await.unwrap_or_default()
-    );
-    Ok(resp.json().await?)
-}
-
-async fn route_delete_key(harness: &DesktopHarness) -> anyhow::Result<ConnectorsOverview> {
-    let resp = harness
-        .http
-        .delete(api_url(harness, "/api/v1/connectors/setup")?)
-        .header("origin", COCKPIT_ORIGIN)
-        .send()
-        .await?;
-    anyhow::ensure!(
-        resp.status().is_success(),
-        "DELETE /api/v1/connectors/setup failed: {}",
         resp.status()
     );
     Ok(resp.json().await?)
@@ -477,12 +461,11 @@ async fn seed_account(
     address: &str,
     access: Access,
 ) -> anyhow::Result<(AccountId, ProviderAccountId)> {
-    let user_id = harness.state.connectors.provider_user_id().await;
     let local_id = AccountId::generate();
     let provider_id = ProviderAccountId::generate();
     synthetic.add_account(
         DEFAULT_PROJECT,
-        user_id,
+        DEFAULT_HOSTED_USER,
         ProviderAccount {
             id: provider_id.clone(),
             connector: connector.to_owned(),
@@ -656,7 +639,6 @@ async fn mixed_flow_happy_path_books_once_saves_ticket_and_creates_event() -> an
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -806,7 +788,6 @@ async fn accounts_first_waits_before_booking_then_books_and_writes_once() -> any
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -892,7 +873,6 @@ async fn fresh_read_only_grant_stops_before_booking_with_zero_submits() -> anyho
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -968,7 +948,6 @@ async fn mail_not_arrived_still_creates_event_and_returns_ref() -> anyhow::Resul
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1030,7 +1009,6 @@ async fn mail_step_throws_still_creates_event_and_returns_ref() -> anyhow::Resul
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1099,7 +1077,6 @@ async fn calendar_error_after_booking_still_returns_ref() -> anyhow::Result<()> 
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1164,7 +1141,6 @@ async fn interrupted_after_booking_resumes_from_order_page_without_rebooking() -
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1271,7 +1247,6 @@ async fn duplicate_guard_and_its_limit_dropped_reply_and_http_200_failure() -> a
         CONNECTOR_RULES,
     )
     .await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1424,7 +1399,6 @@ async fn two_identical_scripts_racing_on_calendar_change_send_once() -> anyhow::
     let (harness, synthetic, session_a) =
         start_harness(None, fast_waits(Duration::from_millis(80)), CONNECTOR_RULES).await?;
     let session_b = harness.connect("Claude Code B").await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1509,7 +1483,6 @@ async fn two_identical_scripts_racing_on_calendar_change_send_once() -> anyhow::
 async fn during_wait_script_cannot_find_consent_tab_or_operate_cockpit() -> anyhow::Result<()> {
     let (harness, synthetic, session) =
         start_harness(None, fast_waits(Duration::from_millis(80)), CONNECTOR_RULES).await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
 
     // Start an agent connect ask -> `asked`.
     let ask = harness
@@ -1630,7 +1603,6 @@ async fn standing_access_guard_end_to_end_across_unconfirmed_reconnect_and_25_ho
 -> anyhow::Result<()> {
     let (harness, synthetic, session) =
         start_harness(None, fast_waits(Duration::from_millis(80)), CONNECTOR_RULES).await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     let (work_id, work_prov_id) = seed_account(
         &harness,
         &synthetic,
@@ -1823,7 +1795,6 @@ async fn provider_refusal_while_list_says_active_marks_expired_and_triggers_reco
 -> anyhow::Result<()> {
     let (harness, synthetic, session) =
         start_harness(None, fast_waits(Duration::from_millis(80)), CONNECTOR_RULES).await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     let (work_id, _work_prov_id) = seed_account(
         &harness,
         &synthetic,
@@ -1902,7 +1873,6 @@ async fn disconnect_with_failing_delete_blocks_work_shows_removing_and_keeps_per
         ..fast_waits(Duration::from_millis(80))
     };
     let (harness, synthetic, session) = start_harness(None, waits, CONNECTOR_RULES).await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
     seed_account(
         &harness,
         &synthetic,
@@ -1996,7 +1966,6 @@ async fn second_synthetic_user_same_label_is_unreachable_from_scripts_and_routes
 -> anyhow::Result<()> {
     let (harness, synthetic, session) =
         start_harness(None, fast_waits(Duration::from_millis(80)), CONNECTOR_RULES).await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
 
     // Seed another synthetic user's account in the same provider project.
     let other_prov_id = ProviderAccountId::generate();
@@ -2166,20 +2135,21 @@ async fn second_synthetic_user_same_label_is_unreachable_from_scripts_and_routes
 }
 
 // =========================================================================
-// 15. Setup end to end with synthetic switch on: PUT adds 3 lines + 1 notice,
-//     DELETE removes them
+// 15. Hosted eligibility end to end with synthetic switch on: Ultrafast on
+//     adds 3 lines + 1 notice, Ultrafast off removes them, /setup returns 404
 // =========================================================================
 
 #[tokio::test]
-async fn setup_end_to_end_via_http_routes_toggles_run_lines_and_emits_notice() -> anyhow::Result<()>
-{
-    // Exercise the exact `default_provider_factory(true)` path used by `CLAW_CONNECTORS_SYNTHETIC=1`.
+async fn hosted_eligibility_end_to_end_toggles_run_lines_and_emits_notice() -> anyhow::Result<()> {
+    let billing = Billing::for_test(false);
+    let synthetic = Synthetic::with_interactive_fixture();
     let harness = DesktopHarness::start_configured(
         world_with_booking(None),
         false,
         DesktopOptions {
+            billing: Some(billing.clone()),
             connectors: Some((
-                default_provider_factory(true),
+                synthetic.hosted_factory(),
                 fast_waits(Duration::from_millis(80)),
                 CONNECTOR_RULES,
             )),
@@ -2188,6 +2158,23 @@ async fn setup_end_to_end_via_http_routes_toggles_run_lines_and_emits_notice() -
     )
     .await?;
     let session = harness.connect("Claude Code").await?;
+
+    // Personal-key setup routes no longer exist in proxy-only mode.
+    let put_setup = harness
+        .http
+        .put(api_url(&harness, "/api/v1/connectors/setup")?)
+        .header("origin", COCKPIT_ORIGIN)
+        .json(&json!({ "key": "cmp_ignored" }))
+        .send()
+        .await?;
+    assert_eq!(put_setup.status(), StatusCode::NOT_FOUND);
+    let del_setup = harness
+        .http
+        .delete(api_url(&harness, "/api/v1/connectors/setup")?)
+        .header("origin", COCKPIT_ORIGIN)
+        .send()
+        .await?;
+    assert_eq!(del_setup.status(), StatusCode::NOT_FOUND);
 
     // Open MCP SSE stream for live `notifications/tools/list_changed` notices.
     let mut sse = harness
@@ -2214,7 +2201,10 @@ async fn setup_end_to_end_via_http_routes_toggles_run_lines_and_emits_notice() -
         }
     }
 
-    // Before setup: 1 tool (`run`), all 3 Design §4 lines absent.
+    // Before Ultrafast entitlement: 1 tool (`run`), all 3 Design §4 lines absent.
+    let ov_before = route_get_overview(&harness).await?;
+    assert_eq!(ov_before.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_before.hosted, ConnectorsHostedState::NeedsPlan);
     let before = list_mcp_tools(&harness, &session).await?;
     assert_eq!(before.len(), 1);
     assert_eq!(before[0]["name"], "run");
@@ -2223,32 +2213,38 @@ async fn setup_end_to_end_via_http_routes_toggles_run_lines_and_emits_notice() -
         assert!(!before_desc.contains(line));
     }
 
-    // PUT /api/v1/connectors/setup with `synthetic` -> adds all 3 lines + 1 notice.
-    let saved = route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
-    assert_eq!(saved.setup, ConnectorsSetupState::Ready);
+    // Ultrafast entitlement activates -> adds all 3 lines + 1 notice.
+    billing.set_ultrafast_for_test(true).await;
+    harness.state.connectors.sync_with_plan().await;
+    let ov_on = route_get_overview(&harness).await?;
+    assert_eq!(ov_on.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ov_on.hosted, ConnectorsHostedState::On);
     assert_eq!(next_list_changed(&mut sse).await?, 1);
 
-    let after_save = list_mcp_tools(&harness, &session).await?;
-    assert_eq!(after_save.len(), 1);
-    assert_eq!(after_save[0]["name"], "run");
-    let save_desc = after_save[0]["description"].as_str().unwrap_or_default();
+    let after_on = list_mcp_tools(&harness, &session).await?;
+    assert_eq!(after_on.len(), 1);
+    assert_eq!(after_on[0]["name"], "run");
+    let on_desc = after_on[0]["description"].as_str().unwrap_or_default();
     for line in [DESIGN_LINE_SEARCH, DESIGN_LINE_CALL, DESIGN_LINE_CONNECT] {
         assert!(
-            save_desc.lines().any(|l| l == line),
-            "missing Design §4 line after PUT setup:\n{line}\nin:\n{save_desc}"
+            on_desc.lines().any(|l| l == line),
+            "missing Design §4 line after Ultrafast activation:\n{line}\nin:\n{on_desc}"
         );
     }
 
-    // DELETE /api/v1/connectors/setup -> removes all 3 lines + 1 notice.
-    let removed = route_delete_key(&harness).await?;
-    assert_eq!(removed.setup, ConnectorsSetupState::NotSetUp);
+    // Ultrafast entitlement ends -> removes all 3 lines + 1 notice.
+    billing.set_ultrafast_for_test(false).await;
+    harness.state.connectors.sync_with_plan().await;
+    let ov_off = route_get_overview(&harness).await?;
+    assert_eq!(ov_off.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_off.hosted, ConnectorsHostedState::NeedsPlan);
     assert_eq!(next_list_changed(&mut sse).await?, 1);
 
-    let after_delete = list_mcp_tools(&harness, &session).await?;
-    assert_eq!(after_delete.len(), 1);
-    let delete_desc = after_delete[0]["description"].as_str().unwrap_or_default();
+    let after_off = list_mcp_tools(&harness, &session).await?;
+    assert_eq!(after_off.len(), 1);
+    let off_desc = after_off[0]["description"].as_str().unwrap_or_default();
     for line in [DESIGN_LINE_SEARCH, DESIGN_LINE_CALL, DESIGN_LINE_CONNECT] {
-        assert!(!delete_desc.contains(line));
+        assert!(!off_desc.contains(line));
     }
 
     harness.shutdown().await;
@@ -2256,23 +2252,20 @@ async fn setup_end_to_end_via_http_routes_toggles_run_lines_and_emits_notice() -
 }
 
 // =========================================================================
-// 16. Plan drill end to end: Ultrafast rules with no feature -> script gets
-//     UNSUPPORTED naming plan, route gets 403 not_entitled, accounts untouched,
-//     disconnect still works
+// 16. Proxy-only plan drill end to end: plan loss closes scripts and routes
+//     with zero provider traffic, preserves accounts, and recovers on return
 // =========================================================================
 
 #[tokio::test]
-async fn plan_drill_end_to_end_blocks_script_and_route_preserves_accounts_and_allows_disconnect()
+async fn plan_drill_end_to_end_blocks_script_and_routes_on_plan_loss_and_recovers_on_return()
 -> anyhow::Result<()> {
-    // Subcase A: `use_connectors: Tier::Ultrafast` with Billing::default() (no Ultrafast feature).
-    let rules_all = PlanRules {
-        use_connectors: Tier::Ultrafast,
-        extra_accounts: Tier::Free,
-        changes: Tier::Free,
-    };
-    let (harness, synthetic, session) =
-        start_harness(None, fast_waits(Duration::from_millis(80)), rules_all).await?;
-    route_save_key(&harness, SYNTHETIC_DEFAULT_KEY).await?;
+    let (harness, synthetic, billing, session) = start_harness_with_billing(
+        None,
+        fast_waits(Duration::from_millis(80)),
+        CONNECTOR_RULES,
+        true,
+    )
+    .await?;
     let (personal_id, _) = seed_account(
         &harness,
         &synthetic,
@@ -2292,8 +2285,12 @@ async fn plan_drill_end_to_end_blocks_script_and_route_preserves_accounts_and_al
     )
     .await?;
 
-    // Script receives UNSUPPORTED naming Ultrafast on search, call, and connectAccount.
+    // End Ultrafast entitlement while both accounts exist locally.
+    billing.set_ultrafast_for_test(false).await;
+    harness.state.connectors.sync_with_plan().await;
     synthetic.clear_requests();
+
+    // Script receives UNSUPPORTED (`not_sent`) on search, call, and connectAccount with 0 requests.
     let script_res = harness
         .run(
             &session,
@@ -2325,38 +2322,69 @@ async fn plan_drill_end_to_end_blocks_script_and_route_preserves_accounts_and_al
         assert_eq!(item["ok"], false, "{item}");
         assert_eq!(item["code"], "unsupported", "{item}");
         assert_eq!(item["delivery"], "not_sent", "{item}");
-        assert!(
-            item["message"]
-                .as_str()
-                .is_some_and(|m| m.to_ascii_lowercase().contains("ultrafast")),
-            "error must name Ultrafast plan: {item}"
-        );
     }
-    assert_eq!(calendar_create_runs(&synthetic).len(), 0);
+    assert!(synthetic.requests().is_empty());
 
-    // Cockpit route gets 403 `not_entitled`, overview renders `plan_required`, accounts untouched.
+    // Overview reports `not_set_up` + `needs_plan` (and omits `keySource`).
+    let ov_down = route_get_overview(&harness).await?;
+    assert_eq!(ov_down.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_down.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(serde_json::to_value(&ov_down)?.get("keySource").is_none());
+
+    // Cockpit connect, reconnect, and disconnect all fail closed with 503 `not_set_up` and 0 calls.
     let (req_status, req_body) = route_create_request(
         &harness,
         json!({ "connector": "slack", "label": "work", "access": "read_and_change", "tabId": COCKPIT_TAB }),
     )
     .await?;
-    assert_eq!(req_status, StatusCode::FORBIDDEN, "{req_body}");
-    assert_eq!(req_body["code"], "not_entitled", "{req_body}");
+    assert_eq!(req_status, StatusCode::SERVICE_UNAVAILABLE, "{req_body}");
+    assert_eq!(req_body["code"], "not_set_up", "{req_body}");
 
-    let ov = route_get_overview(&harness).await?;
-    for c in &ov.connectors {
-        assert_eq!(c.add_account, ConnectorAddAccountPolicy::PlanRequired);
-    }
-    let labels: Vec<&str> = ov
+    let (reconn_status, reconn_body) = route_create_request(
+        &harness,
+        json!({ "accountId": work_id.as_str(), "access": "read_and_change", "tabId": COCKPIT_TAB }),
+    )
+    .await?;
+    assert_eq!(
+        reconn_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{reconn_body}"
+    );
+    assert_eq!(reconn_body["code"], "not_set_up", "{reconn_body}");
+
+    let (disc_status, disc_body) = route_disconnect(&harness, work_id.as_str()).await?;
+    assert_eq!(disc_status, StatusCode::SERVICE_UNAVAILABLE, "{disc_body}");
+    assert_eq!(disc_body["code"], "not_set_up", "{disc_body}");
+    assert!(
+        synthetic.requests().is_empty(),
+        "plan loss must emit zero provider calls"
+    );
+
+    // Local SQLite rows stay untouched while the plan is off; once Ultrafast returns, both
+    // accounts recover and disconnect succeeds cleanly.
+    billing.set_ultrafast_for_test(true).await;
+    harness.state.connectors.sync_with_plan().await;
+
+    let ov_back = route_get_overview(&harness).await?;
+    assert_eq!(ov_back.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ov_back.hosted, ConnectorsHostedState::On);
+    let labels: Vec<&str> = ov_back
         .connectors
         .iter()
         .flat_map(|c| c.accounts.iter().map(|a| a.label.as_str()))
         .collect();
     assert!(labels.contains(&"personal") && labels.contains(&"work"));
 
-    // Disconnect is NEVER plan-gated and still works cleanly.
-    let (disc_status, disc_body) = route_disconnect(&harness, work_id.as_str()).await?;
-    assert_eq!(disc_status, StatusCode::OK, "{disc_body}");
+    let read_ok = harness
+        .run(
+            &session,
+            r#"return await neo.callConnector({ action: 'GMAIL_FETCH_EMAILS', account: 'personal', input: {} });"#,
+        )
+        .await?;
+    assert_eq!(returned_value(&read_ok)["status"], "done");
+
+    let (disc_ok_status, disc_ok_body) = route_disconnect(&harness, work_id.as_str()).await?;
+    assert_eq!(disc_ok_status, StatusCode::OK, "{disc_ok_body}");
     let ov_after = route_get_overview(&harness).await?;
     assert!(
         ov_after
@@ -2364,7 +2392,7 @@ async fn plan_drill_end_to_end_blocks_script_and_route_preserves_accounts_and_al
             .iter()
             .flat_map(|c| &c.accounts)
             .all(|a| a.id != work_id.as_str()),
-        "work must be disconnected even under Ultrafast plan gate"
+        "work must be disconnected once Ultrafast returns"
     );
     assert!(
         ov_after
@@ -2375,130 +2403,5 @@ async fn plan_drill_end_to_end_blocks_script_and_route_preserves_accounts_and_al
         "personal account must remain untouched"
     );
     harness.shutdown().await;
-
-    // Subcase B: `changes: Tier::Ultrafast` refuses changes while reads and disconnect still work.
-    let rules_changes = PlanRules {
-        use_connectors: Tier::Free,
-        extra_accounts: Tier::Free,
-        changes: Tier::Ultrafast,
-    };
-    let (harness_b, synthetic_b, session_b) =
-        start_harness(None, fast_waits(Duration::from_millis(80)), rules_changes).await?;
-    route_save_key(&harness_b, SYNTHETIC_DEFAULT_KEY).await?;
-    seed_account(
-        &harness_b,
-        &synthetic_b,
-        "gmail",
-        "personal",
-        "personal@example.test",
-        Access::Read,
-    )
-    .await?;
-    let (work_b_id, _) = seed_account(
-        &harness_b,
-        &synthetic_b,
-        "googlecalendar",
-        "work",
-        "work@example.test",
-        Access::ReadAndChange,
-    )
-    .await?;
-
-    let read_ok = harness_b
-        .run(
-            &session_b,
-            r#"return await neo.callConnector({ action: 'GMAIL_FETCH_EMAILS', account: 'personal', input: {} });"#,
-        )
-        .await?;
-    assert_eq!(returned_value(&read_ok)["status"], "done");
-
-    let change_blocked = harness_b
-        .run(
-            &session_b,
-            &format!(
-                r#"
-                try {{
-                  await neo.callConnector({{
-                    action: 'GOOGLECALENDAR_CREATE_EVENT',
-                    account: 'work',
-                    input: {{ summary: 'Blocked', start_datetime: '{SHOWTIME}' }}
-                  }});
-                  return {{ ok: true }};
-                }} catch (e) {{
-                  return {{ ok: false, code: e.code, delivery: e.delivery, message: e.message }};
-                }}
-                "#
-            ),
-        )
-        .await?;
-    let blocked_val = returned_value(&change_blocked);
-    assert_eq!(blocked_val["code"], "unsupported", "{blocked_val}");
-    assert_eq!(blocked_val["delivery"], "not_sent", "{blocked_val}");
-    assert!(
-        blocked_val["message"]
-            .as_str()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("ultrafast")),
-        "{blocked_val}"
-    );
-    assert_eq!(calendar_create_runs(&synthetic_b).len(), 0);
-    let (disc_b_status, _) = route_disconnect(&harness_b, work_b_id.as_str()).await?;
-    assert_eq!(disc_b_status, StatusCode::OK);
-    harness_b.shutdown().await;
-
-    // Subcase C: `extra_accounts: Tier::Ultrafast` refuses adding a 2nd account on a connector
-    // via both route (403 not_entitled) and script (UNSUPPORTED naming Ultrafast), while leaving
-    // existing accounts untouched and allowing disconnect.
-    let rules_extra = PlanRules {
-        use_connectors: Tier::Free,
-        extra_accounts: Tier::Ultrafast,
-        changes: Tier::Free,
-    };
-    let (harness_c, synthetic_c, session_c) =
-        start_harness(None, fast_waits(Duration::from_millis(80)), rules_extra).await?;
-    route_save_key(&harness_c, SYNTHETIC_DEFAULT_KEY).await?;
-    let (personal_c_id, _) = seed_account(
-        &harness_c,
-        &synthetic_c,
-        "gmail",
-        "personal",
-        "personal@example.test",
-        Access::Read,
-    )
-    .await?;
-
-    let (extra_status, extra_body) = route_create_request(
-        &harness_c,
-        json!({ "connector": "gmail", "label": "work", "access": "read", "tabId": COCKPIT_TAB }),
-    )
-    .await?;
-    assert_eq!(extra_status, StatusCode::FORBIDDEN, "{extra_body}");
-    assert_eq!(extra_body["code"], "not_entitled", "{extra_body}");
-
-    let extra_script = harness_c
-        .run(
-            &session_c,
-            r#"
-            try {
-              await neo.connectAccount({ connector: 'gmail', label: 'work', reason: 'Second mail' });
-              return { ok: true };
-            } catch (e) {
-              return { ok: false, code: e.code, delivery: e.delivery, message: e.message };
-            }
-            "#,
-        )
-        .await?;
-    let extra_val = returned_value(&extra_script);
-    assert_eq!(extra_val["code"], "unsupported", "{extra_val}");
-    assert_eq!(extra_val["delivery"], "not_sent", "{extra_val}");
-    assert!(
-        extra_val["message"]
-            .as_str()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("ultrafast")),
-        "{extra_val}"
-    );
-    let (disc_c_status, _) = route_disconnect(&harness_c, personal_c_id.as_str()).await?;
-    assert_eq!(disc_c_status, StatusCode::OK);
-    harness_c.shutdown().await;
-
     Ok(())
 }

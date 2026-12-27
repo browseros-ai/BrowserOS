@@ -74,6 +74,14 @@ tabs across calls, create a task with `neo.createTask`, return its id, and
 select it with `neo.task` on the next call. The runner enumerates the private
 profile to close tabs, including those left behind by a failed script.
 
+### Test something that needs the plan
+
+The production executable trusts no licence a test can sign, so a case can only
+see it without the plan. Start the private server with `startPursueServer`
+instead: it begins on a signed test plan, and `/api/v1/plan/key` routes end and
+restart it. Its worker is the loopback port you pass. `connector-relay.ts`
+answers connector calls there.
+
 ### Add a replacement for a retired tool
 
 Update the action in `resources/skills/browserclaw/run-coverage.json` when its

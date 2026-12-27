@@ -1,13 +1,14 @@
-//! Deep `connectors` service module: search, call, account selection, three-class action
-//! classification, 24-hour duplicate change guard, plan gating, and private key custody.
+//! Deep `connectors` service module: proxy-only hosted relay wiring, search, call, account
+//! selection, three-class action classification, 24-hour duplicate change guard, and plan gating.
 //!
 //! All provider details, wire shapes, session pins, and storage tables sit behind the
 //! [`Connectors`] struct. Callers (the `run` host and cockpit HTTP routes) see only local
 //! labels, local [`AccountId`]s, sanitized [`Inert`] replies, and structured outcomes.
+//! Connectors always route through the hosted decisions-worker relay when `claw.ultrafast` is
+//! active; no personal or environment API keys are accepted, read, or deleted.
 
 pub mod files;
 pub mod inert;
-mod key_store;
 pub mod plan;
 pub mod provider;
 mod requests;
@@ -20,14 +21,13 @@ pub use files::MAX_FILE_BYTES;
 pub use inert::Inert;
 pub use plan::{PlanAsk, PlanRefusal, PlanRules, RULES, Tier};
 pub use provider::{
-    ActionSpec, BuiltProvider, ConnectorInfo, Link, Provider, ProviderAccount,
-    ProviderAccountStatus, ProviderError, ProviderFactory, SYNTHETIC_DEFAULT_KEY, SYNTHETIC_ENV,
+    ActionSpec, BuiltProvider, ConnectorInfo, HostedProviderFactory, Link, Provider,
+    ProviderAccount, ProviderAccountStatus, ProviderError,
     composio::{
-        COMPOSIO_API_BASE, COMPOSIO_CONSENT_HOST, COMPOSIO_FILE_HOST,
-        COMPOSIO_MAX_ACCOUNTS_PER_TOOLKIT, COMPOSIO_PROVIDER_NAME, Composio, ComposioConfig,
-        composio_factory,
+        COMPOSIO_CONSENT_HOST, COMPOSIO_FILE_HOST, COMPOSIO_MAX_ACCOUNTS_PER_TOOLKIT,
+        COMPOSIO_PROVIDER_NAME, Composio, ComposioConfig, composio_hosted_factory,
     },
-    default_provider_factory, default_provider_factory_from_env,
+    default_hosted_provider_factory,
 };
 pub use tabs::{
     CONNECTORS_PAGE_URL, EngineTabs, FakePersonTabs, FakeTabOp, PersonTabs, Place, TabError,
@@ -35,7 +35,7 @@ pub use tabs::{
 pub use types::{
     Access, AccountId, AccountStatus, AccountSummary, AccountView, ActionClass, ActionEffect,
     ActionHints, ActionSummary, Call, CallAuditSnapshot, CallAuditTracker, Called, Catalog,
-    Confirm, ConnectAsk, ConnectState, ConnectorError, Found, KeySource, NeedsAccountReason,
+    Confirm, ConnectAsk, ConnectState, ConnectorError, Found, HostedState, NeedsAccountReason,
     Overview, ProviderAccountId, Refusal, RejectKind, RequestId, RequestView, Search, SendRefused,
     SetupStatus,
 };
@@ -49,7 +49,7 @@ use crate::{
             WriteRow,
         },
     },
-    services::billing::{Billing, Secret, ULTRAFAST_FEATURE},
+    services::billing::{Billing, ULTRAFAST_FEATURE},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use claw_api::models::{
@@ -57,10 +57,9 @@ use claw_api::models::{
     ConnectorAccountStatus as WireConnectorAccountStatus,
     ConnectorAddAccountPolicy as WireAddAccountPolicy, ConnectorApp as WireConnectorApp,
     ConnectorConnectPolicy as WireConnectPolicy, ConnectorsCatalog,
-    ConnectorsKeySource as WireKeySource, ConnectorsOverview,
+    ConnectorsHostedState as WireHostedState, ConnectorsOverview,
     ConnectorsSetupState as WireSetupState,
 };
-use key_store::KeyStore;
 use requests::{OpenRequest, RequestRegistry};
 use serde_json::Value;
 use std::{
@@ -78,10 +77,6 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
-
-/// Environment variable that overrides the saved key in `connectors.json`.
-pub const KEY_ENV: &str = "CLAW_CONNECTORS_KEY";
 
 /// Maximum active accounts allowed per connector on this computer (design 8 & 9).
 pub const ACCOUNT_LIMIT: usize = 5;
@@ -175,29 +170,19 @@ pub type ReadDirsFn = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 /// Dependencies required to construct [`Connectors`].
 pub struct Deps {
     pub db: Database,
-    pub data_dir: PathBuf,
     pub tabs: Arc<dyn PersonTabs>,
     pub billing: Billing,
     pub rules: PlanRules,
     pub waits: Waits,
-    pub provider_factory: ProviderFactory,
+    /// Optional hosted relay factory built from the decisions worker URL (`None` when this
+    /// build has no decisions worker).
+    pub hosted_provider_factory: Option<HostedProviderFactory>,
     pub cancel: CancellationToken,
-    /// Optional environment-variable key override (`CLAW_CONNECTORS_KEY`).
-    pub env_key: Option<Secret>,
     /// Live host `files.readDirs` supplier (first entry is the Downloads folder for `FILE_READS`).
     pub read_dirs: ReadDirsFn,
 }
 
 impl Deps {
-    /// Reads `CLAW_CONNECTORS_KEY` from the process environment (trimmed, non-empty).
-    #[must_use]
-    pub fn env_key_from_process() -> Option<Secret> {
-        std::env::var(KEY_ENV)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(Secret::new)
-    }
-
     /// Builds a [`ReadDirsFn`] pinned to a fixed list of directories.
     #[must_use]
     pub fn static_read_dirs(dirs: Vec<PathBuf>) -> ReadDirsFn {
@@ -208,10 +193,8 @@ impl Deps {
 impl fmt::Debug for Deps {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Deps")
-            .field("data_dir", &self.data_dir)
             .field("rules", &self.rules)
             .field("waits", &self.waits)
-            .field("env_key", &self.env_key)
             .finish_non_exhaustive()
     }
 }
@@ -288,15 +271,61 @@ enum CatalogFailureScope {
 
 enum FullCatalogFetch {
     Fetched(Vec<ConnectorInfo>),
-    KeyRejected,
     Unreachable,
 }
 
+/// Whether this build offers hosted connectors and whether this computer's plan unlocks them.
+///
+/// Separate from [`PlanRules`]: `PlanRules` governs actions inside connectors, while this
+/// controls whether the hosted decisions-worker relay is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostedEligibility {
+    /// This build has no decisions worker or no billing.
+    Off,
+    /// This build offers hosted connectors, and this computer's plan lacks `claw.ultrafast`.
+    NeedsPlan,
+    /// This build offers hosted connectors and this computer's plan includes `claw.ultrafast`.
+    Entitled,
+}
+
+/// Single entitlement check for hosted connectors.
+#[must_use]
+pub(crate) const fn hosted_eligibility(
+    has_decisions_worker: bool,
+    billing_available: bool,
+    has_ultrafast: bool,
+) -> HostedEligibility {
+    if !has_decisions_worker || !billing_available {
+        return HostedEligibility::Off;
+    }
+    if has_ultrafast {
+        HostedEligibility::Entitled
+    } else {
+        HostedEligibility::NeedsPlan
+    }
+}
+
+fn build_hosted_state(
+    hosted_provider_factory: Option<&HostedProviderFactory>,
+    billing: &Billing,
+    eligibility: HostedEligibility,
+) -> (Option<BuiltProvider>, HostedState, SetupStatus) {
+    if eligibility == HostedEligibility::Entitled
+        && let Some(built) = hosted_provider_factory.and_then(|factory| factory(billing))
+    {
+        return (Some(built), HostedState::On, SetupStatus::Ready);
+    }
+    let hosted = match eligibility {
+        HostedEligibility::NeedsPlan => HostedState::NeedsPlan,
+        HostedEligibility::Off | HostedEligibility::Entitled => HostedState::Off,
+    };
+    (None, hosted, SetupStatus::NotSetUp)
+}
+
 struct RuntimeState {
-    provider_user_id: String,
     provider: Option<BuiltProvider>,
     setup: SetupStatus,
-    key_source: KeySource,
+    hosted: HostedState,
     account_list_cache: Option<(Vec<ProviderAccount>, Instant)>,
     accounts_unreachable_at: Option<Instant>,
     catalog_cache: Option<(Vec<ConnectorInfo>, Instant)>,
@@ -320,18 +349,28 @@ impl RuntimeState {
         self.accounts_unreachable_at.is_some()
     }
 
+    fn clear_provider_caches(&mut self) {
+        self.account_list_cache = None;
+        self.catalog_cache = None;
+        // Not only the fresh list: the last ready one is what an outage serves, and it must
+        // never outlive an eligibility transition.
+        self.last_ready_catalog = None;
+        self.catalog_by_id.clear();
+        self.accounts_unreachable_at = None;
+        self.catalog_health = CatalogHealth::Healthy;
+        self.action_cache.clear();
+    }
+
     fn catalog_setup(&self) -> SetupStatus {
         match self.setup {
-            SetupStatus::NotSetUp | SetupStatus::KeyRejected | SetupStatus::Unreachable => {
-                self.setup
-            }
+            SetupStatus::NotSetUp | SetupStatus::Unreachable => self.setup,
             SetupStatus::Ready if self.catalog_health.is_failed() => SetupStatus::Unreachable,
             SetupStatus::Ready => SetupStatus::Ready,
         }
     }
 
     fn sync_overview_reachability(&mut self) {
-        if self.setup == SetupStatus::KeyRejected || self.setup == SetupStatus::NotSetUp {
+        if self.setup == SetupStatus::NotSetUp {
             return;
         }
         if self.accounts_failed() || self.catalog_health.blocks_overview() {
@@ -351,13 +390,11 @@ type PendingDropSettles = Arc<StdMutex<HashMap<String, Vec<watch::Receiver<bool>
 
 struct Inner {
     db: ConnectorsDb,
-    key_store: KeyStore,
     tabs: Arc<dyn PersonTabs>,
     billing: Billing,
     rules: PlanRules,
     waits: Waits,
-    provider_factory: ProviderFactory,
-    env_key: Option<Secret>,
+    hosted_provider_factory: Option<HostedProviderFactory>,
     read_dirs: ReadDirsFn,
     state: Mutex<RuntimeState>,
     requests: Mutex<RequestRegistry>,
@@ -373,7 +410,7 @@ struct Inner {
     /// Monotonically bumped whenever a connect request opens, changes, or ends, ticking
     /// `/api/v1/help/events` without requiring polling.
     request_changes_tx: watch::Sender<u64>,
-    /// True while a connect request is open so key mutations refuse cleanly.
+    /// True while a connect request is open.
     request_open: AtomicBool,
     /// True while the background `removing`-row retry task is running.
     remove_retry_running: AtomicBool,
@@ -407,37 +444,26 @@ impl fmt::Debug for Connectors {
 }
 
 impl Connectors {
-    /// Creates the service, loading any saved credentials from `<data_dir>/connectors.json`,
-    /// applying any `CLAW_CONNECTORS_KEY` override, and starting the 24-hour ledger purge timer.
+    /// Creates the proxy-only service, evaluating initial hosted eligibility from `Billing`
+    /// without reading any personal key file or environment key, and starting the 24-hour ledger
+    /// purge timer and live billing plan watcher.
     #[must_use]
     pub fn new(deps: Deps) -> Self {
         let db = ConnectorsDb::new(deps.db);
-        let key_store = KeyStore::new(deps.data_dir);
-        let stored = key_store.load_sync();
-        let env_key = deps
-            .env_key
-            .filter(|secret| !secret.expose().trim().is_empty());
 
-        let (provider_user_id, saved_key) = match stored {
-            Some(creds) => (creds.provider_user_id, creds.api_key),
-            None => (format!("usr_{}", Uuid::new_v4().simple()), None),
-        };
-
-        let (active_key, key_source) = if let Some(ref key) = env_key {
-            (Some(key), KeySource::Environment)
-        } else if let Some(ref key) = saved_key {
-            (Some(key), KeySource::Page)
-        } else {
-            (None, KeySource::None)
-        };
-
-        let (provider, setup, configured) = match active_key {
-            Some(key) => match (deps.provider_factory)(key, &provider_user_id) {
-                Some(built) => (Some(built), SetupStatus::Ready, true),
-                None => (None, SetupStatus::NotSetUp, false),
-            },
-            None => (None, SetupStatus::NotSetUp, false),
-        };
+        // Subscribe before reading initial billing state so concurrent activation cannot be missed.
+        let billing_plan_rx = deps.billing.subscribe_plan();
+        let eligibility = hosted_eligibility(
+            deps.hosted_provider_factory.is_some(),
+            deps.billing.is_available_now(),
+            deps.billing.has_feature_now(ULTRAFAST_FEATURE),
+        );
+        let (provider, hosted, setup) = build_hosted_state(
+            deps.hosted_provider_factory.as_ref(),
+            &deps.billing,
+            eligibility,
+        );
+        let configured = provider.is_some();
 
         let (configured_tx, _) = watch::channel(configured);
         let (request_changes_tx, _) = watch::channel(0u64);
@@ -445,19 +471,16 @@ impl Connectors {
 
         let inner = Arc::new(Inner {
             db: db.clone(),
-            key_store,
             tabs: deps.tabs,
             billing: deps.billing,
             rules: deps.rules,
             waits: deps.waits.clone(),
-            provider_factory: deps.provider_factory,
-            env_key,
+            hosted_provider_factory: deps.hosted_provider_factory,
             read_dirs: deps.read_dirs,
             state: Mutex::new(RuntimeState {
-                provider_user_id,
                 provider,
                 setup,
-                key_source,
+                hosted,
                 account_list_cache: None,
                 accounts_unreachable_at: None,
                 catalog_cache: None,
@@ -478,15 +501,15 @@ impl Connectors {
             purge_cancel: purge_cancel.clone(),
         });
 
-        // Start the background 24-hour ledger purge timer when running inside Tokio.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let retention_ms = duration_to_ms(deps.waits.ledger_retention);
             let stale_ms = duration_to_ms(deps.waits.sending_stale);
             let interval = deps.waits.ledger_purge_interval;
+            let purge_token = purge_cancel.clone();
             handle.spawn(async move {
                 loop {
                     tokio::select! {
-                        () = purge_cancel.cancelled() => break,
+                        () = purge_token.cancelled() => break,
                         () = tokio::time::sleep(interval) => {
                             let now = now_epoch_ms();
                             let cutoff = now.saturating_sub(retention_ms);
@@ -498,19 +521,47 @@ impl Connectors {
                     }
                 }
             });
+
+            // Hold only a `Weak<Inner>` and share `purge_cancel` so dropping the last `Connectors`
+            // handle triggers `Inner::drop` and stops both background tasks cleanly instead of
+            // keeping `Inner` alive behind a strong reference cycle.
+            if let Some(mut plan_rx) = billing_plan_rx {
+                let watcher_cancel = purge_cancel;
+                let weak = Arc::downgrade(&inner);
+                handle.spawn(async move {
+                    if let Some(strong) = weak.upgrade() {
+                        Connectors { inner: strong }.sync_with_plan().await;
+                    }
+                    loop {
+                        tokio::select! {
+                            () = watcher_cancel.cancelled() => break,
+                            changed = plan_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                let Some(strong) = weak.upgrade() else {
+                                    break;
+                                };
+                                Connectors { inner: strong }.sync_with_plan().await;
+                            }
+                        }
+                    }
+                });
+            }
         }
 
         Self { inner }
     }
 
-    /// True while a provider key is active and an adapter was constructed for it.
+    /// True while the hosted relay adapter is active for this computer.
     #[must_use]
     pub fn configured(&self) -> bool {
         *self.inner.configured_tx.borrow()
     }
 
-    /// Watch channel that flips whenever a key is saved or removed, driving `Gate::Connectors`
-    /// tool-list re-emission in the MCP server.
+    /// Watch channel publishing only configured/unconfigured transitions when hosted plan
+    /// entitlement turns the active relay provider on or off, driving `Gate::Connectors` tool-list
+    /// re-emission in the MCP server.
     #[must_use]
     pub fn watch_configured(&self) -> watch::Receiver<bool> {
         self.inner.configured_tx.subscribe()
@@ -553,19 +604,81 @@ impl Connectors {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
-    /// Current setup status (`Ready`, `NotSetUp`, `KeyRejected`, or `Unreachable`).
+    async fn current_hosted_eligibility(&self) -> HostedEligibility {
+        let plan = self.inner.billing.plan().await;
+        let has_ultrafast = plan
+            .features
+            .iter()
+            .any(|feature| feature == ULTRAFAST_FEATURE);
+        hosted_eligibility(
+            self.inner.hosted_provider_factory.is_some(),
+            plan.available,
+            has_ultrafast,
+        )
+    }
+
+    fn publish_configured(&self, is_configured: bool) {
+        let _ = self.inner.configured_tx.send_if_modified(|current| {
+            if *current != is_configured {
+                *current = is_configured;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn reconcile_provider_locked(
+        &self,
+        state: &mut RuntimeState,
+        eligibility: HostedEligibility,
+    ) -> bool {
+        if eligibility == HostedEligibility::Entitled && state.provider.is_some() {
+            state.hosted = HostedState::On;
+            self.publish_configured(true);
+            return false;
+        }
+
+        let had_provider = state.provider.is_some();
+        let (rebuilt, hosted, setup) = build_hosted_state(
+            self.inner.hosted_provider_factory.as_ref(),
+            &self.inner.billing,
+            eligibility,
+        );
+        let is_configured = rebuilt.is_some();
+        if had_provider != is_configured {
+            state.clear_provider_caches();
+        }
+        state.provider = rebuilt;
+        state.hosted = hosted;
+        state.setup = setup;
+        self.publish_configured(is_configured);
+        had_provider && !is_configured
+    }
+
+    /// Re-decides the active provider against the current billing plan, keeping `configured()`
+    /// and `watch_configured()` in sync when a plan starts, ends, or returns without restart.
+    pub async fn sync_with_plan(&self) {
+        let dropped_provider = {
+            let mut state = self.inner.state.lock().await;
+            let eligibility = self.current_hosted_eligibility().await;
+            self.reconcile_provider_locked(&mut state, eligibility)
+        };
+        if dropped_provider {
+            self.fail_open_request_on_provider_loss().await;
+        }
+    }
+
+    /// Current setup status (`Ready`, `NotSetUp`, or `Unreachable`).
     pub async fn setup_status(&self) -> SetupStatus {
+        self.sync_with_plan().await;
         self.inner.state.lock().await.setup
     }
 
-    /// Where the active key came from (`Page`, `Environment`, or `None`).
-    pub async fn key_source(&self) -> KeySource {
-        self.inner.state.lock().await.key_source
-    }
-
-    /// Returns this computer's persistent provider user id (never exposed to scripts).
-    pub async fn provider_user_id(&self) -> String {
-        self.inner.state.lock().await.provider_user_id.clone()
+    /// Current hosted availability state (`On`, `NeedsPlan`, or `Off`).
+    pub async fn hosted_state(&self) -> HostedState {
+        self.sync_with_plan().await;
+        self.inner.state.lock().await.hosted
     }
 
     /// Evaluates a plan ask against [`PlanRules`] via `Billing::has_feature(ULTRAFAST_FEATURE)`,
@@ -577,180 +690,12 @@ impl Connectors {
         })
     }
 
-    /// Verifies `key` with one project-level `accounts()` request and persists it to
-    /// `connectors.json` (mode 0600) beside the random provider user id (design 7.6).
-    ///
-    /// A rejected key or unreachable provider keeps nothing. If local active accounts exist
-    /// and the new key's account list contains none of them, reports
-    /// [`Refusal::DifferentProject`] with the account count and keeps nothing unless
-    /// `replace_project` is true.
-    pub async fn set_key(
-        &self,
-        key: Secret,
-        replace_project: bool,
-    ) -> Result<Overview, ConnectorError> {
-        self.reap_expired_request_if_due().await;
-        if self.inner.request_open.load(Ordering::Acquire) {
-            return Err(ConnectorError::refused(
-                Refusal::RequestOpen,
-                "Finish or cancel the open connect request before changing the key.",
-            ));
-        }
-        if key.expose().trim().is_empty() {
-            return Err(ConnectorError::refused(
-                Refusal::KeyRejected,
-                "Paste a valid provider key.",
-            ));
-        }
-
-        let provider_user_id = self.inner.state.lock().await.provider_user_id.clone();
-        let Some(candidate) = (self.inner.provider_factory)(&key, &provider_user_id) else {
-            return Err(ConnectorError::refused(
-                Refusal::ProviderUnreachable,
-                "No connector provider is available for this build.",
-            ));
-        };
-
-        let fresh_accounts = match candidate.provider.accounts().await {
-            Ok(list) => list,
-            Err(ProviderError::Unauthorized) => {
-                return Err(ConnectorError::refused(
-                    Refusal::KeyRejected,
-                    "The provider rejected this key.",
-                ));
-            }
-            Err(_) => {
-                return Err(ConnectorError::refused(
-                    Refusal::ProviderUnreachable,
-                    "Could not reach the provider to check this key.",
-                ));
-            }
-        };
-
-        // Check whether this working key belongs to a different project while accounts exist.
-        let active_rows = self
-            .inner
-            .db
-            .list_active_accounts()
-            .await
-            .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
-        if !active_rows.is_empty() && !replace_project {
-            let matches_any = active_rows.iter().any(|row| {
-                fresh_accounts
-                    .iter()
-                    .any(|acc| acc.id.as_str() == row.provider_account_id)
-            });
-            if !matches_any {
-                return Err(ConnectorError::refused(
-                    Refusal::DifferentProject {
-                        account_count: active_rows.len(),
-                    },
-                    format!(
-                        "This key belongs to a different project; {} connected account(s) would become expired.",
-                        active_rows.len()
-                    ),
-                ));
-            }
-        }
-
-        // Persist privately (mode 0600) and switch the active adapter.
-        self.inner
-            .key_store
-            .save(&provider_user_id, Some(&key))
-            .await
-            .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
-
-        {
-            let mut state = self.inner.state.lock().await;
-            state.catalog_cache = None;
-            state.last_ready_catalog = None;
-            state.catalog_by_id.clear();
-            state.accounts_unreachable_at = None;
-            state.catalog_health = CatalogHealth::Healthy;
-            state.action_cache.clear();
-            if let Some(ref env_key) = self.inner.env_key {
-                // `CLAW_CONNECTORS_KEY` overrides the saved file while still persisting the file key.
-                let rebuilt = (self.inner.provider_factory)(env_key, &state.provider_user_id);
-                let is_configured = rebuilt.is_some();
-                state.provider = rebuilt;
-                state.key_source = KeySource::Environment;
-                state.setup = if is_configured {
-                    SetupStatus::Ready
-                } else {
-                    SetupStatus::NotSetUp
-                };
-                state.account_list_cache = None;
-                let _ = self.inner.configured_tx.send_replace(is_configured);
-            } else {
-                state.provider = Some(candidate);
-                state.setup = SetupStatus::Ready;
-                state.key_source = KeySource::Page;
-                state.account_list_cache = Some((fresh_accounts, Instant::now()));
-                let _ = self.inner.configured_tx.send_replace(true);
-            }
-        }
-
-        self.overview(None).await
-    }
-
-    /// Removes the saved key from `connectors.json` while keeping the random provider user id.
-    /// Reverts `configured()` to false unless `CLAW_CONNECTORS_KEY` overrides the file.
-    pub async fn forget_key(&self) -> Result<Overview, ConnectorError> {
-        self.reap_expired_request_if_due().await;
-        if self.inner.request_open.load(Ordering::Acquire) {
-            return Err(ConnectorError::refused(
-                Refusal::RequestOpen,
-                "Finish or cancel the open connect request before removing the key.",
-            ));
-        }
-
-        let provider_user_id = self.inner.state.lock().await.provider_user_id.clone();
-        if self.inner.key_store.file_path().exists() {
-            self.inner
-                .key_store
-                .save(&provider_user_id, None)
-                .await
-                .map_err(|err| ConnectorError::refused(Refusal::PrepareFailed, err.to_string()))?;
-        }
-
-        {
-            let mut state = self.inner.state.lock().await;
-            state.account_list_cache = None;
-            state.catalog_cache = None;
-            state.last_ready_catalog = None;
-            state.catalog_by_id.clear();
-            state.accounts_unreachable_at = None;
-            state.catalog_health = CatalogHealth::Healthy;
-            state.action_cache.clear();
-
-            if let Some(ref env_key) = self.inner.env_key {
-                let rebuilt = (self.inner.provider_factory)(env_key, &state.provider_user_id);
-                let is_configured = rebuilt.is_some();
-                state.provider = rebuilt;
-                state.key_source = KeySource::Environment;
-                state.setup = if is_configured {
-                    SetupStatus::Ready
-                } else {
-                    SetupStatus::NotSetUp
-                };
-                let _ = self.inner.configured_tx.send_replace(is_configured);
-            } else {
-                state.provider = None;
-                state.key_source = KeySource::None;
-                state.setup = SetupStatus::NotSetUp;
-                let _ = self.inner.configured_tx.send_replace(false);
-            }
-        }
-
-        self.overview(None).await
-    }
-
     /// Searches actions (when `ask.query` is non-empty) and always returns this person's full
     /// active account list (design 4).
     ///
     /// Listing accounts (`query` omitted/empty) is never plan-gated (design 7.7).
     pub async fn search(&self, ask: Search) -> Result<Found, ConnectorError> {
-        // Refuse without touching the database when no key is saved.
+        // Refuse without touching the database when hosted connectors are not active.
         let provider = self.active_provider().await?;
 
         let query = ask
@@ -1138,22 +1083,29 @@ impl Connectors {
     /// or after an earlier catalog failure once cooldown elapses, and manual retries force one
     /// provider read.
     pub async fn catalog_with_freshness(&self, freshness: OverviewFreshness) -> Catalog {
-        let has_ultrafast = self.inner.billing.has_feature(ULTRAFAST_FEATURE).await;
-        let connect = compute_catalog_connect_policy(&self.inner.rules, has_ultrafast);
-
-        let built_opt = self.inner.state.lock().await.provider.clone();
-        let Some(built) = built_opt else {
+        self.sync_with_plan().await;
+        let (built, initial_hosted) = {
+            let state = self.inner.state.lock().await;
+            (state.provider.clone(), state.hosted)
+        };
+        let Some(built) = built else {
+            let has_ultrafast = self.inner.billing.has_feature(ULTRAFAST_FEATURE).await;
+            let connect =
+                compute_catalog_connect_policy(&self.inner.rules, initial_hosted, has_ultrafast);
             return ConnectorsCatalog::new(WireSetupState::NotSetUp, connect, Vec::new());
         };
 
-        let _ = self
+        let fetch_outcome = self
             .ensure_full_catalog(&built.provider, CatalogRefreshMode::Catalog(freshness))
             .await;
+        if fetch_outcome.is_some() {
+            self.sync_with_plan().await;
+        }
 
-        let (effective_setup, cached_items) = {
+        let (effective_setup, effective_hosted, cached_items) = {
             let state = self.inner.state.lock().await;
             if state.provider.is_none() {
-                (SetupStatus::NotSetUp, Vec::new())
+                (SetupStatus::NotSetUp, state.hosted, Vec::new())
             } else {
                 let effective = state.catalog_setup();
                 let items = if effective == SetupStatus::Ready {
@@ -1165,10 +1117,13 @@ impl Connectors {
                 } else {
                     state.last_ready_catalog.clone().unwrap_or_default()
                 };
-                (effective, items)
+                (effective, state.hosted, items)
             }
         };
 
+        let has_ultrafast = self.inner.billing.has_feature(ULTRAFAST_FEATURE).await;
+        let connect =
+            compute_catalog_connect_policy(&self.inner.rules, effective_hosted, has_ultrafast);
         let apps = order_catalog_apps(&cached_items);
         ConnectorsCatalog::new(to_wire_setup(effective_setup), connect, apps)
     }
@@ -1197,7 +1152,7 @@ impl Connectors {
         let _fetch_guard = self.inner.catalog_fetch_lock.lock().await;
         let should_fetch = {
             let state = self.inner.state.lock().await;
-            if !state.is_active_provider(provider) || state.setup == SetupStatus::KeyRejected {
+            if !state.is_active_provider(provider) {
                 false
             } else {
                 let has_cache = state.catalog_cache.is_some();
@@ -1256,19 +1211,9 @@ impl Connectors {
                 FullCatalogFetch::Fetched(items)
             }
             Err(ProviderError::Unauthorized) => {
-                let decided = self.decide_non_run_401(provider, "catalog").await;
-                if matches!(
-                    decided,
-                    ConnectorError::Refused {
-                        kind: Refusal::KeyRejected,
-                        ..
-                    }
-                ) {
-                    FullCatalogFetch::KeyRejected
-                } else {
-                    self.mark_catalog_unreachable(provider, failure_scope).await;
-                    FullCatalogFetch::Unreachable
-                }
+                let _ = self.decide_non_run_401(provider, "catalog").await;
+                self.mark_catalog_unreachable(provider, failure_scope).await;
+                FullCatalogFetch::Unreachable
             }
             Err(_) => {
                 self.mark_catalog_unreachable(provider, failure_scope).await;
@@ -1277,17 +1222,27 @@ impl Connectors {
         }
     }
 
+    async fn recheck_plan_after_hosted_failure(&self) -> Option<Overview> {
+        self.sync_with_plan().await;
+        let state = self.inner.state.lock().await;
+        state
+            .provider
+            .is_none()
+            .then(|| not_set_up_overview(state.hosted))
+    }
+
     async fn build_overview(
         &self,
         query: Option<&str>,
         fetch: OverviewFetch,
     ) -> Result<Overview, ConnectorError> {
         self.reap_expired_request_if_due().await;
+        self.sync_with_plan().await;
 
         let (
             built_opt,
             initial_setup,
-            key_source,
+            hosted,
             cached_accounts,
             mut accounts_failed,
             has_catalog_cache,
@@ -1300,7 +1255,7 @@ impl Connectors {
             (
                 state.provider.clone(),
                 state.setup,
-                state.key_source,
+                state.hosted,
                 state.account_list_cache.clone(),
                 state.accounts_failed(),
                 state.catalog_cache.is_some(),
@@ -1311,15 +1266,7 @@ impl Connectors {
         };
 
         let Some(built) = built_opt else {
-            return Ok(ConnectorsOverview::new(
-                WireSetupState::NotSetUp,
-                to_wire_key_source(key_source),
-                COMPOSIO_PROVIDER_NAME.to_string(),
-                i32::try_from(ACCOUNT_LIMIT).unwrap_or(5),
-                Vec::new(),
-                None,
-                None,
-            ));
+            return Ok(not_set_up_overview(hosted));
         };
 
         let all_rows = self
@@ -1358,7 +1305,6 @@ impl Connectors {
 
         let should_fetch_accounts = match fetch {
             OverviewFetch::LocalOnly => false,
-            OverviewFetch::Provider(_) if effective_setup == SetupStatus::KeyRejected => false,
             OverviewFetch::Provider(OverviewFreshness::Idle) => {
                 cached_account_list.is_none() && (!accounts_in_cooldown || trimmed_query.is_some())
             }
@@ -1374,47 +1320,39 @@ impl Connectors {
 
         // 1. Account list: idle polls stay local after warm-up; foreground reads honor the
         //    30-second `account_list_ttl` and re-probe after cooldown; manual retries always recheck.
-        let (provider_accounts, provider_accounts_known) =
-            if effective_setup == SetupStatus::KeyRejected {
-                (Vec::new(), false)
-            } else if should_fetch_accounts {
-                match self.fetch_provider_accounts(&built.provider, true).await {
-                    Ok(list) => {
-                        accounts_failed = false;
-                        if !overview_catalog_failed {
-                            effective_setup = SetupStatus::Ready;
-                        }
-                        (list, true)
+        let (provider_accounts, provider_accounts_known) = if should_fetch_accounts {
+            match self.fetch_provider_accounts(&built.provider, true).await {
+                Ok(list) => {
+                    accounts_failed = false;
+                    if !overview_catalog_failed {
+                        effective_setup = SetupStatus::Ready;
                     }
-                    Err(ConnectorError::Refused {
-                        kind: Refusal::KeyRejected,
-                        ..
-                    }) => {
-                        accounts_failed = false;
-                        effective_setup = SetupStatus::KeyRejected;
-                        (Vec::new(), false)
+                    (list, true)
+                }
+                Err(_) => {
+                    accounts_failed = true;
+                    self.mark_accounts_unreachable(&built.provider).await;
+                    if let Some(overview) = self.recheck_plan_after_hosted_failure().await {
+                        return Ok(overview);
                     }
-                    Err(_) => {
-                        accounts_failed = true;
-                        self.mark_accounts_unreachable(&built.provider).await;
-                        effective_setup = SetupStatus::Unreachable;
-                        match cached_account_list {
-                            Some(cached) => (cached, true),
-                            None => (Vec::new(), false),
-                        }
+                    effective_setup = SetupStatus::Unreachable;
+                    match cached_account_list {
+                        Some(cached) => (cached, true),
+                        None => (Vec::new(), false),
                     }
                 }
-            } else if let Some(cached) = cached_account_list {
-                (cached, true)
-            } else {
-                (Vec::new(), false)
-            };
+            }
+        } else if let Some(cached) = cached_account_list {
+            (cached, true)
+        } else {
+            (Vec::new(), false)
+        };
 
         // 2. Catalog: cache full catalog once for idle reads; search provider on query; recheck
         //    the catalog on foreground/manual retry whenever it is cold or previously failed.
         let mut query_matches: Option<Vec<ConnectorInfo>> = None;
         if let Some(q) = trimmed_query {
-            if allow_provider_fetch && effective_setup != SetupStatus::KeyRejected {
+            if allow_provider_fetch {
                 match built.provider.catalog(Some(q)).await {
                     Ok(items) => {
                         self.merge_catalog_items(&built.provider, &items, false)
@@ -1428,26 +1366,22 @@ impl Connectors {
                         query_matches = Some(items);
                     }
                     Err(ProviderError::Unauthorized) => {
-                        let decided = self.decide_non_run_401(&built.provider, "catalog").await;
-                        if matches!(
-                            decided,
-                            ConnectorError::Refused {
-                                kind: Refusal::KeyRejected,
-                                ..
-                            }
-                        ) {
-                            effective_setup = SetupStatus::KeyRejected;
-                        } else {
-                            self.mark_catalog_unreachable(
-                                &built.provider,
-                                CatalogFailureScope::Overview,
-                            )
-                            .await;
-                            effective_setup = SetupStatus::Unreachable;
+                        let _ = self.decide_non_run_401(&built.provider, "catalog").await;
+                        if let Some(overview) = self.recheck_plan_after_hosted_failure().await {
+                            return Ok(overview);
                         }
+                        self.mark_catalog_unreachable(
+                            &built.provider,
+                            CatalogFailureScope::Overview,
+                        )
+                        .await;
+                        effective_setup = SetupStatus::Unreachable;
                         query_matches = Some(Vec::new());
                     }
                     Err(_) => {
+                        if let Some(overview) = self.recheck_plan_after_hosted_failure().await {
+                            return Ok(overview);
+                        }
                         // An isolated search failure on an already-ready page must not poison the
                         // foreground overview into a permanent `unreachable` state that hides the
                         // search box; report `unreachable` on this search reply alone so the search
@@ -1490,9 +1424,7 @@ impl Connectors {
                     .collect();
                 query_matches = Some(fallback);
             }
-        } else if let OverviewFetch::Provider(freshness) = fetch
-            && effective_setup != SetupStatus::KeyRejected
-        {
+        } else if let OverviewFetch::Provider(freshness) = fetch {
             match self
                 .ensure_full_catalog(
                     &built.provider,
@@ -1511,19 +1443,17 @@ impl Connectors {
                         effective_setup = SetupStatus::Ready;
                     }
                 }
-                Some(FullCatalogFetch::KeyRejected) => {
-                    effective_setup = SetupStatus::KeyRejected;
-                }
                 Some(FullCatalogFetch::Unreachable) => {
+                    if let Some(overview) = self.recheck_plan_after_hosted_failure().await {
+                        return Ok(overview);
+                    }
                     effective_setup = SetupStatus::Unreachable;
                 }
                 None => {
                     let state = self.inner.state.lock().await;
                     if state.is_active_provider(&built.provider) {
                         catalog_by_id.clone_from(&state.catalog_by_id);
-                        if state.setup == SetupStatus::KeyRejected {
-                            effective_setup = SetupStatus::KeyRejected;
-                        } else if accounts_failed
+                        if accounts_failed
                             || state.accounts_failed()
                             || state.catalog_health.blocks_overview()
                         {
@@ -1587,14 +1517,13 @@ impl Connectors {
                 .map(|row| {
                     let status = if row.state == AccountRowState::Removing {
                         WireConnectorAccountStatus::Removing
-                    } else if effective_setup == SetupStatus::KeyRejected {
-                        WireConnectorAccountStatus::Expired
                     } else if provider_accounts_known {
                         to_wire_account_status(effective_row_status(row, &provider_accounts))
-                    } else if row.needs_sign_in {
-                        WireConnectorAccountStatus::Expired
                     } else {
-                        WireConnectorAccountStatus::Connected
+                        // Without positive membership from the current hosted project (for
+                        // example on a cold outage before any account list succeeds), never
+                        // claim an unverified local row is connected.
+                        WireConnectorAccountStatus::Expired
                     };
                     let mut acc = WireConnectorAccount::new(
                         row.id.clone(),
@@ -1680,7 +1609,7 @@ impl Connectors {
 
         Ok(ConnectorsOverview::new(
             to_wire_setup(effective_setup),
-            to_wire_key_source(key_source),
+            to_wire_hosted(hosted),
             built.name,
             i32::try_from(ACCOUNT_LIMIT).unwrap_or(5),
             connectors,
@@ -1704,13 +1633,18 @@ impl Connectors {
             return true;
         }
         match provider.delete(&provider_id).await {
-            Ok(())
-            | Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::NotFound,
-                ..
-            }) => {
+            Ok(()) => {
                 // Drop the local row (and its change ledger rows) ONLY once the provider's list
                 // confirms the account is gone (design 7.5).
+                if let Ok(fresh) = self.fetch_provider_accounts(provider, true).await
+                    && !fresh.iter().any(|acc| acc.id == provider_id)
+                {
+                    let _ = self.inner.db.delete_account(&row.id).await;
+                    return true;
+                }
+                false
+            }
+            Err(err) if err.refused_kind() == Some(RejectKind::NotFound) => {
                 if let Ok(fresh) = self.fetch_provider_accounts(provider, true).await
                     && !fresh.iter().any(|acc| acc.id == provider_id)
                 {
@@ -1868,7 +1802,7 @@ impl Connectors {
     where
         F: FnOnce() -> Result<(), SendRefused> + Send,
     {
-        // 1. Refuse without touching the database when no key is saved.
+        // 1. Refuse without touching the database when hosted connectors are not active.
         let provider = self.active_provider().await?;
 
         // 2. Plan check (UseConnectors) before reading any account row or calling provider.
@@ -2209,10 +2143,16 @@ impl Connectors {
                     bounded_error_message(&msg),
                 ));
             }
-            Ok(Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::AccountState,
-                ..
-            })) => {
+            Ok(Err(
+                ProviderError::RefusedBeforeRun {
+                    kind: RejectKind::AccountState,
+                    ..
+                }
+                | ProviderError::RelayRefusedBeforeSend {
+                    kind: RejectKind::AccountState,
+                    ..
+                },
+            )) => {
                 return self
                     .mark_account_needs_sign_in(account_id, &spec.connector)
                     .await;
@@ -2225,6 +2165,20 @@ impl Connectors {
                     Refusal::ProviderRefused {
                         kind,
                         marked_sent: false,
+                        confirmed_not_sent: false,
+                    },
+                    bounded_error_message(&message),
+                ));
+            }
+            Ok(Err(ProviderError::RelayRefusedBeforeSend { kind, message })) => {
+                if kind == RejectKind::BadInput {
+                    self.invalidate_action(&spec.action).await;
+                }
+                return Err(ConnectorError::refused(
+                    Refusal::ProviderRefused {
+                        kind,
+                        marked_sent: false,
+                        confirmed_not_sent: true,
                     },
                     bounded_error_message(&message),
                 ));
@@ -2444,10 +2398,16 @@ impl Connectors {
                 Refusal::NotLeftComputer { marked_sent },
                 bounded_error_message(&msg),
             )),
-            Ok(Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::AccountState,
-                ..
-            })) => {
+            Ok(Err(
+                ProviderError::RefusedBeforeRun {
+                    kind: RejectKind::AccountState,
+                    ..
+                }
+                | ProviderError::RelayRefusedBeforeSend {
+                    kind: RejectKind::AccountState,
+                    ..
+                },
+            )) => {
                 self.mark_account_needs_sign_in(account_id, &spec.connector)
                     .await
             }
@@ -2456,7 +2416,24 @@ impl Connectors {
                     self.invalidate_action(&spec.action).await;
                 }
                 Err(ConnectorError::refused(
-                    Refusal::ProviderRefused { kind, marked_sent },
+                    Refusal::ProviderRefused {
+                        kind,
+                        marked_sent,
+                        confirmed_not_sent: false,
+                    },
+                    bounded_error_message(&message),
+                ))
+            }
+            Ok(Err(ProviderError::RelayRefusedBeforeSend { kind, message })) => {
+                if kind == RejectKind::BadInput {
+                    self.invalidate_action(&spec.action).await;
+                }
+                Err(ConnectorError::refused(
+                    Refusal::ProviderRefused {
+                        kind,
+                        marked_sent,
+                        confirmed_not_sent: true,
+                    },
                     bounded_error_message(&message),
                 ))
             }
@@ -2647,10 +2624,16 @@ impl Connectors {
                     bounded_error_message(&msg),
                 ))
             }
-            Ok(Err(ProviderError::RefusedBeforeRun {
-                kind: RejectKind::AccountState,
-                ..
-            })) => {
+            Ok(Err(
+                ProviderError::RefusedBeforeRun {
+                    kind: RejectKind::AccountState,
+                    ..
+                }
+                | ProviderError::RelayRefusedBeforeSend {
+                    kind: RejectKind::AccountState,
+                    ..
+                },
+            )) => {
                 let _ = self
                     .inner
                     .db
@@ -2674,6 +2657,26 @@ impl Connectors {
                     Refusal::ProviderRefused {
                         kind,
                         marked_sent: true,
+                        confirmed_not_sent: false,
+                    },
+                    bounded_error_message(&message),
+                ))
+            }
+            Ok(Err(ProviderError::RelayRefusedBeforeSend { kind, message })) => {
+                if kind == RejectKind::BadInput {
+                    self.invalidate_action(&spec.action).await;
+                }
+                let _ = self
+                    .inner
+                    .db
+                    .release_attempt(&intent, &attempt, restore_unknown)
+                    .await;
+                drop_guard.disarm();
+                Err(ConnectorError::refused(
+                    Refusal::ProviderRefused {
+                        kind,
+                        marked_sent: true,
+                        confirmed_not_sent: true,
                     },
                     bounded_error_message(&message),
                 ))
@@ -2718,27 +2721,14 @@ impl Connectors {
     }
 
     pub(super) async fn active_built_provider(&self) -> Result<BuiltProvider, ConnectorError> {
-        let (built, persist_user_id) = {
-            let state = self.inner.state.lock().await;
-            let built = state.provider.clone().ok_or_else(|| {
-                ConnectorError::refused(
-                    Refusal::NotConfigured,
-                    "Connectors are not set up yet; save a provider key first.",
-                )
-            })?;
-            let persist = if state.key_source == KeySource::Environment
-                && !self.inner.key_store.file_path().exists()
-            {
-                Some(state.provider_user_id.clone())
-            } else {
-                None
-            };
-            (built, persist)
-        };
-        if let Some(user_id) = persist_user_id {
-            let _ = self.inner.key_store.save(&user_id, None).await;
-        }
-        Ok(built)
+        self.sync_with_plan().await;
+        let state = self.inner.state.lock().await;
+        state.provider.clone().ok_or_else(|| {
+            ConnectorError::refused(
+                Refusal::NotConfigured,
+                "Hosted connectors are not active on this computer.",
+            )
+        })
     }
 
     pub(super) async fn fetch_provider_accounts(
@@ -2748,8 +2738,7 @@ impl Connectors {
     ) -> Result<Vec<ProviderAccount>, ConnectorError> {
         if !force_refresh {
             let state = self.inner.state.lock().await;
-            if state.setup != SetupStatus::KeyRejected
-                && let Some((ref cached, at)) = state.account_list_cache
+            if let Some((ref cached, at)) = state.account_list_cache
                 && at.elapsed() < self.inner.waits.account_list_ttl
             {
                 return Ok(cached.clone());
@@ -2762,26 +2751,14 @@ impl Connectors {
                 if state.is_active_provider(provider) {
                     state.account_list_cache = Some((list.clone(), Instant::now()));
                     state.accounts_unreachable_at = None;
-                    if state.setup == SetupStatus::KeyRejected {
-                        state.setup = SetupStatus::Ready;
-                    }
                     state.sync_overview_reachability();
                 }
                 Ok(list)
             }
-            Err(ProviderError::Unauthorized) => {
-                let mut state = self.inner.state.lock().await;
-                if state.is_active_provider(provider) {
-                    state.account_list_cache = None;
-                    state.accounts_unreachable_at = None;
-                    state.catalog_health = CatalogHealth::Healthy;
-                    state.setup = SetupStatus::KeyRejected;
-                }
-                Err(ConnectorError::refused(
-                    Refusal::KeyRejected,
-                    "The configured provider key was rejected.",
-                ))
-            }
+            Err(ProviderError::Unauthorized) => Err(ConnectorError::refused(
+                Refusal::PrepareFailed,
+                "The connector provider returned 401.",
+            )),
             Err(err) => Err(ConnectorError::refused(
                 Refusal::PrepareFailed,
                 bounded_error_message(&format!("failed to load provider accounts: {err}")),
@@ -2797,12 +2774,8 @@ impl Connectors {
         match self.fetch_provider_accounts(provider, true).await {
             Ok(_) => ConnectorError::refused(
                 Refusal::PrepareFailed,
-                format!("provider returned 401 during {stage} while the key is still valid"),
+                format!("provider returned 401 during {stage} while the account list succeeded"),
             ),
-            Err(ConnectorError::Refused {
-                kind: Refusal::KeyRejected,
-                message,
-            }) => ConnectorError::refused(Refusal::KeyRejected, message),
             Err(err) => err,
         }
     }
@@ -2816,7 +2789,7 @@ impl Connectors {
     ) -> Result<Called, ConnectorError> {
         match self.fetch_provider_accounts(provider, true).await {
             Ok(fresh_accounts) => {
-                // Key still works: the 401 belongs to this account, so mark `needs_sign_in`
+                // Account list succeeded: the 401 belongs to this account, so mark `needs_sign_in`
                 // and leave setup `Ready`.
                 let _ = self
                     .inner
@@ -2837,14 +2810,11 @@ impl Connectors {
                     accounts,
                 })
             }
-            Err(ConnectorError::Refused {
-                kind: Refusal::KeyRejected,
-                message,
-            }) => Err(ConnectorError::refused(Refusal::KeyRejected, message)),
             Err(err) => Err(ConnectorError::refused(
                 Refusal::ProviderRefused {
                     kind: RejectKind::Permission,
                     marked_sent,
+                    confirmed_not_sent: false,
                 },
                 bounded_error_message(&format!(
                     "provider returned 401 and account list check failed: {err}"
@@ -3118,8 +3088,14 @@ fn compute_add_account_policy(
     WireAddAccountPolicy::Allowed
 }
 
-fn compute_catalog_connect_policy(rules: &PlanRules, has_ultrafast: bool) -> WireConnectPolicy {
-    if plan::allows(rules, has_ultrafast, PlanAsk::UseConnectors).is_err() {
+fn compute_catalog_connect_policy(
+    rules: &PlanRules,
+    hosted: HostedState,
+    has_ultrafast: bool,
+) -> WireConnectPolicy {
+    if hosted == HostedState::NeedsPlan
+        || plan::allows(rules, has_ultrafast, PlanAsk::UseConnectors).is_err()
+    {
         WireConnectPolicy::PlanRequired
     } else {
         WireConnectPolicy::Allowed
@@ -3161,20 +3137,31 @@ fn to_wire_connector_app(info: &ConnectorInfo) -> WireConnectorApp {
     app
 }
 
+fn not_set_up_overview(hosted: HostedState) -> Overview {
+    ConnectorsOverview::new(
+        WireSetupState::NotSetUp,
+        to_wire_hosted(hosted),
+        COMPOSIO_PROVIDER_NAME.to_string(),
+        i32::try_from(ACCOUNT_LIMIT).unwrap_or(5),
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
 fn to_wire_setup(setup: SetupStatus) -> WireSetupState {
     match setup {
         SetupStatus::Ready => WireSetupState::Ready,
         SetupStatus::NotSetUp => WireSetupState::NotSetUp,
-        SetupStatus::KeyRejected => WireSetupState::KeyRejected,
         SetupStatus::Unreachable => WireSetupState::Unreachable,
     }
 }
 
-fn to_wire_key_source(source: KeySource) -> WireKeySource {
-    match source {
-        KeySource::Page => WireKeySource::Page,
-        KeySource::Environment => WireKeySource::Environment,
-        KeySource::None => WireKeySource::None,
+fn to_wire_hosted(hosted: HostedState) -> WireHostedState {
+    match hosted {
+        HostedState::On => WireHostedState::On,
+        HostedState::NeedsPlan => WireHostedState::NeedsPlan,
+        HostedState::Off => WireHostedState::Off,
     }
 }
 

@@ -8,8 +8,8 @@ import type { Connector } from '@browseros/claw-api'
 import { useRef } from 'react'
 import { flushSync } from 'react-dom'
 import { Button } from '@/components/motion/button/base'
+import { AppInitial } from './AppInitial'
 import { ConnectButton, UpgradeLink } from './ConnectorCard'
-import { ConnectorLogo } from './ConnectorLogo'
 
 /**
  * How many tiles are drawn before anyone asks for the rest: enough to see that
@@ -88,7 +88,7 @@ function AppTile({
     // Read as name, summary, action. The action is drawn beside the name, which
     // leaves the summary the tile's full width.
     <li className="grid grid-cols-[auto_minmax(0,1fr)_auto] content-start items-center gap-x-3 gap-y-2.5 rounded-xl border border-border-2 bg-card px-4 py-3.5 shadow-card">
-      <ConnectorLogo connector={connector} />
+      <AppInitial name={name} />
       <span className="wrap-anywhere font-semibold text-[15px] text-cyanotype-ink leading-snug">
         {name}
       </span>

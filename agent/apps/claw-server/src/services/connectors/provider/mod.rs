@@ -1,9 +1,8 @@
-//! The `Provider` port (design section 6) and the single factory function that selects
-//! an adapter for a saved key.
+//! The `Provider` port and the hosted relay factory seam.
 //!
-//! No provider user id appears in any port signature: each adapter binds its own key and
-//! user identity at construction time, so replacing the own-key adapter with a hosted
-//! broker later changes nothing above this seam.
+//! No provider user id appears in any port signature: the hosted relay adapter reads this
+//! computer's signed billing licence fresh per request, and the decisions worker derives the
+//! provider user identity from that verified licence.
 
 pub mod composio;
 pub mod synthetic;
@@ -12,7 +11,7 @@ use super::{
     inert::Inert,
     types::{ActionHints, ProviderAccountId, RejectKind},
 };
-use crate::services::billing::Secret;
+use crate::services::billing::Billing;
 use serde_json::Value;
 use std::sync::Arc;
 use url::Url;
@@ -89,7 +88,12 @@ pub enum ProviderError {
     /// The provider affirmatively refused before running the action.
     #[error("provider refused before running ({kind:?}): {message}")]
     RefusedBeforeRun { kind: RejectKind, message: String },
-    /// HTTP 401: either the project key or the account failed auth; the module decides.
+    /// The hosted relay confirmed `x-neo-delivery: not_sent` and refused before sending anything
+    /// upstream.
+    #[error("relay refused before sending ({kind:?}): {message}")]
+    RelayRefusedBeforeSend { kind: RejectKind, message: String },
+    /// HTTP 401 from a relayed upstream response: the module checks the account list to decide
+    /// whether the account expired or the outage is retryable.
     #[error("provider returned unauthorized")]
     Unauthorized,
     /// The provider reply exceeded the 1 MB cap.
@@ -99,6 +103,21 @@ pub enum ProviderError {
     /// body, or unknown result type.
     #[error("provider outcome unclear: {0}")]
     Unclear(String),
+}
+
+impl ProviderError {
+    #[must_use]
+    pub const fn refused_kind(&self) -> Option<RejectKind> {
+        match self {
+            Self::RefusedBeforeRun { kind, .. } | Self::RelayRefusedBeforeSend { kind, .. } => {
+                Some(*kind)
+            }
+            Self::NotSent(_)
+            | Self::Unauthorized
+            | Self::ReplyTooLarge { .. }
+            | Self::Unclear(_) => None,
+        }
+    }
 }
 
 /// The provider, scoped to this computer's person.
@@ -119,7 +138,9 @@ pub trait Provider: Send + Sync {
     /// sent to an upstream app. Called before `run`, and before claiming a write row, so any
     /// failure here remains `not_sent`.
     async fn prepare(&self, usable: &[ProviderAccountId]) -> Result<(), ProviderError>;
-    /// Sends exactly one action execution request. Prepares nothing and never retries.
+    /// Sends one action execution request and never retries an uncertain delivery. Prepares
+    /// nothing. In hosted relay mode, only a confirmed `401` (`x-neo-delivery: not_sent`) triggers
+    /// one licence refresh and at most one retry.
     async fn run(
         &self,
         account: &ProviderAccountId,
@@ -139,34 +160,13 @@ pub struct BuiltProvider {
     pub consent_hosts: Vec<String>,
 }
 
-/// The single seam function that builds a `Provider` adapter for a saved key and user id.
-pub type ProviderFactory = Arc<dyn Fn(&Secret, &str) -> Option<BuiltProvider> + Send + Sync>;
+/// Factory that builds a hosted relay `Provider` adapter using this computer's signed billing licence.
+pub type HostedProviderFactory = Arc<dyn Fn(&Billing) -> Option<BuiltProvider> + Send + Sync>;
 
-/// Environment variable that enables the in-memory `Synthetic` adapter in debug builds.
-pub const SYNTHETIC_ENV: &str = "CLAW_CONNECTORS_SYNTHETIC";
-
-/// The key accepted by the default `Synthetic` adapter when `CLAW_CONNECTORS_SYNTHETIC=1`.
-pub const SYNTHETIC_DEFAULT_KEY: &str = "synthetic";
-
-/// Builds the default provider factory: returns the in-memory `Synthetic` adapter (accepting
-/// the key `"synthetic"`) when `synthetic_enabled` is true in a debug build, and the real
-/// [`composio::Composio`] adapter targeting Composio REST v3.1 otherwise.
+/// Builds the default hosted provider factory targeting `<worker_url>/v1/connectors` when this
+/// build has a decisions worker URL.
 #[must_use]
-pub fn default_provider_factory(synthetic_enabled: bool) -> ProviderFactory {
-    if cfg!(debug_assertions) && synthetic_enabled {
-        let world = synthetic::Synthetic::with_interactive_fixture();
-        return world.factory();
-    }
-    match composio::ComposioConfig::production() {
-        Some(config) => composio::composio_factory(config),
-        None => Arc::new(|_key, _user_id| None),
-    }
-}
-
-/// Builds the default provider factory by reading `CLAW_CONNECTORS_SYNTHETIC=1` in debug builds.
-#[must_use]
-pub fn default_provider_factory_from_env() -> ProviderFactory {
-    let synthetic_enabled =
-        cfg!(debug_assertions) && std::env::var(SYNTHETIC_ENV).as_deref() == Ok("1");
-    default_provider_factory(synthetic_enabled)
+pub fn default_hosted_provider_factory(worker_url: Option<&Url>) -> Option<HostedProviderFactory> {
+    let config = composio::ComposioConfig::for_relay(worker_url?)?;
+    Some(composio::composio_hosted_factory(config))
 }

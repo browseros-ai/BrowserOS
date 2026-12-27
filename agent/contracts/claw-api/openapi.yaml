@@ -124,8 +124,6 @@ paths:
     $ref: ./paths/connectors.yaml#/overview
   /api/v1/connectors/catalog:
     $ref: ./paths/connectors.yaml#/catalog
-  /api/v1/connectors/setup:
-    $ref: ./paths/connectors.yaml#/setup
   /api/v1/connectors/requests:
     $ref: ./paths/connectors.yaml#/requests
   /api/v1/connectors/requests/{id}/confirm:
@@ -426,8 +424,8 @@ components:
       $ref: ./schemas/plan.yaml#/PlanSavingsSite
     ConnectorsSetupState:
       $ref: ./schemas/connectors.yaml#/ConnectorsSetupState
-    ConnectorsKeySource:
-      $ref: ./schemas/connectors.yaml#/ConnectorsKeySource
+    ConnectorsHostedState:
+      $ref: ./schemas/connectors.yaml#/ConnectorsHostedState
     ConnectorAccess:
       $ref: ./schemas/connectors.yaml#/ConnectorAccess
     ConnectorAccountStatus:
@@ -462,8 +460,6 @@ components:
       $ref: ./schemas/connectors.yaml#/ConnectorEndedRequest
     ConnectorsOverview:
       $ref: ./schemas/connectors.yaml#/ConnectorsOverview
-    SaveConnectorsSetupRequest:
-      $ref: ./schemas/connectors.yaml#/SaveConnectorsSetupRequest
     StartConnectorAccountRequest:
       $ref: ./schemas/connectors.yaml#/StartConnectorAccountRequest
     ReconnectConnectorAccountRequest:
@@ -478,5 +474,3 @@ components:
       $ref: ./schemas/connectors.yaml#/ConfirmConnectorRequest
     UpdateConnectorAccountRequest:
       $ref: ./schemas/connectors.yaml#/UpdateConnectorAccountRequest
-    ConnectorsSetupConflictError:
-      $ref: ./schemas/connectors.yaml#/ConnectorsSetupConflictError

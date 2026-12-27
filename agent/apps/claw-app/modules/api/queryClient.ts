@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query'
+import { followPlan } from './connectors.hooks'
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -8,3 +9,6 @@ export const queryClient = new QueryClient({
     },
   },
 })
+
+// For as long as the app runs: which screens are open makes no difference to it.
+followPlan(queryClient)

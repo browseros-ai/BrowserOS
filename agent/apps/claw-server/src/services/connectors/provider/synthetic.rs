@@ -5,11 +5,11 @@
 //! scripted links, and request recording are exercised deterministically with zero network.
 
 use super::{
-    ActionSpec, BuiltProvider, ConnectorInfo, Link, Provider, ProviderAccount,
-    ProviderAccountStatus, ProviderError, ProviderFactory, SYNTHETIC_DEFAULT_KEY,
+    ActionSpec, BuiltProvider, ConnectorInfo, HostedProviderFactory, Link, Provider,
+    ProviderAccount, ProviderAccountStatus, ProviderError,
 };
 use crate::services::{
-    billing::Secret,
+    billing::{Billing, Secret},
     connectors::{
         inert::Inert,
         types::{ActionHints, ProviderAccountId, RejectKind},
@@ -26,9 +26,13 @@ use ulid::Ulid;
 use url::Url;
 
 pub const DEFAULT_PROJECT: &str = "proj_default";
+/// Default provider user id used by [`Synthetic::hosted_factory`] in offline tests.
+pub const DEFAULT_HOSTED_USER: &str = "usr_hosted";
+/// Internal key registered by [`Synthetic::with_default_fixture`] for synthetic test worlds.
+pub const SYNTHETIC_TEST_KEY: &str = "synthetic";
 pub const DEFAULT_CONSENT_HOST: &str = "connect.composio.dev";
-/// RFC 2606 `.test` consent host used by interactive `CLAW_CONNECTORS_SYNTHETIC=1` mode so
-/// running the cockpit against the synthetic provider never contacts any external domain.
+/// RFC 2606 `.test` consent host used by interactive synthetic test fixtures so tests never
+/// contact any external domain.
 pub const SYNTHETIC_INTERACTIVE_CONSENT_HOST: &str = "synthetic-consent.example.test";
 pub const DEFAULT_FILE_HOST: &str = "files.composio.test";
 const MAX_FILE_REDIRECTS: usize = 5;
@@ -163,7 +167,7 @@ struct StoredAccount {
     /// Optional address returned when an identity-read action runs for this account.
     confirmed_address: Option<String>,
     pending_transition: Option<SyntheticLinkOutcome>,
-    /// Interactive `CLAW_CONNECTORS_SYNTHETIC=1` countdown before a pending link transitions.
+    /// Interactive fixture countdown before a pending link transitions.
     polls_until_transition: u8,
 }
 
@@ -195,7 +199,7 @@ struct World {
     run_outcomes: VecDeque<SyntheticOutcome>,
     /// Queued scripted link outcomes.
     link_outcomes: VecDeque<SyntheticLinkOutcome>,
-    /// Optional automatic link completion for interactive `CLAW_CONNECTORS_SYNTHETIC=1` mode:
+    /// Optional automatic link completion for interactive synthetic fixture mode:
     /// number of `accounts()` polls before an unscripted pending link finishes with a synthetic
     /// `*@example.test` address. Left `None` by `with_default_fixture()` so tests keep full
     /// explicit control over link timing.
@@ -276,13 +280,13 @@ impl Synthetic {
         }
     }
 
-    /// Creates a synthetic world preloaded with the default key `"synthetic"`, featured
+    /// Creates a synthetic world preloaded with the default synthetic project, featured
     /// connectors (Gmail, Google Calendar, Slack), and representative reviewed, unreviewed,
     /// held, and change actions.
     #[must_use]
     pub fn with_default_fixture() -> Self {
         let synthetic = Self::empty();
-        synthetic.accept_key(SYNTHETIC_DEFAULT_KEY, DEFAULT_PROJECT);
+        synthetic.accept_key(SYNTHETIC_TEST_KEY, DEFAULT_PROJECT);
         synthetic.register_connector(ConnectorInfo {
             id: "gmail".to_string(),
             name: "Gmail".to_string(),
@@ -319,11 +323,9 @@ impl Synthetic {
         synthetic
     }
 
-    /// Creates a synthetic world for interactive `CLAW_CONNECTORS_SYNTHETIC=1` sessions:
-    /// uses an RFC 2606 `.test` consent host (zero outbound network) and automatically
-    /// completes unscripted sign-in links after two `accounts()` polls so the cockpit shows
-    /// "Waiting for you to finish signing in" briefly before finishing with a confirmed
-    /// `*@example.test` address.
+    /// Creates a synthetic world for interactive synthetic test sessions: uses an RFC 2606
+    /// `.test` consent host (zero outbound network) and automatically completes unscripted
+    /// sign-in links after two `accounts()` polls with a confirmed `*@example.test` address.
     #[must_use]
     pub fn with_interactive_fixture() -> Self {
         let synthetic = Self::with_default_fixture();
@@ -335,11 +337,20 @@ impl Synthetic {
         synthetic
     }
 
-    /// Returns a `ProviderFactory` backed by this shared `Synthetic` world.
+    /// Returns a `HostedProviderFactory` backed by this shared `Synthetic` world under
+    /// [`DEFAULT_HOSTED_USER`].
     #[must_use]
-    pub fn factory(&self) -> ProviderFactory {
+    pub fn hosted_factory(&self) -> HostedProviderFactory {
+        self.hosted_factory_for(DEFAULT_HOSTED_USER)
+    }
+
+    /// Returns a `HostedProviderFactory` backed by this shared `Synthetic` world bound to a
+    /// specific synthetic provider user id (for cross-user isolation tests).
+    #[must_use]
+    pub fn hosted_factory_for(&self, user_id: impl Into<String>) -> HostedProviderFactory {
         let shared = self.clone();
-        Arc::new(move |key: &Secret, user_id: &str| {
+        let user_id = user_id.into();
+        Arc::new(move |_billing: &Billing| {
             let (name, consent_hosts) = {
                 let world = shared.lock_world();
                 (world.provider_name.clone(), world.consent_hosts.clone())
@@ -347,8 +358,8 @@ impl Synthetic {
             Some(BuiltProvider {
                 provider: Arc::new(SyntheticProvider {
                     world: shared.world.clone(),
-                    key: key.clone(),
-                    user_id: user_id.to_string(),
+                    key: Secret::new(SYNTHETIC_TEST_KEY.to_string()),
+                    user_id: user_id.clone(),
                 }),
                 name,
                 consent_hosts,
