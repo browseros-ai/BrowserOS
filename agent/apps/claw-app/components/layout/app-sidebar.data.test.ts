@@ -10,13 +10,13 @@ import {
 import { pageKeyFor } from './PageTransition'
 
 describe('primaryNavItems', () => {
-  it('lists the daily destinations in order, Connectors right after History', () => {
+  it('lists the daily destinations in order, Connectors between Home and Skills', () => {
     expect(primaryNavItems.map((item) => item.name)).toEqual([
       'Home',
+      'Connectors',
       'Skills',
       'Connected agents',
       'History',
-      'Connectors',
     ])
   })
 
@@ -25,6 +25,15 @@ describe('primaryNavItems', () => {
       primaryNavItems.find((candidate) => candidate.name === name)
     expect(item('Connectors')).toMatchObject({ to: '/connectors', icon: Cable })
     expect(item('Connected agents')).toMatchObject({ to: '/mcp', icon: Plug })
+  })
+
+  it('tests that only Connectors is highlighted on its page', () => {
+    const active = (pathname: string) =>
+      primaryNavItems
+        .filter((item) => isNavItemActive(item.to, pathname))
+        .map((item) => item.name)
+    expect(active('/connectors')).toEqual(['Connectors'])
+    expect(active('/mcp')).toEqual(['Connected agents'])
   })
 })
 
