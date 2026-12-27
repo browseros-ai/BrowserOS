@@ -3463,3 +3463,253 @@ async fn catalog_coalesces_concurrent_cold_reads_and_ignores_stale_provider_afte
 
     Ok(())
 }
+
+#[tokio::test]
+async fn catalog_concurrent_cold_outage_and_post_cooldown_recovery_stay_consistent()
+-> anyhow::Result<()> {
+    let view_fg = |router: Router| async move {
+        let reply = send(
+            &router,
+            "GET",
+            "/api/v1/connectors",
+            &[("origin", COCKPIT_ORIGIN), ("cache-control", "max-age=30")],
+            None,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        Ok::<ConnectorsOverview, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+    };
+    let list_fg = |router: Router| async move {
+        let reply = send(
+            &router,
+            "GET",
+            "/api/v1/connectors/catalog",
+            &[
+                ("origin", COCKPIT_ORIGIN),
+                ("cache-control", "max-age=21600"),
+            ],
+            None,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        Ok::<ConnectorsCatalog, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+    };
+
+    // 1. Cold page open with failing catalog: concurrent foreground overview + catalog
+    //    reads make exactly one provider catalog walk and both report Unreachable.
+    for round in 0..6 {
+        let s = synthetic_server(
+            RULES,
+            fast_waits(),
+            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+        )
+        .await?;
+        s.synthetic
+            .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+
+        let (ov, cat) = tokio::join!(view_fg(s.router.clone()), list_fg(s.router.clone()));
+        let (ov, cat) = (ov?, cat?);
+        assert_eq!(ov.setup, ConnectorsSetupState::Unreachable, "round {round}");
+        assert_eq!(
+            cat.setup,
+            ConnectorsSetupState::Unreachable,
+            "round {round}"
+        );
+        assert!(cat.apps.is_empty(), "round {round}");
+        assert_eq!(
+            count_catalog_requests(&s.synthetic),
+            1,
+            "cold page open with failing catalog must make one walk (round {round})"
+        );
+    }
+
+    // 2. Post-cooldown recovery on concurrent page open: once catalog succeeds while
+    //    overview checks accounts, both replies reconcile to Ready with one catalog walk.
+    for round in 0..6 {
+        let s = synthetic_server(
+            RULES,
+            fast_waits(),
+            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+        )
+        .await?;
+        s.synthetic
+            .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+        assert_eq!(
+            view_fg(s.router.clone()).await?.setup,
+            ConnectorsSetupState::Unreachable
+        );
+
+        s.synthetic.set_persistent_catalog_error(None);
+        s.synthetic.clear_requests();
+        advance_clock(Duration::from_secs(65)).await;
+
+        let (ov, cat) = tokio::join!(view_fg(s.router.clone()), list_fg(s.router.clone()));
+        let (ov, cat) = (ov?, cat?);
+        assert_eq!(cat.setup, ConnectorsSetupState::Ready, "round {round}");
+        assert_eq!(cat.apps.len(), 3, "round {round}");
+        assert_eq!(
+            ov.setup,
+            ConnectorsSetupState::Ready,
+            "concurrent overview must reconcile catalog recovery (round {round})"
+        );
+        assert_eq!(ov.connectors.len(), 3, "round {round}");
+        assert_eq!(count_catalog_requests(&s.synthetic), 1, "round {round}");
+
+        s.synthetic.clear_requests();
+        let idle = s.get_overview(None).await?;
+        assert_eq!(idle.setup, ConnectorsSetupState::Ready, "round {round}");
+        assert!(s.synthetic.requests().is_empty(), "round {round}");
+    }
+
+    // 3. Independent account failure stays Unreachable during concurrent partial recovery
+    //    even when the catalog endpoint recovers.
+    let s = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    s.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    s.synthetic
+        .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
+    assert_eq!(
+        view_fg(s.router.clone()).await?.setup,
+        ConnectorsSetupState::Unreachable
+    );
+
+    // Restore catalog only while accounts stay down; after cooldown, concurrent page reads
+    // must keep both overview and catalog Unreachable with no fabricated ready list.
+    s.synthetic.set_persistent_catalog_error(None);
+    advance_clock(Duration::from_secs(65)).await;
+    let (ov, cat) = tokio::join!(view_fg(s.router.clone()), list_fg(s.router.clone()));
+    let (ov, cat) = (ov?, cat?);
+    assert_eq!(ov.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(cat.setup, ConnectorsSetupState::Unreachable);
+    assert!(cat.apps.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_preserves_last_ready_snapshot_during_account_outage_and_recovers()
+-> anyhow::Result<()> {
+    let get_overview_cc = |router: &Router, cc: &str| {
+        let router = router.clone();
+        let cc = cc.to_string();
+        async move {
+            let reply = send(
+                &router,
+                "GET",
+                "/api/v1/connectors",
+                &[("origin", COCKPIT_ORIGIN), ("cache-control", cc.as_str())],
+                None,
+            )
+            .await?;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            Ok::<ConnectorsOverview, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+        }
+    };
+    let get_catalog_cc = |router: &Router, cc: &str| {
+        let router = router.clone();
+        let cc = cc.to_string();
+        async move {
+            let reply = send(
+                &router,
+                "GET",
+                "/api/v1/connectors/catalog",
+                &[("origin", COCKPIT_ORIGIN), ("cache-control", cc.as_str())],
+                None,
+            )
+            .await?;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            Ok::<ConnectorsCatalog, anyhow::Error>(serde_json::from_slice(&reply.bytes)?)
+        }
+    };
+
+    // 1. Warm three apps while Ready, fail accounts only, add a fourth app upstream, and
+    //    retry catalog: unreachable reply must preserve the three-app ready snapshot until
+    //    accounts recover.
+    let s = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    assert_eq!(
+        get_overview_cc(&s.router, "max-age=30").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+    let original = get_catalog_cc(&s.router, "max-age=21600").await?;
+    assert_eq!(original.setup, ConnectorsSetupState::Ready);
+    assert_eq!(original.apps.len(), 3);
+
+    s.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    assert_eq!(
+        get_overview_cc(&s.router, "no-cache").await?.setup,
+        ConnectorsSetupState::Unreachable
+    );
+
+    s.synthetic.register_connector(ConnectorInfo {
+        id: "extra".to_string(),
+        name: "Extra".to_string(),
+        summary: "Added during account outage.".to_string(),
+        logo_url: None,
+        category: None,
+    });
+    let down = get_catalog_cc(&s.router, "no-cache").await?;
+    assert_eq!(down.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(
+        down.apps.len(),
+        original.apps.len(),
+        "account outage must not replace last ready snapshot"
+    );
+    assert!(!down.apps.iter().any(|app| app.id == "extra"));
+
+    // Once accounts recover and setup returns to Ready, the fourth app is published.
+    s.synthetic.set_persistent_accounts_error(None);
+    assert_eq!(
+        get_overview_cc(&s.router, "no-cache").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+    let recovered = get_catalog_cc(&s.router, "max-age=21600").await?;
+    assert_eq!(recovered.setup, ConnectorsSetupState::Ready);
+    assert_eq!(recovered.apps.len(), 4);
+    assert!(recovered.apps.iter().any(|app| app.id == "extra"));
+
+    // 2. Starting with accounts down and no prior ready list returns an empty list while
+    //    Unreachable, then serves the apps once both sides become Ready.
+    let cold_down = synthetic_server(
+        RULES,
+        fast_waits(),
+        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+    )
+    .await?;
+    cold_down
+        .synthetic
+        .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
+    assert_eq!(
+        get_overview_cc(&cold_down.router, "max-age=30")
+            .await?
+            .setup,
+        ConnectorsSetupState::Unreachable
+    );
+    let no_prior_ready = get_catalog_cc(&cold_down.router, "max-age=21600").await?;
+    assert_eq!(no_prior_ready.setup, ConnectorsSetupState::Unreachable);
+    assert!(
+        no_prior_ready.apps.is_empty(),
+        "must return empty list when no catalog was ever read while ready"
+    );
+
+    cold_down.synthetic.set_persistent_accounts_error(None);
+    assert_eq!(
+        get_overview_cc(&cold_down.router, "no-cache").await?.setup,
+        ConnectorsSetupState::Ready
+    );
+    let now_ready = get_catalog_cc(&cold_down.router, "max-age=21600").await?;
+    assert_eq!(now_ready.setup, ConnectorsSetupState::Ready);
+    assert_eq!(now_ready.apps.len(), 3);
+
+    Ok(())
+}

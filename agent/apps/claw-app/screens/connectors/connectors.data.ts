@@ -192,20 +192,27 @@ export function useConnectorsData(): ConnectorsData {
 function useCatalog(
   setup: ConnectorsSetupState | undefined,
 ): ConnectorsCatalog | undefined {
-  const { data } = useConnectorsCatalog({
+  const { data, status } = useConnectorsCatalog({
     // Read beside the overview, not after it, so the page fills in once. When
     // the overview says no key works there is nothing to list until one does.
     enabled: setup === undefined || setup === 'ready',
-    // A list from before the key worked, or from before an upgrade, is asked
-    // for again whenever the page is opened or comes back to the front.
+    // A list from before the key worked, after a failed refresh, or from before
+    // an upgrade is asked for again whenever the page opens or returns to focus.
     staleTime: ({ state }) =>
-      state.data?.setup === 'ready' && state.data.connect === 'allowed'
+      state.status === 'success' &&
+      state.data?.setup === 'ready' &&
+      state.data.connect === 'allowed'
         ? CATALOG_FRESH_MS
         : 0,
     // Leaving the page for a while doesn't use up the ten minutes.
     gcTime: CATALOG_FRESH_MS,
   })
-  return setup === 'ready' && data?.apps.length ? data : undefined
+  return setup === 'ready' &&
+    status === 'success' &&
+    data.setup === 'ready' &&
+    data.apps.length > 0
+    ? data
+    : undefined
 }
 
 /**

@@ -261,6 +261,10 @@ struct RuntimeState {
     account_list_cache: Option<(Vec<ProviderAccount>, Instant)>,
     accounts_failed: bool,
     catalog_cache: Option<(Vec<ConnectorInfo>, Instant)>,
+    /// Last complete catalog snapshot observed while `setup == SetupStatus::Ready`.
+    /// Served by `/api/v1/connectors/catalog` whenever `setup != SetupStatus::Ready`
+    /// so partial outages neither fabricate a ready list nor overwrite the prior one.
+    last_ready_catalog: Option<Vec<ConnectorInfo>>,
     catalog_by_id: HashMap<String, ConnectorInfo>,
     catalog_failed: bool,
     last_unreachable_at: Option<Instant>,
@@ -283,6 +287,9 @@ impl RuntimeState {
         } else {
             self.setup = SetupStatus::Ready;
             self.last_unreachable_at = None;
+            if let Some((ref list, _)) = self.catalog_cache {
+                self.last_ready_catalog = Some(list.clone());
+            }
         }
     }
 }
@@ -401,6 +408,7 @@ impl Connectors {
                 account_list_cache: None,
                 accounts_failed: false,
                 catalog_cache: None,
+                last_ready_catalog: None,
                 catalog_by_id: HashMap::new(),
                 catalog_failed: false,
                 last_unreachable_at: None,
@@ -603,6 +611,7 @@ impl Connectors {
         {
             let mut state = self.inner.state.lock().await;
             state.catalog_cache = None;
+            state.last_ready_catalog = None;
             state.catalog_by_id.clear();
             state.accounts_failed = false;
             state.catalog_failed = false;
@@ -657,6 +666,7 @@ impl Connectors {
             let mut state = self.inner.state.lock().await;
             state.account_list_cache = None;
             state.catalog_cache = None;
+            state.last_ready_catalog = None;
             state.catalog_by_id.clear();
             state.accounts_failed = false;
             state.catalog_failed = false;
@@ -1094,12 +1104,15 @@ impl Connectors {
             let state = self.inner.state.lock().await;
             if state.provider.is_none() {
                 (SetupStatus::NotSetUp, Vec::new())
-            } else {
+            } else if state.setup == SetupStatus::Ready {
                 let items = state
                     .catalog_cache
                     .as_ref()
                     .map(|(list, _)| list.clone())
                     .unwrap_or_default();
+                (state.setup, items)
+            } else {
+                let items = state.last_ready_catalog.clone().unwrap_or_default();
                 (state.setup, items)
             }
         };
@@ -1142,7 +1155,7 @@ impl Connectors {
                         OverviewFreshness::Idle => !has_cache && !in_cooldown,
                         OverviewFreshness::Foreground => {
                             (!has_cache || state.catalog_failed)
-                                && (!in_cooldown || initial_setup != SetupStatus::Unreachable)
+                                && (!in_cooldown || state.setup != SetupStatus::Unreachable)
                         }
                         OverviewFreshness::Retry => {
                             !has_cache
@@ -1434,10 +1447,12 @@ impl Connectors {
                     let state = self.inner.state.lock().await;
                     if state.is_active_provider(&built.provider) {
                         catalog_by_id.clone_from(&state.catalog_by_id);
-                        if effective_setup == SetupStatus::Ready
-                            && state.setup != SetupStatus::Ready
-                        {
-                            effective_setup = state.setup;
+                        if state.setup == SetupStatus::KeyRejected {
+                            effective_setup = SetupStatus::KeyRejected;
+                        } else if accounts_failed || state.accounts_failed || state.catalog_failed {
+                            effective_setup = SetupStatus::Unreachable;
+                        } else if state.setup == SetupStatus::Ready {
+                            effective_setup = SetupStatus::Ready;
                         }
                     }
                 }

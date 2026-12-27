@@ -1237,6 +1237,103 @@ describe('every app there is', () => {
     expect(catalogReads).toHaveLength(3)
     expect(clean(tile('Slack'))).toContain('Connect')
   })
+
+  it('tests that a failed catalog refresh on Try again falls back to overview apps and server search', async () => {
+    await mountAll('connectors-accounts')
+    expect(heading()).toBe('More apps · 148')
+
+    overview = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+    })
+    await settle()
+
+    overview = async () => fixture('connectors-accounts')
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await click(button('Try again'))
+
+    expect(catalogReads).toHaveLength(2)
+    expect(clean(section('Your apps'))).toContain('work@example.test')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+  })
+
+  it('tests that a failed stale catalog refresh on revisit falls back and recovers on the next visit', async () => {
+    // 1. Stale plan_required catalog fails on revisit.
+    catalog = async () => fixture('connectors-catalog-plan-required')
+    overview = async () => {
+      const ov = fixture<ConnectorsOverview>('connectors-accounts')
+      return {
+        ...ov,
+        connectors: ov.connectors.map((c) => ({
+          ...c,
+          addAccount: 'plan_required' as const,
+        })),
+      }
+    }
+    await mount()
+    expect(catalogReads).toHaveLength(1)
+    await act(async () => root.render(null))
+
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await open()
+    expect(catalogReads).toHaveLength(2)
+    expect(heading()).toBe('More apps')
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+    await act(async () => root.render(null))
+
+    // 2. Stale allowed catalog (> 10 min) fails on revisit, then recovers immediately on next visit.
+    queries.length = 0
+    await mountAll('connectors-accounts')
+    const readsAfterMount = catalogReads.length
+    await act(async () => root.render(null))
+
+    client.setQueryData(
+      ['api', 'connectors-catalog'],
+      fixture('connectors-catalog-ready'),
+      { updatedAt: Date.now() - 660_000 },
+    )
+    catalog = async () => {
+      throw new TypeError('Failed to fetch')
+    }
+    await open()
+    expect(catalogReads).toHaveLength(readsAfterMount + 1)
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+    await act(async () => root.render(null))
+
+    catalog = async () => fixture('connectors-catalog-ready')
+    await open()
+    expect(catalogReads).toHaveLength(readsAfterMount + 2)
+    expect(heading()).toBe('More apps · 148')
+  })
+
+  it('tests that a non-ready catalog reply with cached apps falls back to overview apps and server search', async () => {
+    await mountAll('connectors-accounts', 'connectors-catalog-unreachable')
+    expect(heading()).toBe('More apps')
+    expect(names()).toEqual(['Slack'])
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await type(box(), 'jira')
+    await settle(SPOKEN)
+    expect(queries).toContain('jira')
+  })
 })
 
 describe('keyboard', () => {
