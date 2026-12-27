@@ -8,7 +8,7 @@
  * never guesses a parent script from row order or timestamps.
  */
 
-import { describeStep, isSdkRun } from '@/lib/step-sentences'
+import { describeStep, isSdkRun, stepResultMeta } from '@/lib/step-sentences'
 import type { ToolDispatchRow } from '@/modules/api/audit.hooks'
 import { ApiResponseError } from '@/modules/api/client'
 
@@ -64,7 +64,7 @@ export function logEntryText(row: ToolDispatchRow, startedAt: number): string {
   ]
     .filter(Boolean)
     .join('  ')
-  return [head, row.url, row.argsJson, row.resultMeta]
+  return [head, row.url, row.argsJson, stepResultMeta(row)]
     .filter(Boolean)
     .join('\n')
 }

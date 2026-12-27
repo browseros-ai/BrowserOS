@@ -306,6 +306,11 @@ function pageLabel(
 
 export function isBehindTheScenes(dispatch: RecordedCall): boolean {
   const { tool, args } = normalizeCall(dispatch)
+  if (tool === 'browser_target') {
+    const meta = parseMeta(dispatch.resultMeta)
+    if (meta.isError === true && meta.browserMethod === 'neo.selectProfile')
+      return false
+  }
   if (ALWAYS_HIDDEN.has(tool) || BROWSER_CHECKS.has(tool)) return true
   if (LISTING_TOOLS.has(tool)) {
     const action = stringArg(args, 'action') ?? 'list'
@@ -392,6 +397,44 @@ function describeNavigation(tool: string, args: Args, page?: string): string {
   return target ? `Opened ${target}` : 'Opened a new page'
 }
 
+/** Only the server can link an uncaught error to an operation. Never show
+ * raw diagnostic data or infer what event a script was waiting for. */
+function scriptFailure(row: ToolDispatchRow, meta: Args) {
+  if (
+    meta.isError !== true ||
+    meta.cancelled === true ||
+    meta.cancellationKind ||
+    connectorStepOf(meta)
+  )
+    return
+  const script = isSdkRun(row) && Boolean(stringArg(meta, 'sdkRunId'))
+  switch (meta.scriptFailure) {
+    case 'invalidProfile':
+      if (
+        script ||
+        (row.parentDispatchId &&
+          row.toolName === 'browser_target' &&
+          meta.browserMethod === 'neo.selectProfile')
+      )
+        return 'invalidProfile'
+      break
+    case 'eventTimeout':
+      if (script || (row.parentDispatchId && row.toolName === 'sdk.operation'))
+        return 'eventTimeout'
+      break
+  }
+}
+
+/** Keep expanded and copied details on the same closed vocabulary as the
+ * sentence. Other audit fields, including legacy rows, retain their bytes. */
+export function stepResultMeta(row: ToolDispatchRow) {
+  const meta = parseMeta(row.resultMeta)
+  if (!Object.hasOwn(meta, 'scriptFailure') || scriptFailure(row, meta))
+    return row.resultMeta
+  const { scriptFailure: _unknown, ...rest } = meta
+  return JSON.stringify(rest)
+}
+
 /** One recorded call as a past-tense sentence. */
 export function describeStep(dispatch: ToolDispatchRow): string {
   const meta = parseMeta(dispatch.resultMeta)
@@ -404,6 +447,22 @@ export function describeStep(dispatch: ToolDispatchRow): string {
   const connector = connectorStepOf(meta)
   if (connector) return describeConnectorStep(connector)
   if (meta.isError === true) {
+    switch (scriptFailure(dispatch, meta)) {
+      case 'invalidProfile':
+        return dispatch.toolName === 'run'
+          ? 'Invalid profile selection. Check the profile ID or use an exact, unique name.'
+          : 'Profile selection failed in this script'
+      case 'eventTimeout':
+        return dispatch.toolName === 'run'
+          ? 'Timed out waiting for a browser event. Check what happened before retrying.'
+          : 'The event wait timed out in this script'
+    }
+    if (
+      dispatch.toolName === 'browser_target' &&
+      meta.browserMethod === 'neo.selectProfile'
+    ) {
+      return 'Couldn’t select the browser profile'
+    }
     const where = hostOf(dispatch.url) ?? page
     return where ? `Something went wrong on ${where}` : 'Something went wrong'
   }
@@ -570,6 +629,30 @@ function sdkRunKey(
   return undefined
 }
 
+/** Collapse the repeated failure only in summaries. Keep orphaned, caught
+ * and ambiguous steps visible even if runs were interleaved or truncated. */
+export function repeatedScriptFailures(dispatches: readonly ToolDispatchRow[]) {
+  const parents = new Map<string, ReturnType<typeof scriptFailure>>()
+  const repeated = new Set<ToolDispatchRow>()
+  for (const row of dispatches) {
+    if (!row.dispatchKey || !isSdkRun(row)) continue
+    const key = `${row.sessionId}\0${row.dispatchKey}`
+    parents.set(
+      key,
+      parents.has(key)
+        ? undefined
+        : scriptFailure(row, parseMeta(row.resultMeta)),
+    )
+  }
+  for (const row of dispatches) {
+    if (!row.parentDispatchId) continue
+    const reason = parents.get(`${row.sessionId}\0${row.parentDispatchId}`)
+    if (reason && reason === scriptFailure(row, parseMeta(row.resultMeta)))
+      repeated.add(row)
+  }
+  return repeated
+}
+
 /** Resolve correlation before rendering because records from different runs can interleave. */
 function indexRunParents(dispatches: readonly ToolDispatchRow[]) {
   const sdkParents = new Set<string>()
@@ -643,6 +726,7 @@ export function describeSteps(
   options: { includeHidden?: boolean } = {},
 ): DescribedSteps {
   const { sdkParents, parentsWithChildren } = indexRunParents(dispatches)
+  const repeated = repeatedScriptFailures(dispatches)
   const steps: DescribedStep[] = []
   let hiddenCount = 0
   let previousContext: StepContext | undefined
@@ -659,6 +743,7 @@ export function describeSteps(
     const next = dispatches[index + 1]
     // The SDK parent carries the failure even when all its operations succeeded.
     const hidden =
+      repeated.has(dispatch) ||
       isBehindTheScenes(dispatch) ||
       (dispatch.toolName === 'run' &&
         (runKey === undefined

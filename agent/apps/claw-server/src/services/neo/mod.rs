@@ -536,11 +536,12 @@ impl NeoEngine {
         {
             match sdk.operations(id).await {
                 Ok(rows) => {
+                    let escaping = outcome.escaping_error();
                     return rows
                         .into_iter()
                         .map(|row| {
                             let page = outcome.page_states.get(&row.id);
-                            RunOperation::from_trace(row, page)
+                            RunOperation::from_trace(row, page, escaping.as_ref())
                         })
                         .collect();
                 }

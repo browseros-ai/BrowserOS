@@ -3134,3 +3134,143 @@ async fn dragged_group_receives_zero_writes_from_original_strict_pin_and_keeps_c
     }
     Ok(())
 }
+
+/// Check the same public rows that History reads, including redaction on a
+/// host callback and an SDK operation that share no audit tool name.
+#[tokio::test]
+async fn history_links_only_the_failure_that_escaped_the_script() -> anyhow::Result<()> {
+    let world = World::new(
+        vec![
+            profile("primary", "Personal", "Default", true),
+            profile("second", "Shared", "Profile 2", true),
+            profile("third", "Shared", "Profile 3", true),
+        ],
+        vec![normal_window(10, "primary", Some("Default"), true)],
+        vec![tab(
+            101,
+            10,
+            Some("primary"),
+            Some("Default"),
+            "https://example.test/",
+        )],
+    );
+    let h = DesktopHarness::start(world, true).await?;
+    let session = h.connect("history").await?;
+    let selected = h.run(&session,
+        "await neo.selectProfile({name:'Personal'}); return (await neo.getProfile()).nextRun.binding.browserProfileId"
+    ).await?;
+    assert_eq!(DesktopHarness::run_json(&selected), "primary");
+    for name in ["profile-canary", "Shared"] {
+        let reply = h
+            .run(
+                &session,
+                &format!("return await neo.selectProfile({{name:'{name}'}})"),
+            )
+            .await?;
+        assert_eq!(
+            reply["_meta"]["com.browseros.neo/run"]["error"]["code"],
+            "invalid_input"
+        );
+        let current = h
+            .run(
+                &session,
+                "return (await neo.getProfile()).binding.browserProfileId",
+            )
+            .await?;
+        assert_eq!(
+            DesktopHarness::run_json(&current),
+            "primary",
+            "a rejected selection keeps the binding"
+        );
+    }
+    let wait = "await Promise.all([page.waitForEvent('download',{timeout:100}), neo.getProfile()])";
+    let timeout = h.run(&session, wait).await?;
+    assert_eq!(
+        timeout["_meta"]["com.browseros.neo/run"]["error"]["code"],
+        "wait_timeout"
+    );
+    let caught = h
+        .run(
+            &session,
+            &format!("try {{ {wait} }} catch {{ return true }}"),
+        )
+        .await?;
+    assert_eq!(DesktopHarness::run_json(&caught), true);
+    let thrown = h
+        .run(
+            &session,
+            &format!("try {{ {wait} }} catch {{ throw new Error('throw-canary') }}"),
+        )
+        .await?;
+    assert_eq!(thrown["isError"], true);
+    let script = h.run(&session, "throw new Error('script-canary')").await?;
+    assert_eq!(script["isError"], true);
+
+    let base = h.base_url.trim_end_matches("/mcp");
+    let log: Value = h
+        .http
+        .get(format!("{base}/api/v1/sessions/{session}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let public = log.to_string();
+    for secret in [
+        "profile-canary",
+        "throw-canary",
+        "script-canary",
+        "profile_not_found",
+        "profile_ambiguous",
+        timeout["_meta"]["com.browseros.neo/run"]["error"]["operationId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing operation ID"))?,
+    ] {
+        assert!(
+            !public.contains(secret),
+            "a private error detail reached the session"
+        );
+    }
+    let rows = log["dispatches"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing dispatches"))?;
+    let mut parents = std::collections::BTreeMap::new();
+    let mut children = Vec::new();
+    let mut failed_runs = 0;
+    let mut failed_steps = 0;
+    for row in rows {
+        let meta: Value = serde_json::from_str(row["resultMeta"].as_str().unwrap_or("{}"))?;
+        if meta["isError"] != true {
+            assert!(meta.get("scriptFailure").is_none());
+            continue;
+        }
+        if row["toolName"] == "run" {
+            failed_runs += 1;
+            if let Some(reason) = meta["scriptFailure"].as_str() {
+                parents.insert(row["dispatchKey"].to_string(), reason.to_owned());
+            }
+        } else {
+            failed_steps += 1;
+            if let Some(reason) = meta["scriptFailure"].as_str() {
+                assert_eq!(row["argsJson"], r#"["[redacted]"]"#);
+                match reason {
+                    "invalidProfile" => assert_eq!(meta["browserMethod"], "neo.selectProfile"),
+                    "eventTimeout" => assert_eq!(row["toolName"], "sdk.operation"),
+                    _ => anyhow::bail!("unexpected History diagnosis"),
+                }
+                children.push((row["parentDispatchId"].to_string(), reason.to_owned()));
+            }
+        }
+    }
+    assert_eq!(
+        (failed_runs, failed_steps),
+        (5, 5),
+        "retain caught and parent-only errors"
+    );
+    assert_eq!((parents.len(), children.len()), (3, 3));
+    for (parent, reason) in children {
+        assert_eq!(parents.remove(&parent), Some(reason));
+    }
+    h.shutdown().await;
+    Ok(())
+}

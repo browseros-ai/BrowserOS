@@ -378,6 +378,76 @@ describe('SDK run audit rows', () => {
     }
   }
 
+  it('explains failed scripts once and identifies their exact steps in All steps', () => {
+    const profile = { isError: true, scriptFailure: 'invalidProfile' }
+    const event = { isError: true, scriptFailure: 'eventTimeout' }
+    const parent = sdkRun('run-1', { meta: profile })
+    const second = sdkRun('run-2', { meta: event })
+    const child = {
+      ...sdkChild('browser_target'),
+      resultMeta: JSON.stringify({
+        ...profile,
+        browserMethod: 'neo.selectProfile',
+      }),
+    }
+    const wait = {
+      ...sdkChild('sdk.operation', { parentDispatchId: 'run-2' }),
+      resultMeta: JSON.stringify(event),
+    }
+    const caught = {
+      ...wait,
+      dispatchId: nextId++,
+      resultMeta: JSON.stringify({ isError: true }),
+    }
+    const rows = [parent, second, caught, child, wait]
+    expect(describeStep(parent)).toContain('exact, unique name')
+    expect(describeStep(second)).toContain('waiting for a browser event')
+    expect(describeSteps(rows).steps.map((step) => step.dispatchIds)).toEqual([
+      [parent.dispatchId],
+      [second.dispatchId],
+      [caught.dispatchId],
+    ])
+    const all = describeSteps(rows, { includeHidden: true }).steps
+    expect(all).toHaveLength(5)
+    expect(all.every((step) => step.isError)).toBe(true)
+    expect(all[3]?.sentence).toBe('Profile selection failed in this script')
+    expect(all[4]?.sentence).toBe('The event wait timed out in this script')
+    expect(describeSteps([wait]).steps).toHaveLength(1)
+    expect(
+      describeSteps([second, { ...wait, sessionId: 'other' }]).steps,
+    ).toHaveLength(2)
+    expect(
+      describeSteps([second, { ...second, dispatchId: nextId++ }, wait]).steps,
+    ).toHaveLength(3)
+  })
+
+  it('never invents a cause for legacy, cancelled or unknown error metadata', () => {
+    const legacy = call('browser_target', {
+      meta: { isError: true, browserMethod: 'neo.selectProfile' },
+    })
+    expect(describeStep(legacy)).toBe('Couldn’t select the browser profile')
+    for (const scriptFailure of [
+      'secret-canary',
+      { code: 'eventTimeout' },
+      null,
+    ]) {
+      expect(
+        describeStep(sdkRun('r', { meta: { isError: true, scriptFailure } })),
+      ).toBe('Something went wrong')
+    }
+    expect(
+      describeStep(
+        sdkRun('r', {
+          meta: {
+            isError: true,
+            cancelled: true,
+            scriptFailure: 'eventTimeout',
+          },
+        }),
+      ),
+    ).toBe('The step was cancelled')
+  })
+
   it('keeps a failed run before its successful children in the normal rail', () => {
     const run = sdkRun('run-1', { meta: { isError: true } })
     const child = sdkChild('read', {

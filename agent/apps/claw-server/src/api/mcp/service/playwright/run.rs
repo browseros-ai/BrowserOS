@@ -272,6 +272,16 @@ async fn execute(
     }
     // The SDK bypasses the catalog observer. Attach source through the same
     // desktop-only path, keeping scripts and return values out of shared rows.
+    let mut result_meta = json!({
+        "isError": result.is_error.unwrap_or(false),
+        "cancelled": cancelled,
+        (SDK_RUN_ID_KEY): sdk_run_id,
+        "taskName": if sensitive { None } else { task_name },
+        "contentSummary": format!("{} block(s)", result.content.len()),
+    });
+    if let Some(reason) = operations.iter().find_map(|op| op.script_failure) {
+        result_meta["scriptFailure"] = json!(reason);
+    }
     let mut event = AuditEvent::without_preview(RecordToolDispatchInput {
         agent_id: started.session.convo_id().as_str().to_string(),
         slug: started.session.agent().slug().to_string(),
@@ -284,14 +294,7 @@ async fn execute(
         url: None,
         title: None,
         args_json: json!({"code": "[redacted]"}).to_string(),
-        result_meta: json!({
-            "isError": result.is_error.unwrap_or(false),
-            "cancelled": cancelled,
-            (SDK_RUN_ID_KEY): sdk_run_id,
-            "taskName": if sensitive { None } else { task_name },
-            "contentSummary": format!("{} block(s)", result.content.len()),
-        })
-        .to_string(),
+        result_meta: result_meta.to_string(),
         duration_ms,
         created_at: Some(created_at),
         dispatch_id: dispatch_id.clone(),
