@@ -336,6 +336,7 @@ describe('computeAffectedSuites', () => {
       pkg('@browseros/claw-app', 'apps/claw-app'),
       pkg('@browseros/claw-onboard', 'apps/claw-onboard'),
       pkg('@browseros/app-onboard', 'apps/app-onboard'),
+      pkg('@browseros/firefox-sync', 'apps/firefox-sync'),
       pkg('@browseros/build-server-tools', 'packages/build-server-tools'),
       pkg('@browseros/claw-server', 'apps/claw-server'),
       pkg('@browseros/neo-server', 'crates/neo-sdk/neo-server'),
@@ -380,7 +381,7 @@ describe('selectSuites', () => {
   it('partitions every harness suite once, in catalogue order', () => {
     const affected = computeAffectedSuites([], ['.github/workflows/test.yml'])
     const { selected, deferred } = selectSuites('pull_request', affected)
-    expect(selected).toHaveLength(19)
+    expect(selected).toHaveLength(20)
     expect(selected).toEqual(all.filter((s) => !extended.includes(s.suite)))
     expect(deferred).toEqual(extended)
     expect([...selected.map((s) => s.suite), ...deferred].sort()).toEqual(
@@ -428,7 +429,7 @@ describe('selectSuites', () => {
         deferred: [],
       })
     }
-    expect(new Set(all.map((s) => s.suite)).size).toBe(23)
+    expect(new Set(all.map((s) => s.suite)).size).toBe(24)
   })
 
   it('rejects unsupported events and a missing PR base before discovery', () => {

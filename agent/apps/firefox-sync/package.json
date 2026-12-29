@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "bun src/cli.ts",
-    "test": "bun test ./tests",
+    "test": "bun run ../../scripts/run-bun-test.ts --cwd=./apps/firefox-sync ./apps/firefox-sync/tests",
     "typecheck": "tsc --noEmit"
   }
 }

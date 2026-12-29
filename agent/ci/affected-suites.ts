@@ -101,6 +101,13 @@ export const SUITES: Record<string, SuiteConfig> = {
     needs_browser: false,
     needs_rust: false,
   },
+  'firefox-sync': {
+    suite: 'firefox-sync',
+    command: '(cd apps/firefox-sync && bun run test)',
+    junit_path: 'test-results/firefox-sync.xml',
+    needs_browser: false,
+    needs_rust: false,
+  },
   'agent-cursor': {
     suite: 'agent-cursor',
     command: '(cd packages/agent-cursor && bun run test)',
@@ -215,6 +222,7 @@ const PACKAGE_SUITES: Record<string, string[]> = {
   '@browseros/claw-app': ['claw-app'],
   '@browseros/claw-onboard': ['claw-onboard'],
   '@browseros/app-onboard': ['app-onboard'],
+  '@browseros/firefox-sync': ['firefox-sync'],
   '@browseros/agent-cursor': ['agent-cursor', 'build'],
   '@browseros/neo-playwright-js': ['browseros-playwright-js'],
   // The build suite exercises scripts/build, which uses build-server-tools, so
