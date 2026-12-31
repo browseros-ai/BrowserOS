@@ -1,39 +1,28 @@
-use crate::{
-    CdpError, CdpEvent, ConnectionLoss, EventStream, RawReply, SessionId, TargetedEvents,
-    discovery::discover_websocket_url,
-    inbound::{self, Envelope, Inbound, Unreadable},
-    raw_reply::UNREADABLE_REPLY,
-};
-use futures_util::{
-    SinkExt, StreamExt,
-    future::BoxFuture,
-    stream::{SplitSink, SplitStream},
-};
-use serde::{Serialize, de::DeserializeOwned};
+use crate::discovery::discover_websocket_url;
+use crate::inbound::{self, Envelope, Inbound, Unreadable};
+use crate::raw_reply::UNREADABLE_REPLY;
+use crate::{CdpError, CdpEvent, ConnectionLoss, EventStream, RawReply, SessionId, TargetedEvents};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use socket2::SockRef;
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
-};
-use tokio::{
-    net::TcpStream,
-    sync::{Mutex, Notify, broadcast, mpsc, oneshot},
-    task::JoinHandle,
-    time::{sleep, timeout},
-};
-use tokio_tungstenite::{
-    WebSocketStream, client_async_with_config,
-    tungstenite::{
-        Message, Utf8Bytes,
-        client::IntoClientRequest,
-        protocol::{CloseFrame, WebSocketConfig},
-    },
-};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 use tracing::{debug, info, warn};
 use url::{Host, Url};
 
@@ -342,22 +331,16 @@ impl CdpClient {
         deadline: ReplyDeadline,
     ) -> Result<RawReply, CdpError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let mut frame = serde_json::Map::new();
-        frame.insert("id".to_string(), Value::from(id));
-        frame.insert("method".to_string(), Value::from(method.to_string()));
-        frame.insert("params".to_string(), params);
-        if let Some(session) = session {
-            frame.insert(
-                "sessionId".to_string(),
-                Value::from(session.as_str().to_string()),
-            );
-        }
+        let mut frame = String::with_capacity(96 + method.len());
+        write_frame_head(&mut frame, id, method);
+        serde_json::to_writer(FrameWriter(&mut frame), &params)?;
+        finish_frame(&mut frame, session);
         self.send_frame(
             expected_epoch,
             id,
             method,
             session,
-            Message::Text(Value::Object(frame).to_string().into()),
+            Message::Text(frame.into()),
             deadline,
         )
         .await
@@ -374,8 +357,21 @@ impl CdpClient {
         P: Serialize,
         R: DeserializeOwned,
     {
-        let value = serde_json::to_value(params)?;
-        self.send_raw(method, value, session).await?.decode()
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut frame = String::with_capacity(96 + method.len());
+        write_frame_head(&mut frame, id, method);
+        serde_json::to_writer(FrameWriter(&mut frame), &params)?;
+        finish_frame(&mut frame, session);
+        self.send_frame(
+            None,
+            id,
+            method,
+            session,
+            Message::Text(frame.into()),
+            ReplyDeadline::Request,
+        )
+        .await?
+        .decode()
     }
 
     /// Sends parameters already encoded as JSON, and returns the result as the browser's text,
@@ -412,16 +408,16 @@ impl CdpClient {
         params_json: &str,
         session: Option<&SessionId>,
     ) -> Result<String, CdpError> {
-        let _validated: Value = serde_json::from_str(params_json)?;
+        // Check the caller's JSON without building a `Value` tree for it: the text goes into
+        // the frame untouched, so only well-formedness is needed before writing.
+        let _validated: IgnoredAny = serde_json::from_str(params_json)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let method_json = serde_json::to_string(method)?;
-        let mut frame = format!("{{\"id\":{id},\"method\":{method_json},\"params\":{params_json}");
-        if let Some(session) = session {
-            let session_json = serde_json::to_string(session.as_str())?;
-            frame.push_str(",\"sessionId\":");
-            frame.push_str(&session_json);
-        }
-        frame.push('}');
+        let mut frame = String::with_capacity(
+            96 + method.len() + params_json.len() + session.map_or(0, |id| id.as_str().len()),
+        );
+        write_frame_head(&mut frame, id, method);
+        frame.push_str(params_json);
+        finish_frame(&mut frame, session);
         let response = self
             .send_frame(
                 expected_epoch,
@@ -973,6 +969,55 @@ async fn reject_detached(inner: &Arc<Inner>, detached: &str) {
         if let Some(request) = pending.remove(&id) {
             let _ = request.reply.send(Err(CdpError::SessionGone));
         }
+    }
+}
+
+/// Appends `{"id":<id>,"method":"<method>","params":` to `frame`, leaving the value to follow.
+fn write_frame_head(frame: &mut String, id: u64, method: &str) {
+    let _ = write!(frame, "{{\"id\":{id},\"method\":");
+    push_json_string(frame, method);
+    frame.push_str(",\"params\":");
+}
+
+/// Appends the optional session and closes the frame.
+fn finish_frame(frame: &mut String, session: Option<&SessionId>) {
+    if let Some(session) = session {
+        frame.push_str(",\"sessionId\":");
+        push_json_string(frame, session.as_str());
+    }
+    frame.push('}');
+}
+
+/// Appends `value` as a JSON string. Commands and session ids are almost always plain ASCII
+/// without escapes, which goes straight into the frame; anything else takes serde's escaping.
+fn push_json_string(out: &mut String, value: &str) {
+    if value
+        .bytes()
+        .all(|byte| byte >= 0x20 && byte != b'"' && byte != b'\\')
+    {
+        out.push('"');
+        out.push_str(value);
+        out.push('"');
+        return;
+    }
+    if let Ok(encoded) = serde_json::to_string(value) {
+        out.push_str(&encoded);
+    }
+}
+
+/// Writes serde_json's output straight into a `String` instead of a temporary one or a `Value` tree.
+struct FrameWriter<'a>(&'a mut String);
+
+impl io::Write for FrameWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(buf)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.0.push_str(text);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
