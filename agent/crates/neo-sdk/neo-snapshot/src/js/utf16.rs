@@ -3,6 +3,10 @@ use std::borrow::Cow;
 /// `s.length`: UTF-16 code units, one for each character up to U+FFFF and two above it. Rust's
 /// `str::len` counts UTF-8 bytes, and `chars().count()` counts characters.
 pub(crate) fn units(s: &str) -> usize {
+    if s.is_ascii() {
+        // One unit per byte.
+        return s.len();
+    }
     s.chars().map(char::len_utf16).sum()
 }
 
@@ -11,6 +15,9 @@ pub(crate) fn units(s: &str) -> usize {
 /// splits a character. On a string of whole characters that is its longest prefix of at most
 /// `max` units.
 pub(crate) fn prefix_between_characters(s: &str, max: usize) -> &str {
+    if s.is_ascii() {
+        return s.get(..max).unwrap_or(s);
+    }
     let mut taken = 0;
     for (index, character) in s.char_indices() {
         taken += character.len_utf16();
@@ -47,6 +54,9 @@ pub(crate) fn prefix_as_javascript(s: &str, max: usize) -> Cow<'_, str> {
 /// second half of a surrogate pair, JavaScript's result starts with that half alone; it is
 /// written as U+FFFD, one unit.
 pub(crate) fn skip_units(s: &str, n: usize) -> Cow<'_, str> {
+    if s.is_ascii() {
+        return Cow::Borrowed(s.get(n..).unwrap_or_default());
+    }
     let mut skipped = 0;
     for (index, character) in s.char_indices() {
         if skipped == n {

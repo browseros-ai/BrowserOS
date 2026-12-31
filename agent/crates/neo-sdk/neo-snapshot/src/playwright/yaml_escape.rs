@@ -15,6 +15,37 @@ pub(crate) enum YamlEscape {
 }
 
 impl YamlEscape {
+    /// How many UTF-16 units [`Self::write`] would append for `text`, without writing it.
+    pub(crate) fn written_units(self, text: &str) -> usize {
+        if !needs_quotes(text) {
+            return js::units(text);
+        }
+        match self {
+            Self::Key => {
+                let mut units = 2;
+                for character in text.chars() {
+                    units += if character == '\'' {
+                        2
+                    } else {
+                        character.len_utf16()
+                    };
+                }
+                units
+            }
+            Self::Value => {
+                let mut units = 2;
+                for character in text.chars() {
+                    match character {
+                        '\\' | '"' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => units += 2,
+                        '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' => units += 4,
+                        _ => units += character.len_utf16(),
+                    }
+                }
+                units
+            }
+        }
+    }
+
     /// Appends `text` to `out` as upstream writes it in this place.
     pub(crate) fn write(self, text: &str, out: &mut String) {
         if !needs_quotes(text) {
@@ -92,6 +123,23 @@ fn needs_quotes(text: &str) -> bool {
 
 /// The tests of `yamlStringNeedsQuotes` that look anywhere in the string, in one pass.
 fn has_quoted_character_or_pair(text: &str) -> bool {
+    if text.is_ascii() {
+        let is_space = |byte: u8| matches!(byte, b'\t'..=b'\r' | b' ');
+        let mut previous: Option<u8> = None;
+        for &byte in text.as_bytes() {
+            // The ASCII members of the classes: a control is anything below 0x20 except the
+            // tab, or DEL.
+            let control = (byte < 0x20 && byte != b'\t') || byte == 0x7f;
+            let flow = matches!(byte, b'{' | b'}' | b'`');
+            let mapping = matches!(previous, Some(b'\n' | b':')) && is_space(byte);
+            let comment = previous.is_some_and(is_space) && byte == b'#';
+            if control || flow || mapping || comment {
+                return true;
+            }
+            previous = Some(byte);
+        }
+        return false;
+    }
     let mut previous: Option<char> = None;
     for character in text.chars() {
         // `/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/` and `/[\n\r]/`: together, every control

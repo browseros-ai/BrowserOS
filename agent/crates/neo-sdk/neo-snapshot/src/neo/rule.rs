@@ -1,66 +1,12 @@
 use crate::aria_node::{AriaChild, AriaNode};
 use crate::js;
 
-/// Roles an agent acts on: the list desktop Neo's clickable observer uses.
-const INTERACTIVE: &[&str] = &[
-    "button",
-    "link",
-    "textbox",
-    "checkbox",
-    "radio",
-    "combobox",
-    "listbox",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "option",
-    "searchbox",
-    "slider",
-    "spinbutton",
-    "switch",
-    "tab",
-    "treeitem",
-];
-
-/// Fields keep their state visible even when the engine gives them no pointer target.
-pub(super) const FIELD: &[&str] = &[
-    "textbox",
-    "searchbox",
-    "spinbutton",
-    "slider",
-    "combobox",
-    "listbox",
-    "checkbox",
-    "radio",
-    "switch",
-    "menuitemcheckbox",
-    "menuitemradio",
-];
-
-/// Regions an agent can scope a snapshot to (the cut line names one), so their refs print. A
-/// cut `mode: 'full'` text offers them too.
-pub(crate) const SECTION: &[&str] = &[
-    "banner",
-    "navigation",
-    "main",
-    "complementary",
-    "contentinfo",
-    "search",
-    "form",
-    "region",
-    "article",
-    "iframe",
-];
-
 /// The roles the cap keeps whole past its cut, in Neo's default format and in `mode: 'full'`:
 /// blocks whose text says what the controls around them mean (an error, a confirm question), so
 /// their text prints even in the interactive form, and a cut never hides them. Part of the
 /// interface because the run description says so in words, and its test compares its prose with
 /// this value.
 pub const KEPT_ROLES: &[&str] = &["dialog", "alertdialog", "alert", "status"];
-
-/// The kept blocks whose line always prints its ref: an agent scopes to a dialog.
-const KEPT_WITH_REF: &[&str] = &["dialog", "alertdialog"];
 
 /// One child as the walk meets it: a run of text, or a node. A top-level node and a node in a
 /// `children` array are both met as a node.
@@ -77,6 +23,49 @@ impl<'a> From<&'a AriaChild> for Child<'a> {
             AriaChild::Node(node) => Self::Node(node),
         }
     }
+}
+
+/// The roles the cap keeps whole past its cut: blocks whose text says what the controls around
+/// them mean (an error, a confirm question), so their text prints even in the interactive form,
+/// and a cut never hides them.
+pub(crate) fn is_kept_role(role: &str) -> bool {
+    matches!(role, "dialog" | "alertdialog" | "alert" | "status")
+}
+
+/// The regions an agent can scope a snapshot to (the cut line names one), so their refs print. A
+/// cut `mode: 'full'` text offers them too.
+pub(crate) fn is_section_role(role: &str) -> bool {
+    matches!(
+        role,
+        "banner"
+            | "navigation"
+            | "main"
+            | "complementary"
+            | "contentinfo"
+            | "search"
+            | "form"
+            | "region"
+            | "article"
+            | "iframe"
+    )
+}
+
+/// A field keeps its state visible even when the engine gives it no pointer target.
+pub(super) fn is_field(role: &str) -> bool {
+    matches!(
+        role,
+        "textbox"
+            | "searchbox"
+            | "spinbutton"
+            | "slider"
+            | "combobox"
+            | "listbox"
+            | "checkbox"
+            | "radio"
+            | "switch"
+            | "menuitemcheckbox"
+            | "menuitemradio"
+    )
 }
 
 /// Which of the format's rules prints a child: the first that matches, in the TypeScript's order
@@ -109,9 +98,9 @@ impl<'a> Rule<'a> {
         let role = node.role.as_str();
         if role == "text" {
             Self::Piece(node.text.as_deref().unwrap_or_default())
-        } else if KEPT_ROLES.contains(&role) {
+        } else if is_kept_role(role) {
             Self::Kept(node)
-        } else if SECTION.contains(&role) {
+        } else if is_section_role(role) {
             Self::Section(node)
         } else if role == "heading" {
             Self::Heading(node)
@@ -133,17 +122,37 @@ pub(super) fn actionable(node: &AriaNode) -> bool {
 
 /// `fieldWithoutRef`: a field the engine gave no ref.
 pub(super) fn field_without_ref(node: &AriaNode) -> bool {
-    node.r#ref.is_none() && FIELD.contains(&node.role.as_str())
+    node.r#ref.is_none() && is_field(&node.role)
 }
 
 /// `keptRef`: a kept block's line prints its ref always for a dialog, and for an alert or a
 /// status only when it is actionable (a toast the user can click).
 pub(super) fn kept_ref(node: &AriaNode) -> bool {
-    KEPT_WITH_REF.contains(&node.role.as_str()) || actionable(node)
+    matches!(node.role.as_str(), "dialog" | "alertdialog") || actionable(node)
 }
 
+/// Roles an agent acts on: the list desktop Neo's clickable observer uses.
 pub(super) fn interactive(role: &str) -> bool {
-    INTERACTIVE.contains(&role)
+    matches!(
+        role,
+        "button"
+            | "link"
+            | "textbox"
+            | "checkbox"
+            | "radio"
+            | "combobox"
+            | "listbox"
+            | "menuitem"
+            | "menuitemcheckbox"
+            | "menuitemradio"
+            | "option"
+            | "searchbox"
+            | "slider"
+            | "spinbutton"
+            | "switch"
+            | "tab"
+            | "treeitem"
+    )
 }
 
 /// `shownText`: a node's own `text` as Neo's formats print it, the default format and

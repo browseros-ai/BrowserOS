@@ -18,8 +18,7 @@
 
 use crate::aria_node::{AriaChild, AriaNode};
 use crate::cap::{MaxTokens, Offer, Printed, Section, cap, join, partial_head};
-use crate::js;
-use crate::neo::{KEPT_ROLES, SECTION, on_top_head, section_label, unmarked_head};
+use crate::neo::{is_kept_role, is_section_role, on_top_head, section_label, unmarked_head};
 use crate::playwright::{IframeText, TreeLine, tree_lines, yaml_lines};
 use crate::snapshot::Snapshot;
 
@@ -96,7 +95,8 @@ fn printed(lines: Vec<TreeLine<'_>>) -> Vec<Printed> {
     let mut ends = vec![lines.len(); lines.len()];
     let mut open: Vec<(usize, usize)> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let indent = js::units(&line.text) - js::units(js::trim_start(&line.text));
+        // Every line is built with its indentation of ASCII spaces, then a non-space prefix.
+        let indent = line.text.bytes().take_while(|&byte| byte == b' ').count();
         while let Some(&(opened, opened_indent)) = open.last() {
             if opened_indent < indent {
                 break;
@@ -115,8 +115,8 @@ fn printed(lines: Vec<TreeLine<'_>>) -> Vec<Printed> {
         .map(|(index, (TreeLine { text, node }, end))| {
             let has_ref = text.contains("[ref=");
             let (kept_end, section) = match node {
-                Some(node) if KEPT_ROLES.contains(&node.role.as_str()) => (Some(end), None),
-                Some(node) if SECTION.contains(&node.role.as_str()) && end > index + 1 => (
+                Some(node) if is_kept_role(&node.role) => (Some(end), None),
+                Some(node) if is_section_role(&node.role) && end > index + 1 => (
                     None,
                     node.r#ref.as_ref().map(|r#ref| Section {
                         r#ref: r#ref.clone(),

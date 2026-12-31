@@ -1,9 +1,11 @@
+use std::rc::Rc;
+
 use crate::cap::Printed;
 use crate::snapshot::Snapshot;
 
 use super::hidden::Hidden;
 use super::on_top::OnTop;
-use super::printer::{Inert, Omissions, Partials, Printer};
+use super::printer::{Inert, Mode, Omissions, Partials, Printer};
 use super::rule::Child;
 
 /// How one walk prints the page.
@@ -32,14 +34,31 @@ pub(super) struct Walked {
 /// `walk`: the page in one form. What a whole-view layer holds first, always with its text,
 /// then the rest of the page as a new text run, then the frames not read whose iframe printed no
 /// line.
-pub(super) fn walk(snapshot: &Snapshot, form: WalkForm) -> Walked {
-    let on_top = OnTop::of(snapshot);
+pub(super) fn printer(snapshot: &Snapshot, form: WalkForm) -> Printer<'_> {
+    printer_with(snapshot, form, false)
+}
+
+/// A printer that measures the lines' joined length without keeping element lines' text.
+pub(super) fn measured_units(snapshot: &Snapshot, form: WalkForm) -> usize {
+    printer_with(snapshot, form, true).joined_units()
+}
+
+fn printer_with(snapshot: &Snapshot, form: WalkForm, measure: bool) -> Printer<'_> {
+    let on_top = Rc::new(OnTop::of(snapshot));
     let inert = if form.inert {
         Inert::Listed
     } else {
         Inert::Omitted(Omissions::default())
     };
-    let mut printer = Printer::new(form.urls, Partials::of(&snapshot.partial), inert, &on_top);
+    let mut printer = Printer::new(
+        Mode {
+            urls: form.urls,
+            measure,
+        },
+        Partials::of(&snapshot.partial),
+        inert,
+        Rc::clone(&on_top),
+    );
     if !on_top.first.is_empty() {
         // One walk per held node, each with its own mark: a walk prints all of its children
         // before it returns, so the lines come out as one walk would print them.
@@ -50,5 +69,9 @@ pub(super) fn walk(snapshot: &Snapshot, form: WalkForm) -> Walked {
     }
     printer.walk(on_top.rest(&snapshot.tree), 0, form.text, Hidden::No);
     printer.comment_unplaced_partials();
-    printer.finish()
+    printer
+}
+
+pub(super) fn walk(snapshot: &Snapshot, form: WalkForm) -> Walked {
+    printer(snapshot, form).finish()
 }

@@ -3,7 +3,7 @@ use crate::js;
 use crate::neo::shown_text;
 use crate::snapshot::{PartialFrame, Snapshot};
 
-use super::node_text::{NodeAlone, node_text, text_line};
+use super::node_text::{NodeAlone, node_text_in, text_line};
 
 /// One line of Playwright's text, with the node whose key line it is. A text line, the lines
 /// under a key and a comment have none.
@@ -39,7 +39,8 @@ enum Step<'a> {
 /// `prelude/snapshot.ts`), whose output it must equal byte for byte.
 pub(crate) fn tree_text(snapshot: &Snapshot) -> String {
     let lines = yaml_lines(snapshot, IframeText::Fallback);
-    let mut text = String::new();
+    let length: usize = lines.iter().map(|line| line.text.len()).sum();
+    let mut text = String::with_capacity(length + lines.len().saturating_sub(1));
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             text.push('\n');
@@ -71,21 +72,21 @@ where
     Tree::IntoIter: DoubleEndedIterator,
 {
     let mut lines = Vec::new();
-    // One node's own text, reused for every node.
+    // One node's own text and key, reused for every node.
     let mut own = String::new();
+    let mut key_buf = String::new();
     let mut steps: Vec<(Step<'_>, usize)> = tree
         .into_iter()
         .rev()
         .map(|node| (Step::Node(node), 0))
         .collect();
     while let Some((step, depth)) = steps.pop() {
-        let indent = "  ".repeat(depth);
         own.clear();
         let node = match step {
             Step::Text(text) => {
                 text_line(text, &mut own);
                 lines.push(TreeLine {
-                    text: format!("{indent}{own}"),
+                    text: line_headed(depth, &own, ""),
                     node: None,
                 });
                 continue;
@@ -94,7 +95,7 @@ where
             Step::Node(node) if node.role == "text" => {
                 text_line(node.text.as_deref().unwrap_or_default(), &mut own);
                 lines.push(TreeLine {
-                    text: format!("{indent}{own}"),
+                    text: line_headed(depth, &own, ""),
                     node: None,
                 });
                 continue;
@@ -105,12 +106,13 @@ where
             IframeText::Fallback => node.text.as_deref(),
             IframeText::Dropped => shown_text(node),
         };
-        node_text(
+        node_text_in(
             &NodeAlone {
                 text,
                 ..NodeAlone::from(node)
             },
             &mut own,
+            &mut key_buf,
         );
         // Alone, a node whose children print under it has no text, url or placeholder, so
         // upstream printed it as a leaf, without the colon.
@@ -122,12 +124,12 @@ where
         let key = own_lines.next().unwrap_or_default();
         let colon = if opens_children { ":" } else { "" };
         lines.push(TreeLine {
-            text: format!("{indent}{key}{colon}"),
+            text: line_headed(depth, key, colon),
             node: Some(node),
         });
         for line in own_lines {
             lines.push(TreeLine {
-                text: format!("{indent}{line}"),
+                text: line_headed(depth, line, ""),
                 node: None,
             });
         }
@@ -143,6 +145,17 @@ where
         }
     }
     lines
+}
+
+/// One line at `depth`: two spaces per level, then `text` and `tail`, in one allocation.
+fn line_headed(depth: usize, text: &str, tail: &str) -> String {
+    let mut line = String::with_capacity(depth * 2 + text.len() + tail.len());
+    for _ in 0..depth {
+        line.push_str("  ");
+    }
+    line.push_str(text);
+    line.push_str(tail);
+    line
 }
 
 /// `yamlLines`: `lines` with each partial frame's comment two spaces under its iframe's line, and
