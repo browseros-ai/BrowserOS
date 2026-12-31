@@ -8,27 +8,23 @@
 //! A child frame that cannot be read becomes a [`FrameError`] naming the stage it stopped at,
 //! instead of vanishing from an otherwise successful capture.
 
+use super::clickable::{ClickableDocument, find_clickables};
 use super::{
     AxTreeResult, CaptureContext, DescribeNodeResult, GetFrameTreeResult, Observer,
-    clickable::{ClickableDocument, find_clickables},
     collect_frame_documents,
 };
-use crate::{
-    CoreError, FrameId, PageId, ProtocolSession,
-    frames::FrameTarget,
-    snapshot::{
-        AxNode, DocumentId, FrameError, FrameOwner, FrameReadReason, FrameReadStage, IframeStitch,
-    },
+use crate::frames::FrameTarget;
+use crate::snapshot::{
+    AxNode, DocumentId, FrameError, FrameOwner, FrameReadReason, FrameReadStage, IframeStitch,
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use crate::{CoreError, FrameId, PageId, ProtocolSession};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
-use serde_json::json;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Semaphore;
 
 const MAX_IN_FLIGHT_REQUESTS: usize = 8;
@@ -126,7 +122,7 @@ impl SnapshotBudget {
     where
         R: DeserializeOwned,
     {
-        self.run(session.send(method, params)).await
+        self.run(session.send_value_decoded(method, params)).await
     }
 
     /// Holds one permit while `call` awaits a single CDP response.
@@ -519,18 +515,15 @@ async fn revalidate_document_after_acquisition(
 #[cfg(test)]
 mod tests {
     use super::{CaptureContext, CaptureTrace, SnapshotBudget, SnapshotStage};
+    use crate::connection::CdpConnection;
+    use crate::frames::FrameTarget;
     use crate::observer::clickable::DomSnapshots;
-    use crate::{
-        CoreError, FrameId, PageId, ProtocolSession, SessionId, connection::CdpConnection,
-        frames::FrameTarget,
-    };
+    use crate::{CoreError, FrameId, PageId, ProtocolSession, SessionId};
     use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
     use futures_util::future::BoxFuture;
     use serde_json::{Value, json};
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 
     #[derive(Debug, Clone)]
