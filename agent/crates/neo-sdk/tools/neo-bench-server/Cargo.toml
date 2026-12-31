@@ -1,0 +1,19 @@
+[package]
+name = "neo-bench-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Starts neo-server on a fake browser (test support) as a local, offline MCP endpoint for neo-bench"
+
+# Its own workspace like snapshot-bench: a measuring tool run by hand, never part of the SDK gate.
+[workspace]
+
+[dependencies]
+neo-server = { path = "../../neo-server", features = ["test-support"] }
+serde_json = "1"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "signal", "net", "io-util", "time"] }
+
+[profile.dev]
+# Same disk-saving profile as the SDK workspace: no debug info, no incremental cache.
+debug = false
+incremental = false
