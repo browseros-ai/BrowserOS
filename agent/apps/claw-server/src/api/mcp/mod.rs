@@ -22,6 +22,7 @@ use rmcp::transport::streamable_http_server::{
 use std::{sync::Arc, time::Duration};
 
 pub use service::ClawMcpService;
+pub use session_handle::boot_id;
 /// Builds the shared MCP service used by both streamable HTTP and stdio.
 #[must_use]
 pub fn browser_mcp_service(state: AppState) -> ClawMcpService {

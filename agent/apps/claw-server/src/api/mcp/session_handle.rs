@@ -21,7 +21,7 @@ use rmcp::{
     model::{CallToolResult, ContentBlock, JsonObject, MetaObject, Tool},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 pub(super) const MAX_MINT_ATTEMPTS: usize = 128;
@@ -37,6 +37,32 @@ const FIELD: &str = "session";
 /// `_meta` key the handle is returned under, namespaced by owner per the MCP `_meta`
 /// convention. For clients that read it programmatically; models never see `_meta`.
 const META_KEY: &str = "com.browseros.neo/session";
+/// `_meta` key carrying this process's boot id. Stamped on every result, modern or legacy,
+/// so an agent can tell a server restart from a lost session or a closed page (#4028, #4033).
+const BOOT_META_KEY: &str = "com.browseros.neo/boot";
+static BOOT_ID: OnceLock<String> = OnceLock::new();
+
+/// Random identifier for this server process incarnation. Stable for the whole process,
+/// fresh on every restart, compact enough for content lines and `_meta`.
+#[must_use]
+pub fn boot_id() -> &'static str {
+    BOOT_ID
+        .get_or_init(|| Uuid::new_v4().simple().to_string())
+        .as_str()
+}
+
+/// Stamps the boot id on a tool result, including legacy results with no session handle.
+pub(super) fn stamp_boot(
+    result: Result<CallToolResult, McpError>,
+) -> Result<CallToolResult, McpError> {
+    result.map(|mut call_result| {
+        call_result.meta.get_or_insert_with(MetaObject::new).insert(
+            BOOT_META_KEY.to_string(),
+            Value::String(boot_id().to_owned()),
+        );
+        call_result
+    })
+}
 const SESSION_ARG_DESCRIPTION: &str = "Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.";
 const OUTPUT_DESCRIPTION: &str =
     "This browser session's handle. Pass it as the `session` argument on every following call.";
@@ -87,6 +113,7 @@ pub(super) fn attach(
     handle: Option<SessionId>,
     presented: Option<SessionId>,
 ) -> Result<CallToolResult, McpError> {
+    let result = stamp_boot(result);
     let Some(handle) = handle else {
         return result;
     };
@@ -105,17 +132,18 @@ pub(super) fn attach(
         if let Some(Value::Object(structured)) = call_result.structured_content.as_mut() {
             structured.insert(FIELD.to_string(), Value::String(handle.clone()));
         }
+        let boot = boot_id();
         let line = if echoed {
             // The current call demonstrates continuity. Keep a recent visible copy for
             // content-only clients without repeating an instruction they already followed.
-            format!("[browseros-neo session: {handle}]")
+            format!("[browseros-neo session: {handle} boot: {boot}]")
         } else if replaced {
             format!(
-                "[browseros-neo session: {handle}. The handle you sent is no longer active, so this call continued in a new session. Pass this exact value as the `session` argument from now on, and stop sending the previous one.]"
+                "[browseros-neo session: {handle} boot: {boot}. The handle you sent is no longer active, so this call continued in a new session. Pass this exact value as the `session` argument from now on, and stop sending the previous one.]"
             )
         } else {
             format!(
-                "[browseros-neo session: {handle}. Pass this exact value as the `session` argument on every following call to keep this browser session and its tab ownership.]"
+                "[browseros-neo session: {handle} boot: {boot}. Pass this exact value as the `session` argument on every following call to keep this browser session and its tab ownership.]"
             )
         };
         call_result.content.push(ContentBlock::text(line));
@@ -264,7 +292,10 @@ mod tests {
 
         // An agent that presented the handle it got back is not told anything unusual.
         let text = text_of(&attached(ok(), "same", Some("same"))?);
-        assert_eq!(text, "ok\n[browseros-neo session: same]");
+        assert_eq!(
+            text,
+            format!("ok\n[browseros-neo session: same boot: {}]", boot_id())
+        );
         Ok(())
     }
 
@@ -279,7 +310,10 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         assert_eq!(
             text_of(&result),
-            "page is closed\n[browseros-neo session: 0123abcd]"
+            format!(
+                "page is closed\n[browseros-neo session: 0123abcd boot: {}]",
+                boot_id()
+            )
         );
         assert_eq!(
             result.meta.as_ref().and_then(|meta| meta.get(META_KEY)),
@@ -297,7 +331,12 @@ mod tests {
         )
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         assert_eq!(result.structured_content, Some(json!({ "ok": true })));
-        assert!(result.meta.is_none());
+        let meta = result
+            .meta
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing meta"))?;
+        assert_eq!(meta.get(META_KEY), None);
+        assert_eq!(meta.get(BOOT_META_KEY), Some(&json!(boot_id())));
         assert_eq!(result.content.len(), 1);
         Ok(())
     }

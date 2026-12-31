@@ -633,6 +633,10 @@ async fn mcp_stateless_disabled_run_keeps_the_session_handle() -> anyhow::Result
     let handle = first["result"]["_meta"]["com.browseros.neo/session"].clone();
     assert!(handle.is_string());
     assert_eq!(handle.as_str().map(str::len), Some(8));
+    let first_boot = first["result"]["_meta"]["com.browseros.neo/boot"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing boot stamp: {first}"))?;
+    assert!(!first_boot.is_empty());
     let first_text = first["result"]["content"].to_string();
     assert!(first_text.contains("Playwright engine has not been started"));
     assert!(first_text.contains("Pass this exact value"));
@@ -653,14 +657,22 @@ async fn mcp_stateless_disabled_run_keeps_the_session_handle() -> anyhow::Result
         second["result"]["_meta"]["com.browseros.neo/session"],
         handle
     );
+    let boot = second["result"]["_meta"]["com.browseros.neo/boot"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing boot stamp: {second}"))?;
+    assert_eq!(
+        boot, first_boot,
+        "boot id must be stable within one process"
+    );
     let compact = format!(
-        "[browseros-neo session: {}]",
+        "[browseros-neo session: {} boot: {boot}]",
         handle.as_str().unwrap_or_default()
     );
     assert!(
         second["result"]["content"]
             .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == compact))
+            .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == compact)),
+        "{second}"
     );
     assert!(
         !second["result"]["content"]
