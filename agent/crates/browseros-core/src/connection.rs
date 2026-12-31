@@ -5,8 +5,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::sync::{broadcast, mpsc};
 
 pub const EXCLUDED_URL_PREFIXES: &[&str] = &[
@@ -372,6 +372,14 @@ impl ProtocolSession {
     #[must_use]
     pub fn same_session(&self, other: &Self) -> bool {
         self.session_id == other.session_id
+    }
+
+    /// Identity of the exact transport object behind this handle, for caches of state derived
+    /// from its sessions. The weak reference keeps that allocation alive while a cache entry
+    /// exists, so a later connection cannot reuse its address; reconnects change the epoch.
+    pub(crate) fn cache_connection(&self) -> (usize, Weak<dyn CdpConnection>) {
+        let key = Arc::as_ptr(&self.connection) as *const () as usize;
+        (key, Arc::downgrade(&self.connection))
     }
 
     /// Socket incarnation for identifying a renderer alongside its session ID.
