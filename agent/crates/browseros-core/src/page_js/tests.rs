@@ -166,15 +166,14 @@ async fn tests_that_isolated_eval_runs_in_the_browseros_world_of_the_top_frame()
 
     assert_eq!((first.as_str(), second.as_str()), ("first", "second"));
     let calls = connection.calls()?;
-    // The top frame is looked up once for the session; the world is asked for on every call so a
-    // navigation between calls cannot leave a stale context behind.
+    // The top frame is looked up once; the first isolated eval creates the world and installs
+    // its token, and the second reuses that verified context without another create round trip.
     assert_eq!(
         methods(&calls),
         [
             "Page.getFrameTree",
             "Page.createIsolatedWorld",
             "Runtime.evaluate",
-            "Page.createIsolatedWorld",
             "Runtime.evaluate",
         ]
     );
@@ -183,6 +182,467 @@ async fn tests_that_isolated_eval_runs_in_the_browseros_world_of_the_top_frame()
         json!({ "frameId": "main", "worldName": "browseros" })
     );
     assert_eq!(calls[2].params["contextId"], 7);
+    assert_eq!(calls[3].params["contextId"], 7);
+    assert!(
+        calls[3].params["expression"]
+            .as_str()
+            .is_some_and(|expression| expression.contains("probe()"))
+    );
+    Ok(())
+}
+
+/// The marker a wrapper throws when its cached context no longer holds the world token.
+fn world_marker(wrapper: &str) -> String {
+    let prefix = "throw \"__browserosWorldGone:";
+    let start = wrapper.find(prefix).expect("marker in wrapper") + prefix.len();
+    let end = wrapper[start..].find('"').expect("marker end") + start;
+    wrapper[start..end].to_owned()
+}
+
+fn cdp_thrown(message: &str) -> Value {
+    json!({
+        "result": { "type": "string", "value": message },
+        "exceptionDetails": {
+            "text": "Uncaught",
+            "exception": { "type": "string", "value": message }
+        }
+    })
+}
+
+#[tokio::test]
+async fn tests_that_a_cached_context_without_the_world_token_is_replaced()
+-> Result<(), Box<dyn std::error::Error>> {
+    let connection = TestConnection::new([
+        ("Page.getFrameTree", top_frame("main")),
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({ "result": { "value": "first" } }),
+        ),
+    ]);
+    let session = session(&connection, "isolated-world-token-mismatch");
+
+    let first: String = isolated(&session).eval("probe()").await?;
+    assert_eq!(first, "first");
+    let calls = connection.calls()?;
+    let marker = world_marker(calls[2].params["expression"].as_str().unwrap_or_default());
+    drop(calls);
+
+    // The second call's cached context now throws the mismatch marker; the next create makes a
+    // fresh world and the original expression runs there.
+    connection.push(
+        "Runtime.evaluate",
+        cdp_thrown(&format!("__browserosWorldGone:{marker}")),
+    )?;
+    connection.push(
+        "Page.createIsolatedWorld",
+        json!({ "executionContextId": 8 }),
+    )?;
+    connection.push(
+        "Runtime.evaluate",
+        json!({ "result": { "value": "recovered" } }),
+    )?;
+
+    let second: String = isolated(&session).eval("probe()").await?;
+    assert_eq!(second, "recovered");
+    let calls = connection.calls()?;
+    assert_eq!(
+        methods(&calls),
+        [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+            "Runtime.evaluate",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+        ]
+    );
+    assert_eq!(calls[3].params["contextId"], 7);
+    assert!(calls[4].params.get("contextId").is_none());
+    assert_eq!(calls[5].params["contextId"], 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_a_stale_cached_eval_context_is_replaced_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let connection = TestConnection::new([
+        ("Page.getFrameTree", top_frame("main")),
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({ "result": { "value": "first" } }),
+        ),
+    ]);
+    let session = session(&connection, "isolated-cached-stale");
+
+    let first: String = isolated(&session).eval("probe()").await?;
+    assert_eq!(first, "first");
+    connection.push(
+        "Runtime.evaluate",
+        cdp_error("Cannot find context with specified id"),
+    )?;
+    connection.push(
+        "Page.createIsolatedWorld",
+        json!({ "executionContextId": 8 }),
+    )?;
+    connection.push(
+        "Runtime.evaluate",
+        json!({ "result": { "value": "fresh" } }),
+    )?;
+
+    let second: String = isolated(&session).eval("probe()").await?;
+    assert_eq!(second, "fresh");
+    let calls = connection.calls()?;
+    assert_eq!(
+        methods(&calls),
+        [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+            "Runtime.evaluate",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+        ]
+    );
+    assert!(calls[4].params.get("contextId").is_none());
+    assert_eq!(calls[5].params["contextId"], 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_a_throwing_isolated_eval_keeps_the_installed_world()
+-> Result<(), Box<dyn std::error::Error>> {
+    let connection = TestConnection::new([
+        ("Page.getFrameTree", top_frame("main")),
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({
+                "result": { "type": "object" },
+                "exceptionDetails": { "text": "Uncaught", "exception": { "description": "Error: boom" } }
+            }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({ "result": { "value": "again" } }),
+        ),
+    ]);
+    let session = session(&connection, "isolated-eval-throws");
+
+    let first = isolated(&session).eval::<Value>("boom()").await;
+    assert!(matches!(first, Err(CoreError::PageScript(message)) if message == "Error: boom"));
+    let second: String = isolated(&session).eval("probe()").await?;
+    assert_eq!(second, "again");
+    let calls = connection.calls()?;
+    assert_eq!(
+        methods(&calls),
+        [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+            "Runtime.evaluate",
+        ]
+    );
+    assert_eq!(calls[2].params["contextId"], 7);
+    assert_eq!(calls[3].params["contextId"], 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_a_cached_call_once_replaces_a_stale_world_before_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let connection = TestConnection::new([
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "DOM.resolveNode",
+            json!({ "object": { "objectId": "node-one" } }),
+        ),
+        (
+            "Runtime.callFunctionOn",
+            json!({ "result": { "value": "one" } }),
+        ),
+        ("Runtime.releaseObject", json!({})),
+    ]);
+    let session = session(&connection, "isolated-call-once-stale");
+    let frame = FrameId("main".into());
+
+    let one: String = isolated(&session)
+        .in_frame(&frame)
+        .call_once(42, "function(){return this.tagName}", &[])
+        .await?;
+    assert_eq!(one, "one");
+    connection.push(
+        "DOM.resolveNode",
+        cdp_error("Cannot find context with specified id"),
+    )?;
+    connection.push(
+        "Page.createIsolatedWorld",
+        json!({ "executionContextId": 8 }),
+    )?;
+    connection.push(
+        "DOM.resolveNode",
+        json!({ "object": { "objectId": "node-fresh" } }),
+    )?;
+    connection.push(
+        "Runtime.callFunctionOn",
+        json!({ "result": { "value": "two" } }),
+    )?;
+    connection.push("Runtime.releaseObject", json!({}))?;
+
+    let two: String = isolated(&session)
+        .in_frame(&frame)
+        .call_once(42, "function(){return this.tagName}", &[])
+        .await?;
+    assert_eq!(two, "two");
+    let calls = connection.calls()?;
+    assert_eq!(
+        methods(&calls),
+        [
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+            "DOM.resolveNode",
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+        ]
+    );
+    assert_eq!(calls[4].params["executionContextId"], 7);
+    assert_eq!(calls[6].params["executionContextId"], 8);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.method == "Runtime.callFunctionOn")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_isolated_call_reuses_its_world_without_another_create()
+-> Result<(), Box<dyn std::error::Error>> {
+    let connection = TestConnection::new([
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "DOM.resolveNode",
+            json!({ "object": { "objectId": "node-one" } }),
+        ),
+        (
+            "DOM.resolveNode",
+            json!({ "object": { "objectId": "node-two" } }),
+        ),
+        (
+            "Runtime.callFunctionOn",
+            json!({ "result": { "value": "one" } }),
+        ),
+        (
+            "Runtime.callFunctionOn",
+            json!({ "result": { "value": "two" } }),
+        ),
+        ("Runtime.releaseObject", json!({})),
+        ("Runtime.releaseObject", json!({})),
+    ]);
+    let session = session(&connection, "isolated-call-cache");
+    let frame = FrameId("main".into());
+
+    let one: String = isolated(&session)
+        .in_frame(&frame)
+        .call(42, "function(){return this.tagName}", &[])
+        .await?;
+    let two: String = isolated(&session)
+        .in_frame(&frame)
+        .call(42, "function(){return this.tagName}", &[])
+        .await?;
+
+    assert_eq!((one.as_str(), two.as_str()), ("one", "two"));
+    let calls = connection.calls()?;
+    assert_eq!(
+        methods(&calls),
+        [
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+        ]
+    );
+    assert_eq!(calls[1].params["executionContextId"], 7);
+    assert_eq!(calls[4].params["executionContextId"], 7);
+    let test_fresh = calls[2].params["functionDeclaration"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(test_fresh.contains("__browseros_world_"));
+    assert!(test_fresh.contains("function(){return this.tagName}"));
+    assert!(test_fresh.contains(OTHER_DOCUMENT));
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_a_cached_call_world_mismatch_reruns_only_in_a_fresh_world()
+-> Result<(), Box<dyn std::error::Error>> {
+    let connection = TestConnection::new([
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "DOM.resolveNode",
+            json!({ "object": { "objectId": "node-one" } }),
+        ),
+        (
+            "Runtime.callFunctionOn",
+            json!({ "result": { "value": "one" } }),
+        ),
+        ("Runtime.releaseObject", json!({})),
+    ]);
+    let session = session(&connection, "isolated-call-token-mismatch");
+    let frame = FrameId("main".into());
+
+    let one: String = isolated(&session)
+        .in_frame(&frame)
+        .call(42, "function(){return this.tagName}", &[])
+        .await?;
+    assert_eq!(one, "one");
+    let calls = connection.calls()?;
+    let marker = world_marker(
+        calls[2].params["functionDeclaration"]
+            .as_str()
+            .unwrap_or_default(),
+    );
+    drop(calls);
+
+    connection.push(
+        "DOM.resolveNode",
+        json!({ "object": { "objectId": "node-stale" } }),
+    )?;
+    connection.push(
+        "Runtime.callFunctionOn",
+        cdp_thrown(&format!("__browserosWorldGone:{marker}")),
+    )?;
+    connection.push("Runtime.releaseObject", json!({}))?;
+    connection.push(
+        "Page.createIsolatedWorld",
+        json!({ "executionContextId": 8 }),
+    )?;
+    connection.push(
+        "DOM.resolveNode",
+        json!({ "object": { "objectId": "node-fresh" } }),
+    )?;
+    connection.push(
+        "Runtime.callFunctionOn",
+        json!({ "result": { "value": "two" } }),
+    )?;
+    connection.push("Runtime.releaseObject", json!({}))?;
+
+    let two: String = isolated(&session)
+        .in_frame(&frame)
+        .call(42, "function(){return this.tagName}", &[])
+        .await?;
+    assert_eq!(two, "two");
+    let calls = connection.calls()?;
+    assert_eq!(
+        methods(&calls),
+        [
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+            "Page.createIsolatedWorld",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObject",
+        ]
+    );
+    assert_eq!(calls[4].params["executionContextId"], 7);
+    assert_eq!(calls[8].params["executionContextId"], 8);
+    assert!(
+        calls[5].params["functionDeclaration"]
+            .as_str()
+            .is_some_and(|declaration| {
+                declaration.contains("__browserosWorldGone") && declaration.contains("this.tagName")
+            })
+    );
+    assert!(
+        calls[9].params["functionDeclaration"]
+            .as_str()
+            .is_some_and(|declaration| declaration.contains("Object.defineProperty"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_that_isolated_world_cache_is_scoped_to_one_connection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let first = TestConnection::new([
+        ("Page.getFrameTree", top_frame("main")),
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 7 }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({ "result": { "value": "first" } }),
+        ),
+    ]);
+    let second = TestConnection::new([
+        ("Page.getFrameTree", top_frame("main")),
+        (
+            "Page.createIsolatedWorld",
+            json!({ "executionContextId": 9 }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({ "result": { "value": "second" } }),
+        ),
+    ]);
+    let one = session(&first, "shared-session-id");
+    let two = session(&second, "shared-session-id");
+
+    let answer_one: String = isolated(&one).eval("probe()").await?;
+    let answer_two: String = isolated(&two).eval("probe()").await?;
+
+    assert_eq!(
+        (answer_one.as_str(), answer_two.as_str()),
+        ("first", "second")
+    );
+    assert_eq!(
+        methods(&first.calls()?),
+        [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+        ]
+    );
+    // The top-frame cache is process-wide per session id, so the second connection creates
+    // its own world without asking for the frame again; its cached world is not shared.
+    assert_eq!(
+        methods(&second.calls()?),
+        ["Page.createIsolatedWorld", "Runtime.evaluate"]
+    );
     Ok(())
 }
 

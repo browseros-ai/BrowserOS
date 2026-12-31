@@ -7,7 +7,7 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_PAUSE_MS: u64 = 2_000;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
@@ -95,47 +95,70 @@ fn handler<'a>(
         if let Some(result) = pending_dialog_result(ctx, PageId(args.page)) {
             return Ok(Some(result));
         }
-        let page = ctx.browser.page_session(PageId(args.page)).await?;
-        let expression = match args.wait_for {
-            WaitFor::Text => format!(
-                "(document.body?.innerText ?? '').includes({})",
-                serde_json::to_string(&value)?
-            ),
-            WaitFor::Selector => format!(
-                "!!document.querySelector({})",
-                serde_json::to_string(&value)?
-            ),
-            WaitFor::Time => String::new(),
-        };
-        let deadline = Instant::now() + Duration::from_millis(timeout);
-        while Instant::now() < deadline {
-            ctx.throw_if_cancelled()?;
-            // A throwing predicate (an invalid selector) has not matched; keep polling.
-            let matched = match PageJs::isolated(&page.session)
-                .eval::<Option<bool>>(&expression)
-                .await
-            {
-                Ok(matched) => matched,
-                Err(CoreError::PageScript(_)) => None,
-                Err(error) => return Err(error.into()),
-            };
-            if matched == Some(true) {
-                return Ok(Some(text_result(
-                    format!("matched ({})", wait_for_name(&args.wait_for)),
-                    Some(json!({ "matched": true })),
-                )));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            abortable_delay(ctx, remaining.min(Duration::from_millis(300))).await?;
+        ctx.throw_if_cancelled()?;
+        if timeout == 0 {
+            return Ok(Some(timed_out(&args.wait_for, timeout)));
         }
-        Ok(Some(text_result(
-            format!(
-                "timed out after {timeout}ms waiting for {}",
-                wait_for_name(&args.wait_for)
-            ),
-            Some(json!({ "matched": false })),
-        )))
+        let page = ctx.browser.page_session(PageId(args.page)).await?;
+        let expression = wait_expression(&args.wait_for, &value, timeout)?;
+        // One in-page watcher observes DOM mutations and resolves on a match. Rust still races
+        // its own deadline and cancellation because background tabs throttle page timers, and
+        // terminates a dropped evaluation shortly after the timeout to release the observer.
+        let eval = PageJs::isolated(&page.session)
+            .timeout(Duration::from_millis(timeout))
+            .eval::<bool>(&expression);
+        tokio::pin!(eval);
+        let matched = tokio::select! {
+            () = ctx.cancel.cancelled() => return Err(crate::framework::ToolError::Cancelled),
+            () = tokio::time::sleep(Duration::from_millis(timeout)) => false,
+            result = &mut eval => match result {
+                Ok(matched) => matched,
+                Err(CoreError::PageScript(_)) => false,
+                Err(error) => return Err(error.into()),
+            },
+        };
+        if matched {
+            return Ok(Some(text_result(
+                format!("matched ({})", wait_for_name(&args.wait_for)),
+                Some(json!({ "matched": true })),
+            )));
+        }
+        Ok(Some(timed_out(&args.wait_for, timeout)))
     })
+}
+
+fn timed_out(wait_for: &WaitFor, timeout: u64) -> ToolResult {
+    text_result(
+        format!(
+            "timed out after {timeout}ms waiting for {}",
+            wait_for_name(wait_for)
+        ),
+        Some(json!({ "matched": false })),
+    )
+}
+
+/// Builds the in-page watcher: it checks immediately, then reacts to DOM mutations with a
+/// 300ms interval fallback (in case a mutation observer cannot be installed), and resolves
+/// `true` on a match or the final check after `timeout_ms`. A throwing predicate (an invalid
+/// selector) counts as unmatched and keeps waiting.
+fn wait_expression(
+    wait_for: &WaitFor,
+    value: &str,
+    timeout_ms: u64,
+) -> Result<String, serde_json::Error> {
+    let value = serde_json::to_string(value)?;
+    let predicate = match wait_for {
+        WaitFor::Text => {
+            format!("() => ((document.body && document.body.innerText) || '').includes({value})")
+        }
+        WaitFor::Selector => format!(
+            "() => {{ try {{ return !!document.querySelector({value}); }} catch (_) {{ return false; }} }}"
+        ),
+        WaitFor::Time => "() => false".to_string(),
+    };
+    Ok(format!(
+        "new Promise((resolve)=>{{const check={predicate};if(check()){{resolve(true);return;}}let observer=null,interval=null,timer=null,trailing=null,scheduled=false,done=false,last=0;const finish=(matched)=>{{if(done)return;done=true;try{{if(observer)observer.disconnect();}}catch(_){{}}if(interval!==null)clearInterval(interval);if(timer!==null)clearTimeout(timer);if(trailing!==null)clearTimeout(trailing);resolve(matched);}};const run=()=>{{if(done)return;scheduled=false;last=Date.now();if(check())finish(true);}};const request=()=>{{if(done||scheduled)return;const wait=50-(Date.now()-last);if(wait<=0){{run();return;}}scheduled=true;trailing=setTimeout(()=>{{trailing=null;run();}},wait);}};try{{observer=new MutationObserver(request);observer.observe(document.documentElement||document,{{subtree:true,childList:true,characterData:true,attributes:true}});}}catch(_){{}}interval=setInterval(()=>{{if(check())finish(true);}},300);timer=setTimeout(()=>finish(check()),{timeout_ms});}})"
+    ))
 }
 
 /// Resolves a for="time" pause: the requested ms (optionally capped by an explicit

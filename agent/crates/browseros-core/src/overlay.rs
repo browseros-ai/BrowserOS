@@ -359,7 +359,8 @@ mod tests {
             .find(|call| call.method == "Runtime.evaluate")
             .ok_or("missing evaluate")?;
         assert_eq!(evaluate.params["contextId"], 7);
-        let script = expression(evaluate);
+        // Isolated expressions travel inside the token-guard's JSON-encoded eval argument.
+        let script = expression(evaluate).replace("\\\"", "\"");
         assert!(script.contains("\"op\":\"show\""));
         assert!(script.contains("\"phase\":\"working\""));
         assert!(script.contains("\"width\":30.0"));
