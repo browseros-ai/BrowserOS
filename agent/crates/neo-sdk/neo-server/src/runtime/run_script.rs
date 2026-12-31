@@ -3,8 +3,8 @@
 use std::future::Future;
 use std::iter;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -22,6 +22,7 @@ use tokio::time;
 
 use super::fit_result::{self, ResultBlob};
 use super::install_web_globals::install_web_globals;
+use super::realm_pool::RealmPool;
 use super::{Bridge, RunInit, RunLogs};
 use crate::browser::PageRef;
 use crate::builtins::PLAYWRIGHT_PRELUDE;
@@ -60,6 +61,19 @@ const SETTLED_OK: &str = r#"{"ok":"#;
 /// Keep that stored-value boundary unchanged while classifying an overdeep return as the
 /// script's choice, before the parser can misreport it as a bootstrap defect.
 const MAX_RETURN_DEPTH: usize = 126;
+/// The bridge answer a native returns if called before a run binds to its pre-warmed realm.
+/// Trusted setup never calls it; the fallback keeps the promise contract if it ever did.
+const UNBOUND_ENVELOPE: &str = r#"{"err":{"code":"internal_error","owner":"neo","delivery":"unknown","retryable":false,"operationId":"","timeout":false,"message":"the JavaScript runtime is not bound to a run"},"pages":[]}"#;
+
+/// A realm that has evaluated the web globals, bootstrap and preludes but no agent code yet.
+/// One run consumes it once: its natives read the run's bridge through `slot` at call time.
+/// Field order drops the context before the runtime it belongs to (`JS_FreeRuntime` asserts on
+/// live contexts).
+pub(super) struct PrimedRealm {
+    context: AsyncContext,
+    runtime: AsyncRuntime,
+    slot: Arc<OnceLock<Arc<Bridge>>>,
+}
 
 /// One script to run. A plain data bag.
 #[derive(Debug)]
@@ -166,33 +180,83 @@ enum Thrown {
 ///
 /// Boxed as `Send` here, where the compiler can prove it: inside a spawned task it cannot see
 /// through rquickjs's `for<'js>` closure state, and the run task is spawned.
+#[cfg(test)]
 pub(crate) fn run_script<'a>(
     run: &'a Arc<RunCtx>,
     dispatcher: &'a Arc<Dispatcher>,
     script: Script,
 ) -> BoxFuture<'a, ScriptEnd> {
+    Box::pin(run_script_with_realm(run, dispatcher, script, None))
+}
+
+/// Runs `code` in a realm taken from the run service's pre-warmed pool; the realm is still
+/// fresh to this script, only its setup was done ahead of time. If the pool cannot build one,
+/// this falls back to a setup inline so the run reports the normal engine error.
+pub(crate) fn run_script_with_pool<'a>(
+    pool: &'a RealmPool,
+    run: &'a Arc<RunCtx>,
+    dispatcher: &'a Arc<Dispatcher>,
+    script: Script,
+) -> BoxFuture<'a, ScriptEnd> {
     Box::pin(async move {
-        let bridge = Arc::new(Bridge::new(Arc::clone(run), Arc::clone(dispatcher)));
-        let cause = Arc::new(HaltCause::default());
-        let mut blobs = Vec::new();
-        let outcome = match evaluate(run, &bridge, &cause, script).await {
-            Evaluated::Settled(json) => settle(&json, &bridge, &mut blobs),
-            Evaluated::Uncompiled(message) => {
-                ScriptOutcome::Failed(OperationError::script(ErrorCode::SYNTAX_ERROR, message))
-            }
-            Evaluated::Halted(message) => halted(run, cause.get(), &message),
-            Evaluated::Engine(message) => ScriptOutcome::Failed(OperationError::neo(
-                ErrorCode::INTERNAL_ERROR,
-                format_args!("the JavaScript runtime failed: {message}"),
-            )),
-            Evaluated::Unsettled => ScriptOutcome::Stopped,
-        };
-        ScriptEnd {
-            outcome,
-            logs: bridge.take_logs(),
-            blobs,
-        }
+        let primed = pool.take();
+        run_script_with_realm(run, dispatcher, script, primed).await
     })
+}
+
+pub(super) async fn run_script_with_realm(
+    run: &Arc<RunCtx>,
+    dispatcher: &Arc<Dispatcher>,
+    script: Script,
+    primed: Option<PrimedRealm>,
+) -> ScriptEnd {
+    let bridge = Arc::new(Bridge::new(Arc::clone(run), Arc::clone(dispatcher)));
+    let cause = Arc::new(HaltCause::default());
+    let mut blobs = Vec::new();
+    let outcome = match evaluate(run, &bridge, &cause, script, primed).await {
+        Evaluated::Settled(json) => settle(&json, &bridge, &mut blobs),
+        Evaluated::Uncompiled(message) => {
+            ScriptOutcome::Failed(OperationError::script(ErrorCode::SYNTAX_ERROR, message))
+        }
+        Evaluated::Halted(message) => halted(run, cause.get(), &message),
+        Evaluated::Engine(message) => ScriptOutcome::Failed(OperationError::neo(
+            ErrorCode::INTERNAL_ERROR,
+            format_args!("the JavaScript runtime failed: {message}"),
+        )),
+        Evaluated::Unsettled => ScriptOutcome::Stopped,
+    };
+    ScriptEnd {
+        outcome,
+        logs: bridge.take_logs(),
+        blobs,
+    }
+}
+
+/// Evaluates the realm setup (web globals, bootstrap, preludes) with natives that resolve the
+/// run's bridge only when called, so the result is a fresh realm a later run can bind to itself.
+pub(super) async fn build_primed_realm() -> Result<PrimedRealm, String> {
+    let runtime = AsyncRuntime::new().map_err(|error| error.to_string())?;
+    runtime.set_memory_limit(Defaults::JS_MEMORY_BYTES).await;
+    runtime.set_max_stack_size(Defaults::JS_STACK_BYTES).await;
+    let context = AsyncContext::full(&runtime)
+        .await
+        .map_err(|error| error.to_string())?;
+    let slot = Arc::new(OnceLock::new());
+    let primed = context
+        .async_with(async |ctx| prime_realm(&ctx, NativeHost::Slot(Arc::clone(&slot))))
+        .await;
+    match primed {
+        Ok(()) => Ok(PrimedRealm {
+            context,
+            runtime,
+            slot,
+        }),
+        Err(message) => {
+            drop(context);
+            drop(runtime);
+            Err(message)
+        }
+    }
 }
 
 /// The runtime's whole life, in the order QuickJS needs: the evaluation future, which holds
@@ -204,22 +268,45 @@ async fn evaluate(
     bridge: &Arc<Bridge>,
     cause: &Arc<HaltCause>,
     script: Script,
+    primed: Option<PrimedRealm>,
 ) -> Evaluated {
-    let runtime = match AsyncRuntime::new() {
-        Ok(runtime) => runtime,
-        Err(error) => return Evaluated::Engine(error.to_string()),
-    };
-    runtime.set_memory_limit(Defaults::JS_MEMORY_BYTES).await;
-    runtime.set_max_stack_size(Defaults::JS_STACK_BYTES).await;
     let clock = Arc::new(SliceClock::new());
-    runtime
-        .set_interrupt_handler(Some(interrupt_handler(run, &clock, cause)))
-        .await;
-    // full uses JS_NewContext, which installs QuickJS-ng's atob/btoa/DOMException.
-    // rquickjs's intrinsic::All omits them; web-global regression tests pin this contract.
-    let context = match AsyncContext::full(&runtime).await {
-        Ok(context) => context,
-        Err(error) => return Evaluated::Engine(error.to_string()),
+    let (context, runtime, prewarmed) = match primed {
+        Some(PrimedRealm {
+            context,
+            runtime,
+            slot,
+        }) => {
+            if slot.set(Arc::clone(bridge)).is_err() {
+                drop(context);
+                drop(runtime);
+                return Evaluated::Engine(
+                    "the pre-warmed JavaScript runtime was already bound".to_owned(),
+                );
+            }
+            runtime
+                .set_interrupt_handler(Some(interrupt_handler(run, &clock, cause)))
+                .await;
+            (context, runtime, true)
+        }
+        None => {
+            let runtime = match AsyncRuntime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => return Evaluated::Engine(error.to_string()),
+            };
+            runtime.set_memory_limit(Defaults::JS_MEMORY_BYTES).await;
+            runtime.set_max_stack_size(Defaults::JS_STACK_BYTES).await;
+            runtime
+                .set_interrupt_handler(Some(interrupt_handler(run, &clock, cause)))
+                .await;
+            // full uses JS_NewContext, which installs QuickJS-ng's atob/btoa/DOMException.
+            // rquickjs's intrinsic::All omits them; web-global regression tests pin this contract.
+            let context = match AsyncContext::full(&runtime).await {
+                Ok(context) => context,
+                Err(error) => return Evaluated::Engine(error.to_string()),
+            };
+            (context, runtime, false)
+        }
     };
     let frames = bridge.frame_versions_of(&script.pages);
     let init = RunInit::new(
@@ -236,7 +323,13 @@ async fn evaluate(
     let natives = Arc::clone(bridge);
     let evaluation = SliceTimed::new(
         clock,
-        context.async_with(async move |ctx| evaluate_in(&ctx, &natives, &code, &init).await),
+        context.async_with(async move |ctx| {
+            if prewarmed {
+                evaluate_primed_in(&ctx, &code, &init).await
+            } else {
+                evaluate_in(&ctx, &natives, &code, &init).await
+            }
+        }),
     );
     let evaluated = tokio::select! {
         biased;
@@ -261,6 +354,25 @@ async fn evaluate_in<'js>(
         Ok(prepared) => prepared,
         Err(evaluated) => return evaluated,
     };
+    run_agent(ctx, neo_run, main, init).await
+}
+
+/// The same end of the script for a realm whose setup was evaluated before the run started.
+async fn evaluate_primed_in<'js>(ctx: &Ctx<'js>, code: &str, init: &str) -> Evaluated {
+    let (neo_run, main) = match prepare_agent(ctx, code) {
+        Ok(prepared) => prepared,
+        Err(evaluated) => return evaluated,
+    };
+    run_agent(ctx, neo_run, main, init).await
+}
+
+/// Calls the bootstrap's `__neo.run` and awaits its settled JSON.
+async fn run_agent<'js>(
+    ctx: &Ctx<'js>,
+    neo_run: Function<'js>,
+    main: Function<'js>,
+    init: &str,
+) -> Evaluated {
     let promise: Promise<'js> = match neo_run.call((main, init.to_owned())).catch(ctx) {
         Ok(promise) => promise,
         Err(caught) => return Evaluated::Halted(caught.to_string()),
@@ -271,25 +383,40 @@ async fn evaluate_in<'js>(
     }
 }
 
-/// The realm, set up: `__neo.run` and the agent's compiled function. The function's parameters
-/// are the agent's API, named by the bootstrap and the preludes (`__neo.parameters()`), so the
-/// API never sits on the global object.
+/// The realm, set up: the natives and preludes, `__neo.run` and the agent's compiled function.
+/// The function's parameters are the agent's API, named by the bootstrap and the preludes
+/// (`__neo.parameters()`), so the API never sits on the global object.
 fn prepare<'js>(
     ctx: &Ctx<'js>,
     bridge: &Arc<Bridge>,
     code: &str,
 ) -> Result<(Function<'js>, Function<'js>), Evaluated> {
-    install(ctx, bridge)
+    prime_realm(ctx, NativeHost::Bound(Arc::clone(bridge))).map_err(Evaluated::Engine)?;
+    prepare_agent(ctx, code)
+}
+
+/// Evaluates the web globals, bootstrap and preludes with a realm whose natives can be bound to
+/// a bridge either now (a fresh realm) or when a pre-warmed realm is handed to its run.
+fn prime_realm(ctx: &Ctx<'_>, host: NativeHost) -> Result<(), String> {
+    install(ctx, host)
         .catch(ctx)
-        .map_err(|caught| engine(&caught))?;
+        .map_err(|caught| caught.to_string())?;
     install_web_globals(ctx, Defaults::JS_MEMORY_BYTES)
         .catch(ctx)
-        .map_err(|caught| Evaluated::Engine(format!("web_globals.js: {caught}")))?;
+        .map_err(|caught| format!("web_globals.js: {caught}"))?;
     for file in iter::once(&BOOTSTRAP).chain(PRELUDES) {
         ctx.eval_with_options::<(), _>(file.source, options(file.name))
             .catch(ctx)
-            .map_err(|caught| Evaluated::Engine(format!("{}: {caught}", file.name)))?;
+            .map_err(|caught| format!("{}: {caught}", file.name))?;
     }
+    Ok(())
+}
+
+/// The agent's function and `__neo.run` from a realm whose preludes are already evaluated.
+fn prepare_agent<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+) -> Result<(Function<'js>, Function<'js>), Evaluated> {
     let neo: Object<'js> = ctx
         .globals()
         .get("__neo")
@@ -317,34 +444,66 @@ fn prepare<'js>(
     Ok((neo_run, main))
 }
 
+/// Where a native's `Arc<Bridge>` comes from: a fresh realm's directly owned bridge, or the slot
+/// a pre-warmed realm binds to its run before the agent's code compiles.
+#[derive(Clone)]
+enum NativeHost {
+    Bound(Arc<Bridge>),
+    Slot(Arc<OnceLock<Arc<Bridge>>>),
+}
+
+impl NativeHost {
+    fn bridge(&self) -> Option<Arc<Bridge>> {
+        match self {
+            Self::Bound(bridge) => Some(Arc::clone(bridge)),
+            Self::Slot(slot) => slot.get().map(Arc::clone),
+        }
+    }
+}
+
 /// The only natives on the global object (runtime/tests.rs pins the realm's additions). Each
-/// closure owns an `Arc<Bridge>` and owned strings, never a JS value, so nothing JS-typed is
-/// held across an await or outlives the runtime.
-fn install(ctx: &Ctx<'_>, bridge: &Arc<Bridge>) -> rquickjs::Result<()> {
+/// closure owns an owned string or a slot/bridge handle, never a JS value, so nothing JS-typed
+/// is held across an await or outlives the runtime.
+fn install(ctx: &Ctx<'_>, host: NativeHost) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     let invoke = {
-        let bridge = Arc::clone(bridge);
+        let host = host.clone();
         move |name: String, input: String, site: String| {
             // rquickjs calls this closure at the script's call and spawns the future it returns,
             // which first runs when the realm next yields to Rust. So the door admits the call
             // here: a script that settles before it yields again, as one that never awaits an op
             // does, would otherwise leave that op with no id and no record.
-            let pending = bridge.submit(name, &input, &site);
-            let bridge = Arc::clone(&bridge);
-            async move { bridge.answer(pending).await }
+            let bridge = host.bridge();
+            let pending = bridge
+                .as_ref()
+                .map(|bridge| bridge.submit(name, &input, &site));
+            async move {
+                match (bridge, pending) {
+                    (Some(bridge), Some(pending)) => bridge.answer(pending).await,
+                    _ => UNBOUND_ENVELOPE.to_owned(),
+                }
+            }
         }
     };
     globals.set("__neo_invoke", Func::from(Async(invoke)))?;
     let log = {
-        let bridge = Arc::clone(bridge);
-        move |level: String, text: String| bridge.log(&level, text)
+        let host = host.clone();
+        move |level: String, text: String| {
+            if let Some(bridge) = host.bridge() {
+                bridge.log(&level, text);
+            }
+        }
     };
     globals.set("__neo_log", Func::from(log))?;
     let sleep = {
-        let bridge = Arc::clone(bridge);
+        let host = host;
         move |ms: f64| {
-            let bridge = Arc::clone(&bridge);
-            async move { bridge.sleep(ms).await }
+            let host = host.clone();
+            async move {
+                if let Some(bridge) = host.bridge() {
+                    bridge.sleep(ms).await;
+                }
+            }
         }
     };
     globals.set("__neo_sleep", Func::from(Async(sleep)))?;

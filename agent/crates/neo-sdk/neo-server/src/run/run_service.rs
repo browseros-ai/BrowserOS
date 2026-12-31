@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{io, mem};
 
+#[cfg(any(feature = "hosted-run", test))]
+use browseros_core::WithheldFeatures;
 use browseros_core::{BrowserView, CoreError, TabId};
 use neo_http::Settings;
 use neo_playwright::RunState;
@@ -25,6 +27,8 @@ use tokio_util::task::TaskTracker;
 use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
 use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest};
+#[cfg(any(feature = "hosted-run", test))]
+use crate::browser::RunTarget;
 use crate::browser::{
     BrowserLink, NeoTab, PageRef, RunScope, RunView, Sight, TabRegistry, TabsScope, TaskPage,
 };
@@ -37,13 +41,15 @@ use crate::dispatch::{
     telemetry_verdict,
 };
 use crate::host::TabHolders;
-use crate::runtime::{Script, ScriptEnd, ScriptOutcome, run_script};
+use crate::runtime::{RealmPool, Script, ScriptEnd, ScriptOutcome, run_script_with_pool};
 
 /// Runs `run` calls. One per process, shared by every request. There is no concurrency limit
 /// (design D6): every admitted run executes at once, and a waiting run costs about 0.3 MB and
 /// no thread.
 pub(crate) struct RunService {
     dispatcher: Arc<Dispatcher>,
+    /// Fresh realms whose fixed setup was evaluated before a run asks for one.
+    realms: RealmPool,
     browser: Arc<BrowserLink>,
     tabs: Arc<TabRegistry>,
     store: TraceStore,
@@ -126,6 +132,61 @@ impl RunService {
         self.dispatcher.listed_frame_versions(run, pages)
     }
 
+    /// The unbound tab census a host reads after a run: every tab an unbound script would see,
+    /// with the task holding it now. This is the same listing and ownership `open_pages` puts in
+    /// a fresh run's init (`context.pages()`), without building a realm or running a script for
+    /// an internal read.
+    #[cfg(any(feature = "hosted-run", test))]
+    pub(crate) async fn hosted_tab_census(
+        &self,
+    ) -> Result<Vec<(TabId, Option<TaskId>)>, OperationError> {
+        let view = self
+            .browser
+            .capture_view(&RunTarget::Unbound, WithheldFeatures::none())
+            .await
+            .ok_or_else(|| {
+                OperationError::neo(
+                    ErrorCode::BROWSER_UNAVAILABLE,
+                    "the browser is not connected yet; retry in a few seconds",
+                )
+            })?;
+        if let Some(holders) = &self.holders {
+            holders.ready().await;
+        }
+        let listing = match view.view.list_pages().await {
+            Ok(listing) => listing,
+            Err(error) => {
+                tracing::debug!(%error, "could not list the tabs for the census");
+                return Ok(Vec::new());
+            }
+        };
+        if let Some(blank_tab) = &self.blank_tab {
+            let listed: Vec<(TabId, &str)> = listing
+                .pages
+                .iter()
+                .map(|page| (page.tab_id, page.url.as_str()))
+                .collect();
+            blank_tab.settle(&listed).await;
+        }
+        self.tabs.wait_host_reserves().await;
+        let scope = RunScope::decide(self.settings.tabs_scope(), None);
+        let held = listing
+            .pages
+            .iter()
+            .map(PageRef::from)
+            .filter(|page| self.tabs.sight(&scope, page.tab) == Sight::Shown)
+            .map(|page| (page.tab, self.tabs.owner(page.tab)))
+            .collect();
+        Ok(held)
+    }
+
+    /// Starts building pre-warmed realms in the background. Hosts call this when the service
+    /// starts so the first request does not pay realm setup; without it every run builds its
+    /// own realm inline.
+    pub(crate) fn warm_realms(&self) {
+        self.realms.warm();
+    }
+
     /// The service.
     #[must_use]
     pub(crate) fn new(parts: RunServiceParts) -> Arc<Self> {
@@ -146,6 +207,7 @@ impl RunService {
             executions: TaskTracker::new(),
             ledger: RequestLedger::new(store.clone(), trace.clone(), LedgerLimits::default()),
             dispatcher,
+            realms: RealmPool::new(),
             browser,
             tabs,
             store,
@@ -328,7 +390,8 @@ impl RunService {
         self.crash_if_asked();
         let script = async {
             let facts = self.open_pages(&run).await;
-            run_script(
+            run_script_with_pool(
+                &self.realms,
                 &run,
                 &self.dispatcher,
                 Script {
@@ -814,6 +877,41 @@ mod observation_tests {
                 wire.get("taskId"),
                 Some(&Value::Null),
                 "null must be serialized, not omitted"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn hosted_tab_census_matches_the_unbound_run_init() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let rig = TestRig::new().await?;
+            let owned = rig.owner_tab("https://census-task.example/").await?;
+            let user = rig.owner_tab("https://census-user.example/").await?;
+            let task = rig.tabs.create_task(None)?;
+            rig.tabs.touched(&owned, rig.tabs.seen());
+            rig.tabs.own(&owned, &task.id)?;
+            let service = rig.run_service(Duration::ZERO);
+            let (run, _guard) = rig.run(Duration::from_secs(30), None)?;
+            let facts = service.open_pages(&run).await;
+            let census = service.hosted_tab_census().await?;
+            let expected: Vec<_> = facts
+                .pages
+                .iter()
+                .map(|fact| (fact.tab, fact.task_id.clone()))
+                .collect();
+            let actual: Vec<_> = census
+                .into_iter()
+                .map(|(tab, holder)| (tab, holder.map(|id| id.to_string())))
+                .collect();
+            assert_eq!(actual, expected);
+            assert!(actual.iter().any(|(tab, holder)| {
+                *tab == owned.tab && holder.as_deref() == Some(task.id.as_str())
+            }));
+            assert!(
+                actual
+                    .iter()
+                    .any(|(tab, holder)| *tab == user.tab && holder.is_none())
             );
             Ok(())
         })
