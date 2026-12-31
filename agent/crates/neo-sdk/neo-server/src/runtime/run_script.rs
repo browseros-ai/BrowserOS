@@ -22,7 +22,7 @@ use tokio::time;
 
 use super::fit_result::{self, ResultBlob};
 use super::install_web_globals::install_web_globals;
-use super::realm_pool::RealmPool;
+use super::realm_pool::{RealmLease, RealmPool};
 use super::{Bridge, RunInit, RunLogs};
 use crate::browser::PageRef;
 use crate::builtins::PLAYWRIGHT_PRELUDE;
@@ -73,6 +73,9 @@ pub(super) struct PrimedRealm {
     context: AsyncContext,
     runtime: AsyncRuntime,
     slot: Arc<OnceLock<Arc<Bridge>>>,
+    /// The agent function's parameter list, read once after the preludes loaded so a run does
+    /// not have to call back into the realm to compile its wrapper.
+    parameters: String,
 }
 
 /// One script to run. A plain data bag.
@@ -199,8 +202,27 @@ pub(crate) fn run_script_with_pool<'a>(
     script: Script,
 ) -> BoxFuture<'a, ScriptEnd> {
     Box::pin(async move {
-        let primed = pool.take();
-        run_script_with_realm(run, dispatcher, script, primed).await
+        let mut lease = pool.lease();
+        let primed = lease.as_mut().and_then(RealmLease::take_realm);
+        let end = match primed {
+            Some(primed) => run_script_with_realm(run, dispatcher, script, Some(primed)).await,
+            None => {
+                // No ready realm: build one off the async worker, then run it in that fresh
+                // realm. If setup itself fails, fall back to the inline path so the run reports
+                // the engine error the way it always has.
+                match pool.build_for_run().await {
+                    Ok(primed) => {
+                        run_script_with_realm(run, dispatcher, script, Some(primed)).await
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "could not build a realm for a run; building inline");
+                        run_script_with_realm(run, dispatcher, script, None).await
+                    }
+                }
+            }
+        };
+        drop(lease);
+        end
     })
 }
 
@@ -246,15 +268,37 @@ pub(super) async fn build_primed_realm() -> Result<PrimedRealm, String> {
         .async_with(async |ctx| prime_realm(&ctx, NativeHost::Slot(Arc::clone(&slot))))
         .await;
     match primed {
-        Ok(()) => Ok(PrimedRealm {
+        Ok(parameters) => Ok(PrimedRealm {
             context,
             runtime,
             slot,
+            parameters,
         }),
         Err(message) => {
             drop(context);
             drop(runtime);
             Err(message)
+        }
+    }
+}
+
+/// Builds a primed realm on the calling thread, driving rquickjs's setup futures itself. Realm
+/// setup evaluates synchronous JavaScript, so callers run this on a blocking thread and never
+/// occupy a Tokio worker during it.
+pub(super) fn build_primed_realm_blocking() -> Result<PrimedRealm, String> {
+    struct NoopWake;
+    impl std::task::Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+        fn wake_by_ref(self: &Arc<Self>) {}
+    }
+
+    let waker = std::task::Waker::from(Arc::new(NoopWake));
+    let mut cx = Context::from_waker(&waker);
+    let mut build = Box::pin(build_primed_realm());
+    loop {
+        match build.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => return result,
+            Poll::Pending => std::thread::yield_now(),
         }
     }
 }
@@ -271,11 +315,12 @@ async fn evaluate(
     primed: Option<PrimedRealm>,
 ) -> Evaluated {
     let clock = Arc::new(SliceClock::new());
-    let (context, runtime, prewarmed) = match primed {
+    let (context, runtime, parameters) = match primed {
         Some(PrimedRealm {
             context,
             runtime,
             slot,
+            parameters,
         }) => {
             if slot.set(Arc::clone(bridge)).is_err() {
                 drop(context);
@@ -287,7 +332,7 @@ async fn evaluate(
             runtime
                 .set_interrupt_handler(Some(interrupt_handler(run, &clock, cause)))
                 .await;
-            (context, runtime, true)
+            (context, runtime, Some(parameters))
         }
         None => {
             let runtime = match AsyncRuntime::new() {
@@ -305,7 +350,7 @@ async fn evaluate(
                 Ok(context) => context,
                 Err(error) => return Evaluated::Engine(error.to_string()),
             };
-            (context, runtime, false)
+            (context, runtime, None)
         }
     };
     let frames = bridge.frame_versions_of(&script.pages);
@@ -323,12 +368,9 @@ async fn evaluate(
     let natives = Arc::clone(bridge);
     let evaluation = SliceTimed::new(
         clock,
-        context.async_with(async move |ctx| {
-            if prewarmed {
-                evaluate_primed_in(&ctx, &code, &init).await
-            } else {
-                evaluate_in(&ctx, &natives, &code, &init).await
-            }
+        context.async_with(async move |ctx| match parameters {
+            Some(parameters) => evaluate_primed_in(&ctx, &code, &init, &parameters).await,
+            None => evaluate_in(&ctx, &natives, &code, &init).await,
         }),
     );
     let evaluated = tokio::select! {
@@ -358,8 +400,13 @@ async fn evaluate_in<'js>(
 }
 
 /// The same end of the script for a realm whose setup was evaluated before the run started.
-async fn evaluate_primed_in<'js>(ctx: &Ctx<'js>, code: &str, init: &str) -> Evaluated {
-    let (neo_run, main) = match prepare_agent(ctx, code) {
+async fn evaluate_primed_in<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+    init: &str,
+    parameters: &str,
+) -> Evaluated {
+    let (neo_run, main) = match prepare_agent(ctx, code, parameters) {
         Ok(prepared) => prepared,
         Err(evaluated) => return evaluated,
     };
@@ -391,13 +438,15 @@ fn prepare<'js>(
     bridge: &Arc<Bridge>,
     code: &str,
 ) -> Result<(Function<'js>, Function<'js>), Evaluated> {
-    prime_realm(ctx, NativeHost::Bound(Arc::clone(bridge))).map_err(Evaluated::Engine)?;
-    prepare_agent(ctx, code)
+    let parameters =
+        prime_realm(ctx, NativeHost::Bound(Arc::clone(bridge))).map_err(Evaluated::Engine)?;
+    prepare_agent(ctx, code, &parameters)
 }
 
 /// Evaluates the web globals, bootstrap and preludes with a realm whose natives can be bound to
-/// a bridge either now (a fresh realm) or when a pre-warmed realm is handed to its run.
-fn prime_realm(ctx: &Ctx<'_>, host: NativeHost) -> Result<(), String> {
+/// a bridge either now (a fresh realm) or when a pre-warmed realm is handed to its run. Returns
+/// the parameter list the agent function will declare.
+fn prime_realm(ctx: &Ctx<'_>, host: NativeHost) -> Result<String, String> {
     install(ctx, host)
         .catch(ctx)
         .map_err(|caught| caught.to_string())?;
@@ -409,25 +458,30 @@ fn prime_realm(ctx: &Ctx<'_>, host: NativeHost) -> Result<(), String> {
             .catch(ctx)
             .map_err(|caught| format!("{}: {caught}", file.name))?;
     }
-    Ok(())
+    let neo: Object<'_> = ctx
+        .globals()
+        .get("__neo")
+        .catch(ctx)
+        .map_err(|caught| format!("bootstrap.js: {caught}"))?;
+    let parameters: Function<'_> = neo
+        .get("parameters")
+        .catch(ctx)
+        .map_err(|caught| format!("bootstrap.js: {caught}"))?;
+    parameters
+        .call(())
+        .catch(ctx)
+        .map_err(|caught| format!("bootstrap.js: {caught}"))
 }
 
 /// The agent's function and `__neo.run` from a realm whose preludes are already evaluated.
 fn prepare_agent<'js>(
     ctx: &Ctx<'js>,
     code: &str,
+    parameters: &str,
 ) -> Result<(Function<'js>, Function<'js>), Evaluated> {
     let neo: Object<'js> = ctx
         .globals()
         .get("__neo")
-        .catch(ctx)
-        .map_err(|caught| engine(&caught))?;
-    let parameters: Function<'js> = neo
-        .get("parameters")
-        .catch(ctx)
-        .map_err(|caught| engine(&caught))?;
-    let parameters: String = parameters
-        .call(())
         .catch(ctx)
         .map_err(|caught| engine(&caught))?;
     // The inner block lets the script shadow its API parameters. Its body starts on line 3,

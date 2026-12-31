@@ -1155,6 +1155,147 @@
       }
     }
 
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+
+    // Opens a page through `newPage`, navigates and snapshots; closes it if either fails so a
+    // failed open never leaks a half-opened tab.
+    async function macroOpen(call, newPage, url, options) {
+      requireText(call, 'url', url)
+      const opts = parseOptionsObject(call, options)
+      const gotoOptions = macroGotoOptions(call, opts)
+      const snapshotOptions = macroSnapshotOptions(call, opts)
+      const page = await newPage()
+      try {
+        await page.goto(url, gotoOptions)
+        const snapshot = await macroTakeSnapshot(page, snapshotOptions)
+        return {
+          tabId: typeof page.tabId === 'number' ? page.tabId : null,
+          page,
+          url: macroPageUrl(page),
+          title: macroPageTitle(page),
+          snapshot,
+        }
+      } catch (error) {
+        try {
+          await page.close()
+        } catch {
+          // The page may already be closed.
+        }
+        throw error
+      }
+    }
+
+    // A branch's view of the shared context, scoped to its own task: new tabs join the task and
+    // pages() lists only its tabs; everything else delegates to the real context.
+    function macroBranchContext(base, task) {
+      return new Proxy(base, {
+        get(target, property) {
+          if (property === 'newPage') return () => task.newPage()
+          if (property === 'pages') return () => task.pages()
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    }
+
+    // A branch's view of neo: its own page opens and findPage stay inside the branch's task.
+    function macroBranchNeo(task, branchContext) {
+      const branch = {
+        ...neo,
+        open: (url, options) =>
+          macroOpen('neo.open', () => branchContext.newPage(), url, options),
+        findPage: (query, options) => {
+          const opts = parseOptionsObject('neo.findPage', options)
+          return neo.findPage(query, { ...opts, taskId: task.id })
+        },
+      }
+      // Spread omits neo's non-enumerable unavailable-host stubs; keep them on the branch too.
+      for (const name of unavailable) {
+        Object.defineProperty(branch, name.slice('neo.'.length), {
+          value: async () => invoke(name, { pages: [], input: null }),
+        })
+      }
+      return Object.freeze(branch)
+    }
+
+    function macroIsStopped(error) {
+      return (
+        error !== null &&
+        typeof error === 'object' &&
+        (error.code === 'stopped' || error.stop !== undefined)
+      )
+    }
+
+    function macroBranchFailure(index, error, taskId, tabId) {
+      const result = {
+        index,
+        ok: false,
+        error: macroErrorMessage(error),
+        taskId,
+        tabId,
+      }
+      if (error !== null && typeof error === 'object') {
+        if (typeof error.code === 'string') result.code = error.code
+        if (typeof error.owner === 'string') result.owner = error.owner
+        if (typeof error.delivery === 'string') result.delivery = error.delivery
+        if (typeof error.retryable === 'boolean') result.retryable = error.retryable
+        if (typeof error.operationId === 'string')
+          result.operationId = error.operationId
+      }
+      return result
+    }
+
+    async function macroRunParallelBranch(plan, isolate, sharedPage) {
+      let task = null
+      let page = sharedPage
+      try {
+        if (isolate) {
+          task = await neo.createTask()
+          page = await task.newPage()
+        }
+      } catch (error) {
+        if (macroIsStopped(error)) throw error
+        return macroBranchFailure(
+          plan.index,
+          error,
+          task === null ? null : task.id,
+          null,
+        )
+      }
+      const branchContext =
+        task === null ? context : macroBranchContext(context, task)
+      const branchNeo =
+        task === null ? neo : macroBranchNeo(task, branchContext)
+      const taskId =
+        task !== null
+          ? task.id
+          : page !== null &&
+              page !== undefined &&
+              typeof page.taskId === 'string'
+            ? page.taskId
+            : null
+      const tabId =
+        page !== null &&
+        page !== undefined &&
+        typeof page.tabId === 'number'
+          ? page.tabId
+          : null
+      const branch = {
+        index: plan.index,
+        page,
+        task,
+        neo: branchNeo,
+        context: branchContext,
+      }
+      try {
+        const value = await plan.run(branch)
+        return { index: plan.index, ok: true, value, taskId, tabId }
+      } catch (error) {
+        if (macroIsStopped(error)) throw error
+        return macroBranchFailure(plan.index, error, taskId, tabId)
+      }
+    }
+
     const neo = {
       ...host,
       // One-call shortcuts. Each returns the end state (snapshot by default) so the next step
@@ -1175,31 +1316,141 @@
           snapshot,
         }
       },
-      open: async (url, options) => {
-        const call = 'neo.open'
-        requireText(call, 'url', url)
+      open: (url, options) =>
+        macroOpen('neo.open', () => context.newPage(), url, options),
+      // Runs several script branches concurrently with bounded concurrency and returns their
+      // results in input order. Each branch gets its own task and tab by default; pass
+      // `isolate: false` (or `page`) to share one page. A failing branch is recorded in its
+      // slot instead of rejecting the whole macro.
+      parallel: async (scripts, options) => {
+        const call = 'neo.parallel'
+        if (!isArray(scripts) || scripts.length === 0) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: scripts must be a non-empty array`,
+          )
+        }
         const opts = parseOptionsObject(call, options)
-        const gotoOptions = macroGotoOptions(call, opts)
-        const snapshotOptions = macroSnapshotOptions(call, opts)
-        const page = await context.newPage()
-        try {
-          await page.goto(url, gotoOptions)
-          const snapshot = await macroTakeSnapshot(page, snapshotOptions)
-          return {
-            tabId: typeof page.tabId === 'number' ? page.tabId : null,
-            page,
-            url: macroPageUrl(page),
-            title: macroPageTitle(page),
-            snapshot,
+        let concurrency = Math.min(4, scripts.length)
+        if (opts.concurrency !== undefined) {
+          if (
+            !Number.isInteger(opts.concurrency) ||
+            opts.concurrency < 1
+          ) {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: options.concurrency must be a positive integer`,
+            )
           }
-        } catch (error) {
-          // Do not leak a half-opened tab when navigation or the snapshot fails.
-          try {
-            await page.close()
-          } catch {
-            // The page may already be closed.
+          concurrency = Math.min(opts.concurrency, scripts.length)
+        }
+        const hasPage = opts.page !== undefined && opts.page !== null
+        if (hasPage) requirePage(call, opts.page)
+        let isolate = !hasPage
+        if (opts.isolate !== undefined) {
+          if (typeof opts.isolate !== 'boolean') {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: options.isolate must be a boolean`,
+            )
           }
-          throw error
+          isolate = opts.isolate
+        }
+        if (isolate && hasPage) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: options.page is for shared pages; pass isolate: false to share it`,
+          )
+        }
+        const sharedPage = hasPage ? opts.page : runPage
+        // Validate and compile every branch before any task or tab is created.
+        const plans = []
+        for (let i = 0; i < scripts.length; i++) {
+          const item = scripts[i]
+          if (typeof item === 'function') {
+            plans.push({ index: i, run: (branch) => item(branch) })
+          } else if (typeof item === 'string') {
+            if (item.trim().length === 0) {
+              throw refuse(
+                call,
+                'invalid_input',
+                `${call}: scripts[${i}] must be a non-empty string or async function`,
+              )
+            }
+            let fn
+            try {
+              fn = new AsyncFunction(
+                'neo',
+                'page',
+                'context',
+                'task',
+                'branch',
+                item,
+              )
+            } catch (error) {
+              throw refuse(
+                call,
+                'invalid_input',
+                `${call}: scripts[${i}] did not compile: ${macroErrorMessage(error)}`,
+              )
+            }
+            plans.push({
+              index: i,
+              run: (branch) =>
+                fn.call(
+                  undefined,
+                  branch.neo,
+                  branch.page,
+                  branch.context,
+                  branch.task,
+                  branch,
+                ),
+            })
+          } else {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: scripts[${i}] must be a non-empty string or async function`,
+            )
+          }
+        }
+        const results = new Array(plans.length)
+        let next = 0
+        let stopped = false
+        const worker = async () => {
+          for (;;) {
+            if (stopped) return
+            const index = next
+            next += 1
+            if (index >= plans.length) return
+            try {
+              results[index] = await macroRunParallelBranch(
+                plans[index],
+                isolate,
+                sharedPage,
+              )
+            } catch (error) {
+              stopped = true
+              throw error
+            }
+          }
+        }
+        const workers = []
+        for (let i = 0; i < concurrency; i++) workers.push(worker())
+        await Promise.all(workers)
+        let failed = 0
+        for (const result of results) {
+          if (!result.ok) failed += 1
+        }
+        return {
+          ok: failed === 0,
+          total: results.length,
+          failed,
+          results,
         }
       },
       batch: async (actions, options) => {

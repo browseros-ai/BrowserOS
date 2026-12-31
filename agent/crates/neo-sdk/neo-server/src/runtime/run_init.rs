@@ -110,6 +110,17 @@ impl<'a> RunInit<'a> {
     /// and `tests/envelope_generated.rs` pins it.
     #[must_use]
     pub(crate) fn to_json(&self) -> String {
+        // The common run with no page and no facts has exactly these bytes; skip building the
+        // `Value` tree and its sorted maps on that hot path. Other runs keep the pinned path.
+        if self.page.is_none()
+            && self.pages.is_empty()
+            && self.observed.is_none()
+            && self.frames.is_empty()
+            && self.jev.is_none()
+            && self.host_methods.is_none()
+        {
+            return r#"{"observed":null,"page":null,"pages":[]}"#.to_owned();
+        }
         // Unreachable: these types serialize without fallible map keys. A realm given `null`
         // starts as one with no tab and no facts.
         serde_json::to_value(self)

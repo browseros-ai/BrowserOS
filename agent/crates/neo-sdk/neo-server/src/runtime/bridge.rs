@@ -337,13 +337,24 @@ impl Bridge {
         // Poll receiver readiness, not browser work: an earlier dispatcher may have sent
         // its reply while that producer's own callback task has not run yet. A ready shared
         // receiver retains the exact answer for that task; polling cannot consume it away.
-        let mut completed: Vec<_> = lock(&self.navigation_replies)
-            .iter_mut()
-            .filter_map(|(id, reply)| reply.ready().then_some(*id))
-            .collect();
-        completed.extend(reply.completed_publications.iter().copied());
-        completed.sort_unstable();
-        completed.dedup();
+        let mut completed: Vec<u64> = Vec::new();
+        {
+            let mut replies = lock(&self.navigation_replies);
+            if !replies.is_empty() {
+                for (id, reply) in replies.iter_mut() {
+                    if reply.ready() {
+                        completed.push(*id);
+                    }
+                }
+            }
+        }
+        if !reply.completed_publications.is_empty() {
+            completed.extend(reply.completed_publications.iter().copied());
+        }
+        if completed.len() > 1 {
+            completed.sort_unstable();
+            completed.dedup();
+        }
         envelope(&reply, &completed, &reply.frames)
     }
 
