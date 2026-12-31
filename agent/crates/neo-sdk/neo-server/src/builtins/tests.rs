@@ -6242,7 +6242,7 @@ async fn tests_that_dollar_eval_meets_the_door_as_a_main_world_script() -> Resul
         seen,
         [
             "None: Neo ErrorCode(\"internal_error\") NotSent retryable=true: : missing field \
-             `executionContextId`"
+             `executionContextId` at line 1 column 2"
                 .to_owned(),
             format!("Some(Allow): {owner_has_control}"),
             format!("Some(Block): {owner_has_control}"),
