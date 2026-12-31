@@ -129,6 +129,93 @@ declare global {
       | 'too_big'
   }
 
+  /** Options shared by the one-call speed macros. */
+  interface NeoMacroOptions {
+    /** False omits the snapshot; an object is passed to `ariaSnapshot`. Default: snapshot on. */
+    snapshot?: boolean | pw.NeoAriaSnapshotOptions
+    /** Page the macro acts on; default the built-in `page`. */
+    page?: Page
+  }
+
+  /** One element target for a macro: a selector string, a Locator, or exactly one of the
+   * ref/selector/role (+name)/label/placeholder/text/testId forms. */
+  type NeoMacroTarget =
+    | string
+    | pw.Locator
+    | {
+        ref?: string
+        selector?: string
+        role?: string
+        name?: string
+        label?: string
+        placeholder?: string
+        text?: string
+        testId?: string
+        exact?: boolean
+      }
+
+  /** One step of `neo.batch()`. Exactly one target form; `fill`, `press`, `select` and
+   * `setChecked` need `value` (`press` also accepts `key`). */
+  interface NeoBatchAction {
+    action:
+      | 'click'
+      | 'dblclick'
+      | 'hover'
+      | 'fill'
+      | 'press'
+      | 'check'
+      | 'uncheck'
+      | 'select'
+      | 'selectOption'
+      | 'setChecked'
+      | 'focus'
+      | 'clear'
+    value?: string | number | boolean | string[]
+    key?: string
+    timeout?: number
+    ref?: string
+    selector?: string
+    role?: string
+    name?: string
+    label?: string
+    placeholder?: string
+    text?: string
+    testId?: string
+    exact?: boolean
+  }
+
+  interface NeoBatchResult {
+    ok: boolean
+    done: number
+    total: number
+    results: { index: number; action: string; ok: boolean; error?: string }[]
+    snapshot: string | null
+    failedAt?: number
+    error?: string
+    snapshotError?: string
+  }
+
+  /** One field of `neo.fillForm()`, targeted by its label. `kind` defaults to `check` for
+   * boolean values and `fill` otherwise. */
+  interface NeoFormField {
+    label: string
+    value?: string | number | boolean | string[]
+    kind?: 'fill' | 'select' | 'check' | 'uncheck' | 'radio' | 'press' | 'click' | 'clear'
+    exact?: boolean
+    timeout?: number
+  }
+
+  interface NeoFillFormResult {
+    ok: boolean
+    filled: number
+    submitted: boolean
+    snapshot: string | null
+    failedLabel?: string
+    failedAt?: number
+    error?: string
+    snapshotError?: string
+  }
+
   interface Neo {
     /** Send one CDP request. Works only when the host launch file sets flags.script_cdp to true.
      * With page, use its tab session. Bypasses Neo's page model; prefer Playwright when possible. */
@@ -186,6 +273,62 @@ declare global {
       question: string,
       options: readonly T[],
     ): Promise<T>
+    /** One call: navigate the page and return `url`, `title`, `tabId` and the snapshot (unless
+     * `snapshot: false`). Saves the separate look round trip after `goto`. */
+    go(
+      url: string,
+      options?: NeoMacroOptions & {
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit'
+        timeout?: number
+      },
+    ): Promise<{ url: string; title: string; tabId: number | null; snapshot: string | null }>
+    /** One call: open a new tab in the picked task, navigate and snapshot. Closes the tab
+     * if navigation or the snapshot throws. */
+    open(
+      url: string,
+      options?: NeoMacroOptions & {
+        waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit'
+        timeout?: number
+      },
+    ): Promise<{
+      tabId: number | null
+      page: Page
+      url: string
+      title: string
+      snapshot: string | null
+    }>
+    /** One call: run a short sequence of locator actions, then snapshot. Every action is
+     * validated before the first one runs; an action failure returns `ok: false` with
+     * `failedAt`/`error` and stops by default (`stopOnError: false` continues). */
+    batch(
+      actions: NeoBatchAction[],
+      options?: NeoMacroOptions & { stopOnError?: boolean },
+    ): Promise<NeoBatchResult>
+    /** One call: fill fields by label (selects with `kind: 'select'`, booleans as
+     * check/uncheck), optionally click `submit`, then snapshot. Validates every field before
+     * filling the first. */
+    fillForm(
+      fields: NeoFormField[],
+      options?: NeoMacroOptions & { submit?: NeoMacroTarget; timeout?: number },
+    ): Promise<NeoFillFormResult>
+    /** One call: read the first matched table with `evaluateAll` and return its header row
+     * (from `th` cells) and data rows as JSON. */
+    extractTable(
+      target: NeoMacroTarget,
+      options?: { page?: Page },
+    ): Promise<{ headers: string[]; rows: string[][] }>
+    /** One call: read the links under target with `evaluateAll` and return deduplicated
+     * `[text, href]` pairs. */
+    extractLinks(
+      target: NeoMacroTarget,
+      options?: { page?: Page },
+    ): Promise<[string, string][]>
+    /** Synchronously find the first open tab whose URL or title contains `query` (or matches
+     * it), over `context.pages()`. No SDK operation; returns `null` when none matches. */
+    findPage(
+      query: string | RegExp,
+      options?: { taskId?: string; includeClosed?: boolean },
+    ): Page | null
     /** Synchronously stop the script and return `{ stopped }` with the current tab, URL and log. */
     stop(page: Page, why: string): never
   }
