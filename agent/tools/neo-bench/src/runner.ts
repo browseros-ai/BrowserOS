@@ -12,6 +12,7 @@ import {
   type Protocol,
   type RunReply,
 } from './mcp'
+import { type ParallelReport, runParallelSuite } from './parallel'
 import {
   SCENARIOS,
   type Scenario,
@@ -21,7 +22,10 @@ import {
   readPath,
   scenarioVars,
 } from './scenarios'
+import { fetchServerOps, type ServerRunBreakdown } from './server-ops'
 import { type Summary, round, roundSummary, summarize } from './stats'
+
+export type { ServerOpSummary, ServerRunBreakdown } from './server-ops'
 
 export interface CallRecord {
   step: string
@@ -55,28 +59,6 @@ export interface StepBreakdown {
   label: string
   calls: number
   summary: Summary
-}
-
-export interface ServerOpSummary {
-  name: string
-  count: number
-  totalMs: number
-  meanMs: number
-  maxMs: number
-}
-
-export interface ServerRunBreakdown {
-  runIds: string[]
-  runs: number
-  durationMs: number
-  operationMs: number
-  ops: ServerOpSummary[]
-  serverVsClient: {
-    serverRunMs: number
-    clientCallMs: number
-    overheadMs: number
-    overheadPct: number
-  }
 }
 
 export interface BaselineComparison {
@@ -129,9 +111,13 @@ export interface RunReport {
     cold: boolean
     noBrowser: boolean
     concurrency: number
+    /** Present when the parallel concurrency suite ran instead of the scenario catalogue. */
+    parallel?: { levels: number[]; iterationsPerLevel: number }
   }
   handshake: HandshakeTiming
   scenarios: ScenarioResult[]
+  /** Present when `--parallel` ran: fixed-iteration concurrency levels per parallel scenario. */
+  parallel?: ParallelReport
   totals: {
     scenarios: number
     ok: number
@@ -154,6 +140,12 @@ export interface RunOptions {
   vars?: ScenarioVars
   hostApi?: { url: string; token: string }
   concurrency?: number
+  /** Run the parallel concurrency suite instead of the single-scenario catalogue. */
+  parallel?: boolean
+  /** Concurrency levels for the parallel suite (default 1, 2, 4, 8, 16). */
+  parallelLevels?: number[]
+  /** Fixed scenario iterations per level in the parallel suite (default max(runs, 16)). */
+  parallelIterations?: number
   keepSamples?: boolean
   log?: (line: string) => void
 }
@@ -375,7 +367,10 @@ async function runToolsList(client: NeoMcpClient): Promise<StepRunResult & { ms:
   }
 }
 
-export function scenarioMatches(scenario: Scenario, only?: string[]): boolean {
+export function scenarioMatches(
+  scenario: Pick<Scenario, 'id' | 'group'>,
+  only?: string[],
+): boolean {
   if (!only || only.length === 0) return true
   return only.some(
     (pattern) =>
@@ -406,86 +401,6 @@ function scenarioSummary(result: ScenarioResult): ScenarioResult {
 interface RawScenarioRun {
   result: ScenarioResult
   iterations: IterationRecord[]
-}
-
-async function fetchServerOps(
-  hostApi: { url: string; token: string },
-  runIds: string[],
-): Promise<ServerRunBreakdown | undefined> {
-  if (runIds.length === 0) return undefined
-  const byName = new Map<string, { count: number; totalMs: number; maxMs: number }>()
-  let durationMs = 0
-  let fetched = 0
-  for (const runId of runIds) {
-    try {
-      const response = await fetch(
-        `${hostApi.url.replace(/\/$/, '')}/v1/runs/${encodeURIComponent(runId)}?wait=5`,
-        { headers: { authorization: `Bearer ${hostApi.token}` } },
-      )
-      if (!response.ok) continue
-      // The host API's Run uses epoch milliseconds (`startedAt`/`endedAt`), not a duration field.
-      const run = (await response.json()) as {
-        durationMs?: number
-        startedAt?: number
-        endedAt?: number
-        operations?: Array<{
-          name?: string
-          durationMs?: number | null
-          startedAt?: number
-          endedAt?: number | null
-          kind?: string
-          parentId?: string
-        }>
-      }
-      fetched += 1
-      durationMs +=
-        typeof run.endedAt === 'number' && typeof run.startedAt === 'number'
-          ? run.endedAt - run.startedAt
-          : typeof run.durationMs === 'number'
-            ? run.durationMs
-            : 0
-      for (const op of run.operations ?? []) {
-        const name = op.name ?? '(unknown)'
-        const ms =
-          typeof op.endedAt === 'number' && typeof op.startedAt === 'number'
-            ? op.endedAt - op.startedAt
-            : typeof op.durationMs === 'number'
-              ? op.durationMs
-              : 0
-        const entry = byName.get(name) ?? { count: 0, totalMs: 0, maxMs: 0 }
-        entry.count += 1
-        entry.totalMs += ms
-        entry.maxMs = Math.max(entry.maxMs, ms)
-        byName.set(name, entry)
-      }
-    } catch {
-      // A missing host API record must never fail a scenario; the client-side numbers stand.
-    }
-  }
-  if (fetched === 0) return undefined
-  const ops: ServerOpSummary[] = [...byName.entries()]
-    .map(([name, entry]) => ({
-      name,
-      count: entry.count,
-      totalMs: round(entry.totalMs),
-      meanMs: round(entry.totalMs / entry.count),
-      maxMs: round(entry.maxMs),
-    }))
-    .sort((a, b) => b.totalMs - a.totalMs)
-  const operationMs = ops.reduce((acc, op) => acc + op.totalMs, 0)
-  return {
-    runIds,
-    runs: fetched,
-    durationMs: round(durationMs),
-    operationMs: round(operationMs),
-    ops,
-    serverVsClient: {
-      serverRunMs: 0,
-      clientCallMs: 0,
-      overheadMs: 0,
-      overheadPct: 0,
-    },
-  }
 }
 
 async function runScenarioOnce(
@@ -780,6 +695,49 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
     timeoutMs: options.timeoutMs,
   })
   const handshake = await handshakeClient.handshake()
+
+  if (options.parallel) {
+    const parallelIterations = options.parallelIterations ?? Math.max(runs, 16)
+    const parallel = await runParallelSuite({
+      url: options.url,
+      protocol,
+      levels: options.parallelLevels,
+      iterations: parallelIterations,
+      warmup,
+      timeoutMs: options.timeoutMs,
+      only: options.only,
+      noBrowser,
+      vars: options.vars,
+      hostApi: options.hostApi,
+      log,
+    })
+    return {
+      tool: 'neo-bench',
+      version: VERSION,
+      timestamp: new Date().toISOString(),
+      url: options.url,
+      protocol,
+      mode: {
+        runs,
+        warmup,
+        cold: options.cold === true,
+        noBrowser,
+        concurrency: 1,
+        parallel: { levels: parallel.levels, iterationsPerLevel: parallel.iterationsPerLevel },
+      },
+      handshake,
+      scenarios: [],
+      parallel,
+      totals: {
+        scenarios: parallel.totals.scenarios,
+        ok: parallel.totals.ok,
+        failed: parallel.totals.failed,
+        skipped: parallel.totals.skipped,
+        calls: parallel.totals.calls,
+      },
+      environment: { bun: Bun.version, platform: process.platform },
+    }
+  }
 
   const selected = SCENARIOS.filter((scenario) => scenarioMatches(scenario, options.only))
   const results: ScenarioResult[] = []

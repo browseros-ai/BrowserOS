@@ -41,7 +41,7 @@ export function renderMarkdown(report: RunReport, options: MarkdownOptions = {})
   push(`- URL: \`${report.url}\` (${report.protocol} protocol)`)
   push(`- Generated: ${report.timestamp}`)
   push(
-    `- Mode: ${report.mode.runs} measured runs, ${report.mode.warmup} warmup, ${report.mode.cold ? 'cold (fresh setup each iteration)' : 'warm (setup once)'}, ${report.mode.noBrowser ? 'no-browser (skips browser scenarios)' : 'browser scenarios on'}, concurrency ${report.mode.concurrency}`,
+    `- Mode: ${report.mode.runs} measured runs, ${report.mode.warmup} warmup, ${report.mode.cold ? 'cold (fresh setup each iteration)' : 'warm (setup once)'}, ${report.mode.noBrowser ? 'no-browser (skips browser scenarios)' : 'browser scenarios on'}, concurrency ${report.mode.concurrency}${report.mode.parallel ? `, parallel sweep levels ${report.mode.parallel.levels.join('/')} (${report.mode.parallel.iterationsPerLevel} iterations per level)` : ''}`,
   )
   push(`- Environment: bun ${report.environment.bun}, ${report.environment.platform}`)
   const h = report.handshake
@@ -53,28 +53,123 @@ export function renderMarkdown(report: RunReport, options: MarkdownOptions = {})
   )
   push()
 
-  push('## Latency by scenario')
-  push()
-  push(
-    'Iteration latency is the sum of every `run` call in one scenario iteration (chain scenarios have two calls). `value chars` is the JSON length returned to the model per iteration, a proxy for tokens read back.',
-  )
-  push()
-  push(
-    '| Group | Scenario | Calls/iter | p50 ms | p95 ms | p99 ms | mean ms | value chars | text chars | Status |',
-  )
-  push('|---|---|---:|---:|---:|---:|---:|---:|---:|---|')
-  for (const result of report.scenarios) {
-    const status =
-      result.status === 'ok'
-        ? 'ok'
-        : result.status === 'failed'
-          ? `FAILED (${result.errors}/${result.iterations})`
-          : 'skipped'
+  if (report.scenarios.length > 0) {
+    push('## Latency by scenario')
+    push()
     push(
-      `| ${result.group} | \`${result.id}\` | ${result.callsPerIteration} | ${fmt(result.latency.p50)} | ${fmt(result.latency.p95)} | ${fmt(result.latency.p99)} | ${fmt(result.latency.mean)} | ${fmt(result.tokens.meanValueChars, 0)} | ${fmt(result.tokens.meanTextChars, 0)} | ${status} |`,
+      'Iteration latency is the sum of every `run` call in one scenario iteration (chain scenarios have two calls). `value chars` is the JSON length returned to the model per iteration, a proxy for tokens read back.',
     )
+    push()
+    push(
+      '| Group | Scenario | Calls/iter | p50 ms | p95 ms | p99 ms | mean ms | value chars | text chars | Status |',
+    )
+    push('|---|---|---:|---:|---:|---:|---:|---:|---:|---|')
+    for (const result of report.scenarios) {
+      const status =
+        result.status === 'ok'
+          ? 'ok'
+          : result.status === 'failed'
+            ? `FAILED (${result.errors}/${result.iterations})`
+            : 'skipped'
+      push(
+        `| ${result.group} | \`${result.id}\` | ${result.callsPerIteration} | ${fmt(result.latency.p50)} | ${fmt(result.latency.p95)} | ${fmt(result.latency.p99)} | ${fmt(result.latency.mean)} | ${fmt(result.tokens.meanValueChars, 0)} | ${fmt(result.tokens.meanTextChars, 0)} | ${status} |`,
+      )
+    }
+    push()
   }
-  push()
+
+  if (report.parallel) {
+    const parallel = report.parallel
+    push('## Parallel concurrency sweep')
+    push()
+    push(
+      `Each level runs a fixed **${parallel.iterationsPerLevel} scenario iterations** across **N independent MCP clients** (one handshake and its own task/page work per client), so total work per level is identical and wall time / throughput / latency compare directly. Wall time starts after client handshakes and covers only measured iterations. Per-call latency is client-side across every call at that level; throughput is completed tool calls per second. \`speedup\` and latency overhead compare each level with the concurrency-1 reference for the same fixed iteration count; \`efficiency\` is speedup / N (100% = ideal linear scaling); \`wall saved\` is the wall-time reduction vs sequential.`,
+    )
+    push()
+    push('| Group | Scenario | Calls/iter | Steps | Status |')
+    push('|---|---|---:|---|---|')
+    for (const scenario of parallel.scenarios) {
+      const status =
+        scenario.status === 'ok'
+          ? 'ok'
+          : scenario.status === 'failed'
+            ? `FAILED${scenario.reason ? `: ${scenario.reason}` : ''}`
+            : `skipped (${scenario.reason ?? 'skipped'})`
+      push(
+        `| ${scenario.group} | \`${scenario.id}\` | ${scenario.callsPerIteration} | ${scenario.steps.join(' -> ')} | ${status} |`,
+      )
+    }
+    push()
+    for (const scenario of parallel.scenarios) {
+      push(`### \`${scenario.id}\` — ${scenario.title}`)
+      push()
+      push(scenario.description)
+      if (scenario.note) push()
+      if (scenario.note) push(scenario.note)
+      push()
+      if (scenario.levels.length === 0) {
+        if (scenario.reason) {
+          push(`Result: **${scenario.status}** — ${scenario.reason}`)
+          push()
+        }
+        continue
+      }
+      push(
+        '| N | Workers | Iters | Calls | wall ms | ops/sec | p50 ms | p95 ms | p99 ms | mean ms | errors | failed calls | speedup | efficiency | latency overhead | wall saved |',
+      )
+      push('|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+      for (const level of scenario.levels) {
+        const vs = level.vsSequential
+        push(
+          `| ${level.concurrency} | ${level.workerWallMs.length} | ${level.iterations} | ${level.calls} | ${fmt(level.wallMs)} | ${fmt(level.throughput, 1)} | ${fmt(level.latency.p50)} | ${fmt(level.latency.p95)} | ${fmt(level.latency.p99)} | ${fmt(level.latency.mean)} | ${level.errors} | ${level.failedCalls} | ${vs ? `${fmt(vs.throughputSpeedup, 2)}x` : 'n/a'} | ${vs ? `${fmt(vs.parallelEfficiencyPct, 1)}%` : 'n/a'} | ${vs ? `${fmt(vs.latencyOverheadPct, 1)}%` : 'n/a'} | ${vs ? `${fmt(vs.wallSavingsPct, 1)}%` : 'n/a'} |`,
+        )
+      }
+      push()
+      if (scenario.sequentialBaseline) {
+        const base = scenario.sequentialBaseline
+        push(
+          `Sequential reference (not a requested level): ${base.iterations} iterations, wall ${fmt(base.wallMs)} ms, ${fmt(base.throughput, 1)} ops/sec, p50 ${fmt(base.latency.p50)} ms.`,
+        )
+        push()
+      }
+      const withOps = scenario.levels.filter((level) => level.serverOps)
+      if (withOps.length > 0) {
+        push('| N | sample runs | server run ms | client calls ms | client-side overhead ms | operations total ms |')
+        push('|---:|---:|---:|---:|---:|---:|')
+        for (const level of withOps) {
+          const ops = level.serverOps!
+          push(
+            `| ${level.concurrency} | ${ops.runs} | ${fmt(ops.durationMs)} | ${fmt(ops.serverVsClient.clientCallMs)} | ${fmt(ops.serverVsClient.overheadMs)} (${fmt(ops.serverVsClient.overheadPct)}%) | ${fmt(ops.operationMs)} |`,
+          )
+        }
+        push()
+        for (const level of withOps) {
+          const ops = level.serverOps!
+          push(`#### \`${scenario.id}\` N=${level.concurrency} operations (sample)`)
+          push()
+          push('| Operation | Count | total ms | mean ms | max ms |')
+          push('|---|---:|---:|---:|---:|')
+          for (const op of ops.ops) {
+            push(
+              `| ${op.name} | ${op.count} | ${fmt(op.totalMs, 2)} | ${fmt(op.meanMs, 2)} | ${fmt(op.maxMs, 2)} |`,
+            )
+          }
+          push()
+        }
+      }
+      const levelErrors = scenario.levels.filter((level) => level.errorSamples && level.errorSamples.length > 0)
+      if (levelErrors.length > 0) {
+        push('Error samples:')
+        push()
+        for (const level of levelErrors) {
+          for (const sample of level.errorSamples ?? []) {
+            push(`- N=${level.concurrency}: ${sample}`)
+          }
+        }
+        push()
+      }
+    }
+  }
 
   const baselines = report.scenarios.filter((result) => result.baseline)
   if (baselines.length > 0) {
@@ -167,8 +262,15 @@ export function renderMarkdown(report: RunReport, options: MarkdownOptions = {})
     }
   }
 
-  const failed = report.scenarios.filter((result) => result.status === 'failed')
-  const skipped = report.scenarios.filter((result) => result.status === 'skipped')
+  const parallelScenarios = report.parallel?.scenarios ?? []
+  const failed = [
+    ...report.scenarios.filter((result) => result.status === 'failed'),
+    ...parallelScenarios.filter((result) => result.status === 'failed'),
+  ]
+  const skipped = [
+    ...report.scenarios.filter((result) => result.status === 'skipped' && !report.parallel),
+    ...parallelScenarios.filter((result) => result.status === 'skipped'),
+  ]
   if (failed.length > 0 || skipped.length > 0) {
     push('## Failures and skipped scenarios')
     push()
