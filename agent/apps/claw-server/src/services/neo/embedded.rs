@@ -81,9 +81,10 @@ pub(super) async fn start(
             .or_else(|| env::home_dir().map(|home| home.join("Downloads"))),
         providers,
         // The task selects the session's default page. Browser scope preserves explicit
-        // access to other tabs with the desktop ownership advisory.
+        // access to other tabs with the desktop ownership advisory; the opt-in task scope
+        // fences scripts to their own tabs with `page_not_in_task`.
         settings: json!({
-            "tabs": {"scope": "browser", "idleCloseSeconds": 86400},
+            "tabs": {"scope": launch.tab_scope.as_str(), "idleCloseSeconds": 86400},
             "trace": {"screenshots": "perOperation"},
             "input": {"cursor": "on"}
         }),

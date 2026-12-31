@@ -103,6 +103,8 @@ pub struct AppState {
     /// How the data this server opened compares to the schema this build knows, published on
     /// `/system/info` so the app can prompt an update when the database is ahead of the server.
     pub migration: MigrationOutcome,
+    /// Bounded concurrency gate shared by every SDK run regardless of MCP connection.
+    pub(crate) run_gate: Arc<crate::services::neo::RunGate>,
 }
 
 impl AppState {
@@ -516,6 +518,10 @@ impl AppState {
             }
         }));
         let decisions = Arc::new(crate::services::decisions::Decisions::for_build());
+        let run_gate = Arc::new(crate::services::neo::RunGate::new(
+            usize::try_from(config.behavior.run_max_concurrent.get()).unwrap_or(usize::MAX),
+            config.behavior.run_queue_timeout,
+        ));
         Ok(Self {
             config,
             audit_log,
@@ -564,6 +570,7 @@ impl AppState {
             plan_offer: None,
             shutdown,
             migration,
+            run_gate,
         })
     }
 
