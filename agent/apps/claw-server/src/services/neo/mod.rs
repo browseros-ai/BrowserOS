@@ -2,6 +2,7 @@
 //! HTTP starts the SDK after binding its listener. Stdio starts it before serving.
 
 mod embedded;
+mod gate;
 pub(crate) mod methods;
 mod operation;
 mod outcome;
@@ -24,8 +25,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::{config::Config, ids::ConvoId};
+use crate::{
+    config::{Config, TabScope},
+    ids::ConvoId,
+};
 
+pub(crate) use gate::{GateError, RETRY_AFTER_MS, RunGate};
 pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName, ScriptFailure};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;
@@ -78,6 +83,7 @@ pub struct EngineLaunch {
     cdp_port: u16,
     capabilities: browseros_core::NativeCapabilities,
     downloads_dir: Option<PathBuf>,
+    tab_scope: TabScope,
 }
 
 impl EngineLaunch {
@@ -90,6 +96,7 @@ impl EngineLaunch {
             cdp_port: config.cdp_port,
             capabilities: config.native.capabilities,
             downloads_dir: None,
+            tab_scope: config.behavior.tab_scope,
         }
     }
 
@@ -98,6 +105,11 @@ impl EngineLaunch {
     pub fn with_downloads_dir(mut self, downloads_dir: PathBuf) -> Self {
         self.downloads_dir = Some(downloads_dir);
         self
+    }
+
+    #[must_use]
+    pub fn tab_scope(&self) -> TabScope {
+        self.tab_scope
     }
 
     #[must_use]

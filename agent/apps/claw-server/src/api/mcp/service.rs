@@ -924,9 +924,22 @@ impl ServerHandler for ClawMcpService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let result = self.dispatch_tool_call(request, context).await;
+        Ok(session_handle::stamp_boot(result)?.into())
+    }
+}
+
+impl ClawMcpService {
+    /// The tool dispatch body without the boot stamp; `call_tool` stamps every result,
+    /// including legacy results that carry no session handle.
+    async fn dispatch_tool_call(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
         // Refuse stale tool names before they can start a session.
         if let Some(reply) = playwright::refusal(&request) {
-            return Ok(reply.into());
+            return Ok(reply);
         }
         let mut raw_args = request
             .arguments
@@ -944,9 +957,9 @@ impl ServerHandler for ClawMcpService {
         if let Value::Object(map) = &mut raw_args {
             map.remove(AGENT_NAME_ARG);
             if let Err(message) = strip_legacy_task_name(map) {
-                return Ok(
-                    CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]).into(),
-                );
+                return Ok(CallToolResult::error(vec![
+                    rmcp::model::ContentBlock::text(message),
+                ]));
             }
         }
         let presented_handle = provided_handle.clone();
@@ -1024,7 +1037,7 @@ impl ServerHandler for ClawMcpService {
                 "Tip: When you finish this task, close your task’s tab group.",
             ));
         }
-        Ok(result.into())
+        Ok(result)
     }
 }
 

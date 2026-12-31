@@ -500,7 +500,14 @@ async fn tool_guard_actual_run_queued_timeout_has_zero_handler_writes() -> anyho
         .ok_or_else(|| anyhow::anyhow!("missing timeout result"))?;
     assert_eq!(
         data,
-        json!({ "ok": false, "error": "run exceeded 1000ms", "logs": ["before-group"] })
+        json!({
+            "ok": false,
+            "error": "run exceeded 1000ms",
+            "logs": ["before-group"],
+            "stage": "run_timeout",
+            "retryable": true,
+            "retryAfterMs": 1000
+        })
     );
     drop(owner);
     assert_dropped_queue(&state);

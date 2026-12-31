@@ -14,6 +14,9 @@ use std::{fmt, num::NonZeroU32, time::Duration};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Behavior {
     pub tab_grouping: TabGrouping,
+    /// Which tabs a run script may see and drive. `browser` keeps desktop ownership advisories;
+    /// `task` fences scripts to their own task's tabs with a typed `page_not_in_task` error (#4143).
+    pub tab_scope: TabScope,
     /// Grace after a session ends before its tabs and owned groups are cleaned up. Config
     /// passes this resolved value to both cleanup paths as `session_retention`, which also
     /// bounds the retained session state used to finish that cleanup.
@@ -28,18 +31,27 @@ pub struct Behavior {
     pub working_overlay: bool,
     /// Hard/default script budget, shared by MCP discovery, execution and saved flows.
     pub run_policy: browseros_mcp::RunPolicy,
+    /// Maximum concurrently executing SDK runs across every agent connection. Further
+    /// runs wait in a bounded queue instead of piling onto the browser (#4029).
+    pub run_max_concurrent: NonZeroU32,
+    /// How long a run may wait for a concurrency slot before failing with a typed
+    /// `queue_timeout` and retry hint.
+    pub run_queue_timeout: Duration,
 }
 
 impl Default for Behavior {
     fn default() -> Self {
         Self {
             tab_grouping: TabGrouping::Automatic,
+            tab_scope: TabScope::Browser,
             // A conversation that resumes takes its group back, so a finished group only
             // needs to outlast a short pause before it stops crowding the tab strip.
             tab_close_after: Duration::from_secs(30 * 60),
             isolated_world: true,
             working_overlay: true,
             run_policy: browseros_mcp::RunPolicy::default(),
+            run_max_concurrent: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
+            run_queue_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -69,6 +81,27 @@ impl TabGrouping {
     #[must_use]
     pub fn is_automatic(self) -> bool {
         self == Self::Automatic
+    }
+}
+
+/// Which tabs a run script may see and drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabScope {
+    /// Every tab is visible, with desktop ownership advisories telling the agent whose it is.
+    Browser,
+    /// A bound task's scripts only see its own tabs; foreign tabs fail with `page_not_in_task`.
+    Task,
+}
+
+impl TabScope {
+    /// The spelling the behavior file and the engine settings use.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Browser => "browser",
+            Self::Task => "task",
+        }
     }
 }
 
@@ -113,10 +146,36 @@ const KNOBS: &[Knob] = &[
         },
     },
     Knob {
+        section: "run",
+        key: "max_concurrent",
+        apply: |behavior, value| {
+            let concurrent: NonZeroU32 = value.try_into()?;
+            behavior.run_max_concurrent = concurrent;
+            Ok(())
+        },
+    },
+    Knob {
+        section: "run",
+        key: "queue_timeout_seconds",
+        apply: |behavior, value| {
+            let seconds: NonZeroU32 = value.try_into()?;
+            behavior.run_queue_timeout = Duration::from_secs(u64::from(seconds.get()));
+            Ok(())
+        },
+    },
+    Knob {
         section: "tabs",
         key: "grouping",
         apply: |behavior, value| {
             behavior.tab_grouping = named(value)?;
+            Ok(())
+        },
+    },
+    Knob {
+        section: "tabs",
+        key: "scope",
+        apply: |behavior, value| {
+            behavior.tab_scope = named(value)?;
             Ok(())
         },
     },
@@ -251,7 +310,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Behavior, Ignored, KNOBS, TabGrouping, read};
+    use super::{Behavior, Ignored, KNOBS, TabGrouping, TabScope, read};
     use std::time::Duration;
 
     fn ignored(key: &str, reason: &str) -> Ignored {
@@ -269,6 +328,42 @@ mod tests {
             applied.behavior.run_policy.wall_timeout(),
             Duration::from_secs(120)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_concurrency_limiter_is_a_recognized_deployment_setting() -> Result<(), toml::de::Error> {
+        let defaults = Behavior::default();
+        assert_eq!(defaults.run_max_concurrent.get(), 8);
+        assert_eq!(defaults.run_queue_timeout, Duration::from_secs(15));
+        let applied = read(
+            "[run]\nmax_concurrent = 2\nqueue_timeout_seconds = 4\n",
+            defaults,
+        )?;
+        assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
+        assert_eq!(applied.behavior.run_max_concurrent.get(), 2);
+        assert_eq!(applied.behavior.run_queue_timeout, Duration::from_secs(4));
+        for raw in ["0", "-1", "true"] {
+            let applied = read(&format!("[run]\nmax_concurrent = {raw}\n"), defaults)?;
+            assert_eq!(applied.behavior, defaults);
+            assert_eq!(applied.ignored[0].key, "run.max_concurrent");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tabs_scope_opts_into_task_fencing() -> Result<(), toml::de::Error> {
+        let defaults = Behavior::default();
+        assert_eq!(defaults.tab_scope, TabScope::Browser);
+        let applied = read("[tabs]\nscope = \"task\"\n", defaults)?;
+        assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
+        assert_eq!(applied.behavior.tab_scope, TabScope::Task);
+        assert_eq!(TabScope::Task.as_str(), "task");
+        let applied = read("[tabs]\nscope = \"browser\"\n", defaults)?;
+        assert_eq!(applied.behavior.tab_scope, TabScope::Browser);
+        let invalid = read("[tabs]\nscope = \"all\"\n", defaults)?;
+        assert_eq!(invalid.behavior, defaults);
+        assert_eq!(invalid.ignored[0].key, "tabs.scope");
         Ok(())
     }
 

@@ -92,7 +92,10 @@ fn handler<'a>(
                 Some(json!({
                     "page": args.page,
                     "format": format_name(&args.format),
-                    "count": entries.len()
+                    "count": entries.len(),
+                    "contentLength": text.len(),
+                    "writtenToFile": false,
+                    "truncated": false
                 })),
             )));
         }
@@ -123,7 +126,8 @@ fn handler<'a>(
                     "page": args.page,
                     "format": format_name(&args.format),
                     "contentLength": text.len(),
-                    "writtenToFile": false
+                    "writtenToFile": false,
+                    "truncated": false
                 })),
             )));
         }
@@ -154,7 +158,8 @@ fn handler<'a>(
                 "format": format_name(&args.format),
                 "path": path.to_string_lossy(),
                 "contentLength": text.len(),
-                "writtenToFile": true
+                "writtenToFile": true,
+                "truncated": true
             })),
         )))
     })

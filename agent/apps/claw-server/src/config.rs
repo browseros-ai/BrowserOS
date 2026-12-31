@@ -1,6 +1,6 @@
 mod behavior;
 
-pub use behavior::{Behavior, Ignored, TabGrouping};
+pub use behavior::{Behavior, Ignored, TabGrouping, TabScope};
 
 use anyhow::Context;
 use browseros_core::NativeCapabilities;

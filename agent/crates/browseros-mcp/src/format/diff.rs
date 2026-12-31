@@ -53,7 +53,7 @@ async fn format_diff_body(
     if !diff.changed {
         return FormattedDiff {
             text: "no change since last snapshot".to_string(),
-            structured: json!({ "changed": false }),
+            structured: json!({ "changed": false, "truncated": false }),
         };
     }
 
@@ -67,7 +67,8 @@ async fn format_diff_body(
     let mut structured = json!({
         "changed": true,
         "added": diff.added,
-        "removed": diff.removed
+        "removed": diff.removed,
+        "truncated": false
     });
     // Text moving and controls moving are different claims. Saying which one
     // this was keeps a ticking countdown from reading as a page that acted.

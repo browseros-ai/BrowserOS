@@ -349,7 +349,7 @@ async fn serve_with_boot_task(
     // Use the ACTUAL bound address, not the requested port, so an OS-assigned
     // or dev port (config port 0) is still published correctly.
     let bound = listener.local_addr().unwrap_or(addr);
-    info!(%bound, "claw-server listening");
+    info!(%bound, boot = claw_server::api::mcp::boot_id(), "claw-server listening");
     // Publish the canonical MCP URL for external discovery (the Codex and Claude
     // Desktop plugins). This is the proxy port (the source of truth), falling
     // back to the direct server port in dev where the proxy is unavailable, so

@@ -79,7 +79,14 @@ async fn exercise_at(
     let task = tokio::spawn(async move { read(&view, page, &task_address, &cancel).await });
     if matches!(mode, Mode::DropReader) {
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            while !peer.calls()?.iter().any(|c| c.params["expression"] == READ) {
+            // The isolated-world guard embeds the script as an escaped literal, so look
+            // for a distinctive fragment rather than the unwrapped expression.
+            while !peer.calls()?.iter().any(|c| {
+                c.method == "Runtime.evaluate"
+                    && c.params["expression"].as_str().is_some_and(|expression| {
+                        expression.contains("document.body.innerText.split")
+                    })
+            }) {
                 tokio::task::yield_now().await;
             }
             task.abort();

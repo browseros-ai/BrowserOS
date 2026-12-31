@@ -93,6 +93,54 @@ async fn live_projection_shows_first_run_before_it_returns_without_a_browser() -
 }
 
 #[tokio::test]
+async fn queued_run_times_out_with_typed_stage_and_retry_metadata() -> anyhow::Result<()> {
+    let call = desktop_playwright_call("run", json!({})).await?;
+    let mut state = call.state;
+    let gate = std::sync::Arc::new(crate::services::neo::RunGate::new(
+        1,
+        std::time::Duration::from_millis(40),
+    ));
+    state.run_gate = std::sync::Arc::clone(&gate);
+    let service = ClawMcpService::new(state);
+    let started = service
+        .ensure_session_started(SessionId::new("queued-run"))
+        .await?;
+    let held = gate
+        .acquire(&CancellationToken::new())
+        .await
+        .map_err(|_| anyhow::anyhow!("first permit"))?;
+    let reply = super::super::playwright::run::call(
+        &service,
+        &started,
+        serde_json::from_value(json!({"code": "return 1"}))?,
+        CancellationToken::new(),
+    )
+    .await;
+    drop(held);
+    assert_eq!(reply.is_error, Some(true));
+    let meta = reply
+        .meta
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing run meta"))?;
+    assert_eq!(
+        meta.get("com.browseros.neo/stage"),
+        Some(&json!("queue_timeout"))
+    );
+    assert_eq!(
+        meta.get("com.browseros.neo/retryAfterMs"),
+        Some(&json!(1000))
+    );
+    assert!(
+        meta.get("com.browseros.neo/requestId")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    );
+    assert!(text_of(&reply).contains("[neo run error: stage=queue_timeout"));
+    assert_eq!(started.session.active_dispatch_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow::Result<()> {
     let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state);
