@@ -1,19 +1,37 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { ArrowRight } from 'lucide-react'
+import { useEffect, useRef } from 'react'
 import { NavLink } from 'react-router'
 import { TaskRow } from '@/components/audit/TaskRow'
 import { Card } from '@/components/motion/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useSessions } from '@/modules/api/audit.hooks'
+import { recentActivityPollInterval } from '@/screens/cockpit/cockpit.polling'
 import { newestDraftableId } from '@/screens/skill-draft/skill-draft.helpers'
 
 const RECENT_TASK_COUNT = 4
 
 /** The last few tasks as readable rows, with the way into History. */
-export function RecentActivity() {
+export function RecentActivity({
+  hasLiveSessions = false,
+}: {
+  hasLiveSessions?: boolean
+}) {
+  const queryClient = useQueryClient()
+  const wasLive = useRef(hasLiveSessions)
+  // A session just finished: refresh immediately so the finished task lands
+  // before the idle poll cadence would next run.
+  useEffect(() => {
+    if (wasLive.current && !hasLiveSessions) {
+      void queryClient.invalidateQueries({ queryKey: useSessions.getKey() })
+    }
+    wasLive.current = hasLiveSessions
+  }, [hasLiveSessions, queryClient])
   const query = useSessions({
     variables: { limit: RECENT_TASK_COUNT },
-    // Home is the new tab page: poll so finished tasks appear without a reload.
-    refetchInterval: 3000,
+    // Home is the new tab page: poll fast while a task can finish, then back
+    // off once nothing is running (focus refetch still refreshes on return).
+    refetchInterval: recentActivityPollInterval(hasLiveSessions),
   })
   const tasks = (query.data?.pages ?? [])
     .flatMap((page) => page.items)

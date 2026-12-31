@@ -4,6 +4,7 @@ import {
   type LiveSessionCardRecord,
   sessionsToLiveCards,
 } from './cockpit.helpers'
+import { liveSessionsPollInterval, usePageVisible } from './cockpit.polling'
 
 export interface CockpitData {
   sessions: LiveSessionCardRecord[]
@@ -12,9 +13,15 @@ export interface CockpitData {
 
 /** Builds Running now exclusively from the complete live-session snapshot. */
 export function useCockpitData(): CockpitData {
-  // Running now needs a live snapshot: opt in to background polling here.
+  const visible = usePageVisible()
+  // Running now needs a live snapshot: keep background polling so the Home
+  // tab title follows help while hidden, but back off once idle.
   const liveSessions = useLiveSessions({
-    refetchInterval: 1500,
+    refetchInterval: (query) =>
+      liveSessionsPollInterval(
+        visible,
+        (query.state.data?.items.length ?? 0) > 0,
+      ),
     refetchIntervalInBackground: true,
   })
   const selectedTabBySessionRef = useRef<Map<string, number>>(new Map())
