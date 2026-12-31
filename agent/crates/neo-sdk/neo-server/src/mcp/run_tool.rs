@@ -26,12 +26,12 @@ impl RunTool {
     /// registry's listed methods.
     #[must_use]
     pub(crate) fn new(registry: &Registry) -> Self {
+        // The description is built once from the frozen registry and lives for the process.
+        // Leaking this one boxed string keeps it a `Cow::Borrowed`, so the per-request
+        // `get_tool` / `list_tools` clones copy a pointer instead of the whole description.
+        let description: &'static str = Box::leak(run_description(registry).into_boxed_str());
         Self {
-            tool: Tool::new(
-                Self::NAME,
-                run_description(registry),
-                RunArgs::input_schema(),
-            ),
+            tool: Tool::new(Self::NAME, description, RunArgs::input_schema()),
         }
     }
 
@@ -160,14 +160,33 @@ fn op_label(note: &OpNote) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::error::Error;
 
     use neo_trace::{OperationId, RunAccess, RunId};
     use serde_json::json;
 
     use super::text;
+    use crate::dispatch::RegistryBuilder;
     use crate::run::{RUN_META_KEY, RunReply};
     use crate::test_rig::{self, TestError, TestRig};
+
+    #[test]
+    fn the_tool_description_is_borrowed_so_per_request_clones_cheap() -> Result<(), Box<dyn Error>>
+    {
+        let tool = super::RunTool::new(&RegistryBuilder::default().build());
+        let definition = tool.tool();
+        assert!(
+            matches!(&definition.description, Some(Cow::Borrowed(_))),
+            "the one description is shared by pointer across per-request tool clones"
+        );
+        let cloned = definition.clone();
+        assert!(
+            matches!(&cloned.description, Some(Cow::Borrowed(_))),
+            "cloning the tool keeps the borrowed description"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_write_never_confirmed_tells_the_model_to_look_before_repeating_it()

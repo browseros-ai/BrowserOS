@@ -26,7 +26,7 @@ use tokio_util::task::TaskTracker;
 
 use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
-use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest};
+use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest, RunStage};
 #[cfg(any(feature = "hosted-run", test))]
 use crate::browser::RunTarget;
 use crate::browser::{
@@ -259,9 +259,14 @@ impl RunService {
                 let reply = RunReply::duplicate(handle.id(), first).with_tabs_scope(would_be);
                 self.record_refused(request.code, request.meta, reply)
             }
-            Admission::Unavailable(error) => {
-                self.refuse_as(handle.id(), request.code, request.meta, &error, would_be)
-            }
+            Admission::Unavailable(error) => self.refuse_as(
+                handle.id(),
+                request.code,
+                request.meta,
+                &error,
+                would_be,
+                RunStage::Admission,
+            ),
         }
     }
 
@@ -273,7 +278,7 @@ impl RunService {
         error: &OperationError,
     ) -> Arc<RunReply> {
         let would_be = RunScope::would_be(self.settings.tabs_scope(), meta.task_id.as_ref());
-        self.refuse_as(RunId::new(), code, meta, error, would_be)
+        self.refuse_as(RunId::new(), code, meta, error, would_be, RunStage::Request)
     }
 
     /// Refuses a call as run `id`, recorded, saying the tabs it would have seen (`scope`).
@@ -284,11 +289,14 @@ impl RunService {
         meta: RunMeta,
         error: &OperationError,
         scope: RunTabsScope,
+        stage: RunStage,
     ) -> Arc<RunReply> {
         self.record_refused(
             code,
             meta,
-            RunReply::refused(id, error).with_tabs_scope(scope),
+            RunReply::refused(id, error)
+                .with_tabs_scope(scope)
+                .with_stage(stage),
         )
     }
 
@@ -303,6 +311,18 @@ impl RunService {
         // metadata without overlaying a retry's access on the original run's answer.
         let reply = reply.with_access(meta.access);
         let id = reply.id;
+        if let Some(error) = &reply.error {
+            tracing::debug!(
+                run = %id,
+                stage = error.stage.map(RunStage::as_str),
+                code = %error.code,
+                retryable = error.retryable,
+                retry_after_ms = error.retry_after_ms,
+                request_id = meta.request_id.as_ref().map(|id| id.as_str()),
+                task_id = meta.task_id.as_ref().map(|id| id.as_str()),
+                "run refused"
+            );
+        }
         self.trace.run_started(RunStarted {
             id,
             code,
@@ -353,7 +373,14 @@ impl RunService {
             Prestart::Ready(view, page) => (*view, page),
             Prestart::Refused(error) => {
                 let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-                ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
+                ticket.release(self.refuse_as(
+                    handle.id(),
+                    code,
+                    meta,
+                    &error,
+                    would_be,
+                    RunStage::Prepare,
+                ));
                 return;
             }
             Prestart::Stopped(reason) => {
@@ -512,6 +539,17 @@ impl RunService {
             &playwright.full_snapshot_repeats(),
             &self.tabs,
         );
+        if let Some(error) = &reply.error {
+            tracing::debug!(
+                run = %run.id(),
+                stage = error.stage.map(RunStage::as_str),
+                code = %error.code,
+                retryable = error.retryable,
+                retry_after_ms = error.retry_after_ms,
+                task_id = run.task_id().map(|id| id.as_str()),
+                "run ended with an error"
+            );
+        }
         Arc::new(reply)
     }
 

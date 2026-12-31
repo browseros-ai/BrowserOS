@@ -1,14 +1,17 @@
 //! `requestId` admission: a repeat never runs again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use neo_http::TabsScope;
 use neo_trace::{EpochMillis, RequestId, RunId, TaskId, TraceError, TraceSink, TraceStore};
 use tokio::runtime::Handle;
 #[cfg(test)]
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 use super::{RunHandle, RunMeta, RunReply, Waiter};
@@ -40,10 +43,30 @@ pub(crate) struct RequestLedger {
     limits: LedgerLimits,
     /// One std lock, never held across an await.
     entries: Mutex<HashMap<RequestId, Vec<Entry>>>,
+    /// Ended runs whose store confirmation is queued for the one background drainer.
+    confirms: Mutex<ConfirmQueue>,
     /// Holds the next call between its memory miss and its store lookup, so tests can land
     /// another call's run in that gap.
     #[cfg(test)]
     store_lookup_pause: Mutex<Option<StoreLookupPause>>,
+    /// Holds the next confirmation drain before it takes its batch, so tests can queue a
+    /// deterministic burst behind one drainer.
+    #[cfg(test)]
+    confirm_pause: Mutex<Option<StoreLookupPause>>,
+    /// Background confirmations still running, for tests that wait for them to drain.
+    #[cfg(test)]
+    pending_confirms: AtomicUsize,
+    #[cfg(test)]
+    confirm_idle: Notify,
+    #[cfg(test)]
+    confirm_flushes: AtomicUsize,
+}
+
+/// What the one background confirmation task has left to do.
+#[derive(Default)]
+struct ConfirmQueue {
+    pending: VecDeque<(RequestId, RunId)>,
+    running: bool,
 }
 
 /// The pause [`RequestLedger::pause_next_store_lookup`] sets: `reached` fires when a call is
@@ -148,6 +171,38 @@ enum Found {
     Stored(RunId),
 }
 
+/// How many ended runs one confirmation batch may query at once. The trace store's SQLite pool
+/// has four connections, so the pool itself bounds the parallel reads; this cap only keeps a
+/// large wave from holding a future per run.
+const CONFIRM_READS: usize = 16;
+
+/// Resets the drainer's `running` flag if the background task unwinds, and starts a successor
+/// for anything queued behind it. Disarmed on the normal empty-queue exit.
+struct DrainGuard {
+    ledger: Arc<RequestLedger>,
+    armed: bool,
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut confirms = self.ledger.confirm_lock();
+        confirms.running = false;
+        if confirms.pending.is_empty() {
+            return;
+        }
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        confirms.running = true;
+        let ledger = Arc::clone(&self.ledger);
+        drop(confirms);
+        runtime.spawn(async move { ledger.drain_confirmations().await });
+    }
+}
+
 impl RequestLedger {
     /// The ledger over the process's one trace store and writer.
     #[must_use]
@@ -157,8 +212,17 @@ impl RequestLedger {
             trace,
             limits,
             entries: Mutex::default(),
+            confirms: Mutex::default(),
             #[cfg(test)]
             store_lookup_pause: Mutex::default(),
+            #[cfg(test)]
+            confirm_pause: Mutex::default(),
+            #[cfg(test)]
+            pending_confirms: AtomicUsize::new(0),
+            #[cfg(test)]
+            confirm_idle: Notify::new(),
+            #[cfg(test)]
+            confirm_flushes: AtomicUsize::new(0),
         })
     }
 
@@ -182,6 +246,35 @@ impl RequestLedger {
     async fn pause_if_asked(&self) {
         let pause = self
             .store_lookup_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(pause) = pause {
+            let _held = pause.reached.send(());
+            let _resumed = pause.resume.await;
+        }
+    }
+
+    /// Holds the next confirmation drain before it takes its queue. Returns the reached signal
+    /// and the sender that resumes it, as [`Self::pause_next_store_lookup`].
+    #[cfg(test)]
+    pub(crate) fn pause_next_confirmation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, held) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *self
+            .confirm_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(StoreLookupPause {
+            reached,
+            resume: resumed,
+        });
+        (held, resume)
+    }
+
+    #[cfg(test)]
+    async fn pause_confirm_if_asked(&self) {
+        let pause = self
+            .confirm_pause
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -319,30 +412,98 @@ impl RequestLedger {
         let Ok(runtime) = Handle::try_current() else {
             return;
         };
-        let ledger = Arc::clone(self);
-        let request = request.clone();
-        runtime.spawn(async move { ledger.confirm(&request, run).await });
-    }
-
-    /// Asks the store what it kept of ended run `run`, once the writer has committed what was
-    /// sent before, and lets memory rely on that. A flush error does not answer it: the writer
-    /// reports a lost batch to whichever flush comes next, maybe another run's, so only the
-    /// store says what landed.
-    async fn confirm(&self, request: &RequestId, run: RunId) {
-        if let Err(error) = self.trace.flush().await {
-            tracing::warn!(%error, %run, "the trace lost a batch; checking what it kept of the run");
-        }
-        let kept = match self.kept(run).await {
-            Ok(Some(kept)) => kept,
-            Ok(None) => {
-                tracing::warn!(%run, "the trace lost the run's start; memory refuses its requestId for Neo's life");
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(%error, %run, "the trace cannot show the run; memory refuses its requestId for Neo's life");
-                return;
+        #[cfg(test)]
+        self.pending_confirms.fetch_add(1, Ordering::SeqCst);
+        let start = {
+            let mut confirms = self.confirm_lock();
+            confirms.pending.push_back((request.clone(), run));
+            if confirms.running {
+                false
+            } else {
+                confirms.running = true;
+                true
             }
         };
+        if !start {
+            return;
+        }
+        let ledger = Arc::clone(self);
+        runtime.spawn(async move { ledger.drain_confirmations().await });
+    }
+
+    fn confirm_lock(&self) -> MutexGuard<'_, ConfirmQueue> {
+        self.confirms.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes every finished run waiting in the queue into one wave and hands that wave to its
+    /// own flush+read task, so a burst shares one flush while a run that ends later starts its
+    /// wave without waiting behind an earlier flush or its store reads.
+    async fn drain_confirmations(self: &Arc<Self>) {
+        let mut guard = DrainGuard {
+            ledger: Arc::clone(self),
+            armed: true,
+        };
+        loop {
+            #[cfg(test)]
+            self.pause_confirm_if_asked().await;
+            let batch: Vec<(RequestId, RunId)> = {
+                let mut confirms = self.confirm_lock();
+                if confirms.pending.is_empty() {
+                    confirms.running = false;
+                    guard.armed = false;
+                    return;
+                }
+                confirms.pending.drain(..).collect()
+            };
+            if let Ok(runtime) = Handle::try_current() {
+                let ledger = Arc::clone(self);
+                runtime.spawn(async move { ledger.confirm_batch(batch).await });
+            } else {
+                self.confirm_batch(batch).await;
+            }
+        }
+    }
+
+    async fn confirm_batch(&self, batch: Vec<(RequestId, RunId)>) {
+        if let Err(error) = self.trace.flush().await {
+            tracing::warn!(
+                %error,
+                runs = batch.len(),
+                "the trace lost a batch; checking what it kept of the runs"
+            );
+        }
+        #[cfg(test)]
+        self.confirm_flushes.fetch_add(1, Ordering::SeqCst);
+        self.apply_kept_batch(batch).await;
+    }
+
+    async fn apply_kept_batch(&self, batch: Vec<(RequestId, RunId)>) {
+        let reads: Vec<(RequestId, RunId, Result<Option<Kept>, TraceError>)> =
+            futures_util::stream::iter(batch)
+                .map(|(request, run)| async move {
+                    let kept = self.kept(run).await;
+                    (request, run, kept)
+                })
+                .buffer_unordered(CONFIRM_READS)
+                .collect()
+                .await;
+        for (request, run, kept) in reads {
+            match kept {
+                Ok(Some(kept)) => self.apply_kept(&request, run, kept),
+                Ok(None) => {
+                    tracing::warn!(%run, "the trace lost the run's start; memory refuses its requestId for Neo's life");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %run, "the trace cannot show the run; memory refuses its requestId for Neo's life");
+                }
+            }
+            #[cfg(test)]
+            self.finish_confirmation();
+        }
+    }
+
+    /// Lets memory rely on what the store showed of an ended run.
+    fn apply_kept(&self, request: &RequestId, run: RunId, kept: Kept) {
         let mut entries = self.lock();
         let Some(entry) = entry_of(&mut entries, request, run) else {
             return;
@@ -354,6 +515,32 @@ impl RequestLedger {
             (Kept::Row, EntryState::Finished { recorded, .. }) => *recorded = true,
             (Kept::Row, EntryState::Running(_) | EntryState::Stored) => {}
         }
+    }
+
+    #[cfg(test)]
+    fn finish_confirmation(&self) {
+        if self.pending_confirms.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.confirm_idle.notify_waiters();
+        }
+    }
+
+    /// Waits until every background confirmation queued so far has updated memory.
+    #[cfg(test)]
+    pub(crate) async fn wait_confirmations(&self) {
+        loop {
+            let idle = self.confirm_idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.pending_confirms.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_flushes(&self) -> usize {
+        self.confirm_flushes.load(Ordering::SeqCst)
     }
 
     async fn kept(&self, run: RunId) -> Result<Option<Kept>, TraceError> {

@@ -22,7 +22,8 @@ use tokio::{fs, task, time};
 use super::request_ledger::{Admission, LedgerLimits};
 use super::run_reply::{ReplyDelivery, ReplyEffects, ReplyStatus};
 use super::{
-    ReplyError, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest, RunService, RunTimeout,
+    ReplyError, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest, RunService, RunStage,
+    RunTimeout,
 };
 use crate::browser::{RunTarget, TabsScope, TaskPage};
 use crate::config::Defaults;
@@ -2612,6 +2613,368 @@ fn target_crashed_unsent_refusal_does_not_wait_for_page_observation() -> Result<
             Some(DiagnosticCode::TargetCrashed)
         );
         assert_eq!(error_of(&failed)?.delivery, Some(ReplyDelivery::NotSent));
+        Ok(())
+    })
+}
+
+/// Timing benchmark for concurrent `run` bursts at 1, 2, 4, 8 and 16 callers, with and without
+/// `requestId`s. Each sample is one burst from cold realms (the service keeps its two-realm warm
+/// pool); the median of five samples is printed per size. Pin the process to one CPU when
+/// comparing numbers (`taskset -c 0`).
+#[test]
+#[ignore = "concurrency timing benchmark; run with --ignored --nocapture"]
+fn concurrent_run_burst_benchmark() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        rig.owner_tab("https://bench.example/").await?;
+        let service = rig.run_service(GRACE);
+        service.warm_realms();
+        time::sleep(Duration::from_millis(300)).await;
+        let sizes = [1_usize, 2, 4, 8, 16];
+        let rounds = 5_usize;
+        for tagged in [true, false] {
+            for n in sizes {
+                let mut samples = Vec::with_capacity(rounds);
+                for round in 0..rounds {
+                    let mut requests = Vec::with_capacity(n);
+                    for index in 0..n {
+                        let id = format!("burst-{tagged}-{n}-{round}-{index}");
+                        let meta = if tagged {
+                            meta(Some(&id), None)?
+                        } else {
+                            meta(None, None)?
+                        };
+                        requests.push(request("return 1;", meta)?);
+                    }
+                    let started = time::Instant::now();
+                    let mut set = task::JoinSet::new();
+                    for call in requests {
+                        let service = Arc::clone(&service);
+                        set.spawn(async move { service.run(call).await });
+                    }
+                    while let Some(joined) = set.join_next().await {
+                        let reply = joined?;
+                        assert!(reply.error.is_none(), "{reply:?}");
+                    }
+                    samples.push(started.elapsed());
+                }
+                samples.sort();
+                eprintln!(
+                    "BENCH n={n:2} requestIds={tagged:<5} median={:?} samples={samples:?}",
+                    samples[rounds / 2]
+                );
+            }
+            rig.sink.flush().await?;
+            time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
+}
+
+/// Timing benchmark for a burst of finished `requestId` runs sharing one ledger: admission,
+/// finish, and the time until every background confirmation has moved memory to the store.
+/// Prints median admission+finish and total (including confirmations) for 1, 2, 4, 8 and 16
+/// concurrent runs.
+#[test]
+#[ignore = "concurrency timing benchmark; run with --ignored --nocapture"]
+fn request_ledger_confirmation_burst_benchmark() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let sizes = [1_usize, 2, 4, 8, 16];
+        let rounds = 5_usize;
+        for n in sizes {
+            let mut finish_samples = Vec::with_capacity(rounds);
+            let mut total_samples = Vec::with_capacity(rounds);
+            for round in 0..rounds {
+                let ledger = RequestLedger::new(
+                    rig.store.clone(),
+                    rig.sink.clone(),
+                    LedgerLimits::default(),
+                );
+                let started = time::Instant::now();
+                let mut set = task::JoinSet::new();
+                for index in 0..n {
+                    let id = format!("ledger-{n}-{round}-{index}");
+                    let ledger = Arc::clone(&ledger);
+                    let sink = rig.sink.clone();
+                    set.spawn(async move {
+                        let handle = RunHandle::new(RunId::new(), Duration::ZERO, None);
+                        let request_id = RequestId::parse(&id)?;
+                        let Admission::Fresh(ticket) = ledger
+                            .admit(&meta(Some(&id), None)?, &handle, TabsScope::Task)
+                            .await
+                        else {
+                            return Err(format!("{id} is new, so it runs").into());
+                        };
+                        sink.run_started(RunStarted {
+                            id: handle.id(),
+                            code: "return 1;".to_owned(),
+                            request_id: Some(request_id.clone()),
+                            task_id: None,
+                            host_data: None,
+                            tabs_scope: RunTabsScope::Browser,
+                            access: None,
+                            at: EpochMillis::now(),
+                        });
+                        let reply = Arc::new(RunReply {
+                            blobs: Arc::default(),
+                            page_states: Arc::default(),
+                            tasks: Vec::new(),
+                            id: handle.id(),
+                            status: ReplyStatus::Ok,
+                            effects: ReplyEffects::None,
+                            value: json!(1),
+                            error: None,
+                            logs: Vec::new(),
+                            logs_dropped: 0,
+                            unknown: Vec::new(),
+                            not_awaited: Vec::new(),
+                            tips: Vec::new(),
+                            tabs_scope: RunTabsScope::Browser,
+                            access: None,
+                        });
+                        let end = reply.trace_end(Some(&request_id));
+                        sink.run_ended(RunEnded {
+                            id: handle.id(),
+                            status: end.status,
+                            error: end.error,
+                            result: end.result,
+                            replay: end.replay,
+                            at: EpochMillis::now(),
+                        });
+                        ticket.finish(Arc::clone(&reply));
+                        Ok::<(), TestError>(())
+                    });
+                }
+                while let Some(joined) = set.join_next().await {
+                    joined??;
+                }
+                finish_samples.push(started.elapsed());
+                ledger.wait_confirmations().await;
+                total_samples.push(started.elapsed());
+            }
+            finish_samples.sort();
+            total_samples.sort();
+            eprintln!(
+                "LEDGER n={n:2} finish_median={:?} total_median={:?} finishes={finish_samples:?} totals={total_samples:?}",
+                finish_samples[rounds / 2],
+                total_samples[rounds / 2]
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Eight runs at once each write a marker into their own realm, wait, and return it: the
+/// markers must not cross realms, and every caller must get its own reply.
+#[test]
+fn concurrent_runs_have_isolated_realms_and_all_finish() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        rig.owner_tab("https://parallel.example/").await?;
+        let service = rig.run_service(GRACE);
+        service.warm_realms();
+        let mut set = task::JoinSet::new();
+        for index in 0..8_usize {
+            let service = Arc::clone(&service);
+            let request = request(
+                &format!(
+                    "globalThis.__parallel = {index}; \
+                     await new Promise((resolve) => setTimeout(resolve, 30)); \
+                     return globalThis.__parallel;"
+                ),
+                meta(Some(&format!("parallel-{index}")), None)?,
+            )?;
+            set.spawn(async move { (index, service.run(request).await) });
+        }
+        let mut ids = HashSet::new();
+        while let Some(joined) = set.join_next().await {
+            let (index, reply) = joined?;
+            assert!(reply.error.is_none(), "{index}: {reply:?}");
+            assert_eq!(reply.value, json!(index), "each realm sees its own marker");
+            assert!(ids.insert(reply.id), "every call has its own run id");
+        }
+        assert_eq!(ids.len(), 8);
+        for index in 0..8_usize {
+            let id = format!("parallel-{index}");
+            let runs = runs_of(&rig, &id).await?;
+            assert_eq!(runs.len(), 1, "{id} ran once");
+            assert_eq!(runs[0].status, RunStatus::Ok);
+        }
+        Ok(())
+    })
+}
+
+/// One caller's deadline stops only that run; a sibling started alongside it finishes.
+#[test]
+fn a_deadline_stops_only_its_own_run() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let service = rig.run_service(GRACE);
+        let mut short = request(
+            "await new Promise((resolve) => setTimeout(resolve, 5000)); return 1;",
+            meta(Some("deadline-short"), None)?,
+        )?;
+        short.timeout = RunTimeout::from_millis(Some(30))?;
+        let long = request(
+            "await new Promise((resolve) => setTimeout(resolve, 60)); return 2;",
+            meta(Some("deadline-long"), None)?,
+        )?;
+        let short_call = caller(&service, short);
+        let long_call = caller(&service, long);
+        let timed_out = short_call.await?;
+        let finished = long_call.await?;
+        assert_eq!(finished.status, ReplyStatus::Ok, "{finished:?}");
+        assert_eq!(finished.value, json!(2));
+        assert_eq!(timed_out.status, ReplyStatus::Timeout, "{timed_out:?}");
+        let error = error_of(&timed_out)?;
+        assert_eq!(error.code, "run_timeout");
+        assert_eq!(error.stage, Some(RunStage::Script));
+        assert_eq!(error.retry_after_ms, Some(1000));
+        Ok(())
+    })
+}
+
+/// Concurrent calls repeating one request id join the one run and all get its reply.
+#[test]
+fn concurrent_repeats_of_one_request_id_join_a_single_run() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let service = rig.run_service(GRACE);
+        let code = "await new Promise((resolve) => setTimeout(resolve, 80)); return Math.random();";
+        let mut set = task::JoinSet::new();
+        for _ in 0..8_usize {
+            let service = Arc::clone(&service);
+            let request = request(code, meta(Some("joined-burst"), None)?)?;
+            set.spawn(async move { service.run(request).await });
+        }
+        let mut first: Option<Arc<RunReply>> = None;
+        while let Some(joined) = set.join_next().await {
+            let reply = joined?;
+            assert_eq!(reply.status, ReplyStatus::Ok, "{reply:?}");
+            match &first {
+                None => first = Some(reply),
+                Some(first) => assert_eq!(&*reply, &**first, "every repeat sees the first reply"),
+            }
+        }
+        assert_eq!(runs_of(&rig, "joined-burst").await?.len(), 1, "it ran once");
+        Ok(())
+    })
+}
+
+/// A burst of finished runs queues behind one confirmation drain, flushes once, and leaves every
+/// request id replayable from the store rather than each spawning its own flush.
+#[test]
+fn finished_runs_confirm_together_in_one_flush() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let ledger =
+            RequestLedger::new(rig.store.clone(), rig.sink.clone(), LedgerLimits::default());
+        let (reached, resume) = ledger.pause_next_confirmation();
+        let mut reached = Some(reached);
+        let mut finished = Vec::new();
+        let count = 12_usize;
+        for index in 0..count {
+            let id = format!("confirm-burst-{index}");
+            let handle = RunHandle::new(RunId::new(), Duration::ZERO, None);
+            let request_id = RequestId::parse(&id)?;
+            let Admission::Fresh(ticket) = ledger
+                .admit(&meta(Some(&id), None)?, &handle, TabsScope::Task)
+                .await
+            else {
+                return Err(format!("{id} is new, so it runs").into());
+            };
+            rig.sink.run_started(RunStarted {
+                id: handle.id(),
+                code: "return 1;".to_owned(),
+                request_id: Some(request_id.clone()),
+                task_id: None,
+                host_data: None,
+                tabs_scope: RunTabsScope::Browser,
+                access: None,
+                at: EpochMillis::now(),
+            });
+            let reply = Arc::new(RunReply {
+                blobs: Arc::default(),
+                page_states: Arc::default(),
+                tasks: Vec::new(),
+                id: handle.id(),
+                status: ReplyStatus::Ok,
+                effects: ReplyEffects::None,
+                value: json!(1),
+                error: None,
+                logs: Vec::new(),
+                logs_dropped: 0,
+                unknown: Vec::new(),
+                not_awaited: Vec::new(),
+                tips: Vec::new(),
+                tabs_scope: RunTabsScope::Browser,
+                access: None,
+            });
+            let end = reply.trace_end(Some(&request_id));
+            rig.sink.run_ended(RunEnded {
+                id: handle.id(),
+                status: end.status,
+                error: end.error,
+                result: end.result,
+                replay: end.replay,
+                at: EpochMillis::now(),
+            });
+            finished.push((id, handle.id()));
+            ticket.finish(reply);
+            if index == 0 {
+                // The first finish spawns the drainer, which parks at the pause; wait until it
+                // is there before queueing the rest, so all of them share its first batch.
+                reached
+                    .take()
+                    .ok_or("the pause is awaited once")?
+                    .await
+                    .map_err(|_| "the drainer reached its pause")?;
+            }
+        }
+        resume.send(()).map_err(|()| "resume the paused drainer")?;
+        ledger.wait_confirmations().await;
+        assert_eq!(ledger.confirm_flushes(), 1, "12 runs share one flush");
+        for (id, run) in finished {
+            match admit(&ledger, &id).await? {
+                Admission::Replay(first) => assert_eq!(first.id, run),
+                Admission::Duplicate(first) => assert_eq!(first, run),
+                _ => return Err(format!("{id} must not run again after confirmation").into()),
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Stage and retry hints appear only on failures, and refusals name their stage.
+#[test]
+fn failure_metadata_names_the_stage_and_a_retry_hint() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let service = rig.run_service(GRACE);
+        let script = service
+            .run(request(
+                "throw new Error('boom');",
+                meta(Some("stage-script"), None)?,
+            )?)
+            .await;
+        let error = error_of(&script)?;
+        assert_eq!(error.stage, Some(RunStage::Script));
+        assert_eq!(error.retry_after_ms, None);
+        let wire = serde_json::to_value(error)?;
+        assert_eq!(wire["stage"], "script");
+        assert!(wire.get("retryAfterMs").is_none());
+
+        rig.fake.drop_connection();
+        let unavailable = service
+            .run(request("return 1;", meta(Some("stage-prepare"), None)?)?)
+            .await;
+        let error = error_of(&unavailable)?;
+        assert_eq!(error.stage, Some(RunStage::Prepare));
+        assert_eq!(error.retry_after_ms, Some(1000));
+        let wire = serde_json::to_value(error)?;
+        assert_eq!(wire["stage"], "prepare");
+        assert_eq!(wire["retryAfterMs"], 1000);
         Ok(())
     })
 }
