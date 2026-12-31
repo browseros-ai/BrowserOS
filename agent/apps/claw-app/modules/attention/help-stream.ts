@@ -48,10 +48,13 @@ export interface HelpStreamOptions {
 export interface HelpStream {
   /** Opens the stream unless it is already open or reconnecting. */
   ensure: () => void
+  /** Whether an SSE response is currently open and being read. */
+  isConnected: () => boolean
 }
 
 export function createHelpStream(options: HelpStreamOptions): HelpStream {
   let running = false
+  let connected = false
 
   const readOnce = async (): Promise<void> => {
     const base = await options.resolveServerBaseUrl()
@@ -61,16 +64,21 @@ export function createHelpStream(options: HelpStreamOptions): HelpStream {
     if (!response.ok || !response.body) {
       throw new Error(`help stream answered ${response.status}`)
     }
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) return
-      buffer += decoder.decode(value, { stream: true })
-      const { events, rest } = takeSseEvents(buffer)
-      buffer = rest
-      if (events.includes(HELP_EVENT)) options.onChange()
+    connected = true
+    try {
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return
+        buffer += decoder.decode(value, { stream: true })
+        const { events, rest } = takeSseEvents(buffer)
+        buffer = rest
+        if (events.includes(HELP_EVENT)) options.onChange()
+      }
+    } finally {
+      connected = false
     }
   }
 
@@ -96,5 +104,6 @@ export function createHelpStream(options: HelpStreamOptions): HelpStream {
         running = false
       })
     },
+    isConnected: () => connected,
   }
 }
