@@ -1,19 +1,18 @@
-use crate::{
-    CoreError, FrameId, PageId, ProtocolSession, Ref,
-    frames::FrameRegistry,
-    pages::{PageManager, PageSession},
-    snapshot::{
-        AxNode, DiffOptions, DocumentId, FrameError, FrameOwner, FrameReadStage, FrameSpan,
-        RefEntry, RefMap, RenderOptions, SnapshotCoverage, SnapshotDiff, SnapshotObservation,
-        SnapshotOptions, apply_snapshot_options, diff_snapshot_observations, ref_line,
-        render_snapshot,
-    },
-    target::page_access::PageAccess,
+use crate::frames::FrameRegistry;
+use crate::pages::{PageManager, PageSession};
+use crate::snapshot::{
+    AxNode, DiffOptions, DocumentId, FrameError, FrameOwner, FrameReadStage, FrameSpan, RefEntry,
+    RefMap, RenderOptions, SnapshotCoverage, SnapshotDiff, SnapshotObservation, SnapshotOptions,
+    apply_snapshot_options, diff_snapshot_observations, ref_line, render_snapshot,
 };
+use crate::target::page_access::PageAccess;
+use crate::{CoreError, FrameId, PageId, ProtocolSession, Ref};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Mutex;
 
 mod acquisition;
@@ -131,9 +130,27 @@ impl CaptureResult {
 /// One frame's rendered lines with each child frame it read stitched in after its `- iframe`
 /// line, where those children's contents sit, and what it and they failed to read.
 struct Assembled {
+    /// The frame's lines when it is to be stitched into a parent; empty when `whole` holds the
+    /// text (a frame with no children read never needs its text split into lines).
     lines: Vec<String>,
+    /// The whole rendered text of a frame that read no child frames.
+    whole: Option<String>,
     frames: Vec<FrameSpan>,
     frame_errors: Vec<FrameError>,
+}
+
+impl Assembled {
+    /// Splits a whole text into the lines a parent stitches.
+    fn split_whole(&mut self) {
+        let Some(text) = self.whole.take() else {
+            return;
+        };
+        self.lines = if text.is_empty() {
+            Vec::new()
+        } else {
+            text.split('\n').map(ToString::to_string).collect()
+        };
+    }
 }
 
 #[derive(Clone)]
@@ -406,16 +423,20 @@ impl Observer {
                 if let Some(access) = &self.access {
                     access.fresh().await?;
                 }
-                let text = assembled.lines.join("\n");
+                let Assembled {
+                    lines,
+                    whole,
+                    frames,
+                    frame_errors,
+                } = assembled;
+                let text = whole.unwrap_or_else(|| lines.join("\n"));
                 return Ok(CaptureResult {
                     text,
                     refs,
                     url: after.url.clone(),
                     scope: ref_scope_from(&after),
-                    coverage: SnapshotCoverage {
-                        frame_errors: assembled.frame_errors,
-                    },
-                    frames: assembled.frames,
+                    coverage: SnapshotCoverage { frame_errors },
+                    frames,
                 });
             }
             trace_stage(
@@ -500,15 +521,6 @@ impl Observer {
                 base_depth,
             };
             let rendered = render_snapshot(&nodes, &mut render_opts);
-            let lines = if rendered.text.is_empty() {
-                Vec::new()
-            } else {
-                rendered
-                    .text
-                    .split('\n')
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-            };
             if rendered.iframes.is_empty() || base_depth >= MAX_FRAME_DEPTH {
                 trace_stage(
                     &context.trace,
@@ -518,11 +530,21 @@ impl Observer {
                     "success",
                 );
                 return Assembled {
-                    lines,
+                    lines: Vec::new(),
+                    whole: Some(rendered.text),
                     frames: Vec::new(),
                     frame_errors,
                 };
             }
+            let lines = if rendered.text.is_empty() {
+                Vec::new()
+            } else {
+                rendered
+                    .text
+                    .split('\n')
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
 
             let children = self
                 .acquire_child_frames(
@@ -543,7 +565,7 @@ impl Observer {
                         let child_frame_id = acquired_child.frame_id.clone();
                         let mut child_visited = visited.clone();
                         child_visited.extend(child_frame_id.clone());
-                        let assembled = self
+                        let mut assembled = self
                             .assemble_acquired_frame(
                                 acquired_child,
                                 Some(child.owner.clone()),
@@ -553,6 +575,7 @@ impl Observer {
                                 context.clone(),
                             )
                             .await;
+                        assembled.split_whole();
                         Ok((child_frame_id, assembled))
                     }
                     Err(error) => Err(error),
@@ -599,6 +622,7 @@ impl Observer {
             );
             Assembled {
                 lines: out,
+                whole: None,
                 frames,
                 frame_errors,
             }
@@ -931,24 +955,19 @@ fn name_of(node: &AxNode) -> String {
 #[cfg(test)]
 mod tests {
     use super::resolve_ref_entry;
-    use crate::{
-        BrowserSession, BrowserSessionHooks, CoreError, FrameId, ProtocolSession,
-        connection::CdpConnection,
-        snapshot::{
-            AxNode, AxValue, FrameError, FrameOwner, FrameReadReason, FrameReadStage, SnapshotMode,
-            SnapshotOptions, refs::MintRef,
-        },
+    use crate::connection::CdpConnection;
+    use crate::snapshot::refs::MintRef;
+    use crate::snapshot::{
+        AxNode, AxValue, FrameError, FrameOwner, FrameReadReason, FrameReadStage, SnapshotMode,
+        SnapshotOptions,
     };
+    use crate::{BrowserSession, BrowserSessionHooks, CoreError, FrameId, ProtocolSession};
     use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
     use futures_util::future::BoxFuture;
     use serde_json::{Value, json};
-    use std::{
-        collections::HashSet,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        },
-    };
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 
     struct MockConnection {
