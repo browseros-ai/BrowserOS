@@ -323,6 +323,7 @@ impl App {
             holders: Some(Arc::clone(&holders)),
             telemetry: telemetry.clone(),
         });
+        runs.warm_realms();
         let mcp = McpServer::new(runs, dispatcher.registry());
         // Armed by the host API with its locks and fits, for the janitor.
         let holds = Arc::new(HostHolds::default());

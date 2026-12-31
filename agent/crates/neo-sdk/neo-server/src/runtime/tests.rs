@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::time::{self, Instant};
 
 use super::install_web_globals::install_web_globals;
-use super::{LogLevel, LogLine, Script, ScriptEnd, ScriptOutcome, run_script};
+use super::{LogLevel, LogLine, RealmPool, Script, ScriptEnd, ScriptOutcome, run_script};
 use crate::config::Defaults;
 use crate::dispatch::{
     CallSite, Dispatcher, ErrorCode, LeafError, Lifetime, Method, MethodSpec, Observation,
@@ -2926,6 +2926,278 @@ fn returned_values_keep_the_126_level_limit_with_script_owned_depth_errors() -> 
                 .as_str()
                 .is_some_and(|s| s.starts_with("[[[[") && s.contains("bottom"))
         );
+        Ok(())
+    })
+}
+
+async fn next_realm(pool: &RealmPool) -> Result<run_script::PrimedRealm, TestError> {
+    within(Duration::from_secs(10), async {
+        loop {
+            if let Some(realm) = pool.take() {
+                break realm;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+#[test]
+fn pre_warmed_realms_are_fresh_and_carry_the_preludes() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let pool = RealmPool::new();
+        pool.warm();
+        let first = next_realm(&pool).await?;
+        let (run, _guard) = rig.run(BUDGET, None)?;
+        let marker = run_script::run_script_with_realm(
+            &run,
+            &rig.dispatcher,
+            Script {
+                code: "globalThis.__pool_marker = 42; return [__pool_marker, typeof URL,\
+                       __neo.parameters().includes('page'), typeof neo];"
+                    .to_owned(),
+                page: None,
+                pages: Vec::new(),
+                observed: None,
+            },
+            Some(first),
+        )
+        .await;
+        assert_eq!(returned(marker)?, json!([42, "function", true, "object"]));
+        let second = next_realm(&pool).await?;
+        let (run, _guard) = rig.run(BUDGET, None)?;
+        let fresh = run_script::run_script_with_realm(
+            &run,
+            &rig.dispatcher,
+            Script {
+                code: "return [typeof globalThis.__pool_marker, typeof URL,\
+                       __neo.parameters().includes('page'), typeof neo];"
+                    .to_owned(),
+                page: None,
+                pages: Vec::new(),
+                observed: None,
+            },
+            Some(second),
+        )
+        .await;
+        assert_eq!(
+            returned(fresh)?,
+            json!(["undefined", "function", true, "object"])
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn unwarmed_pool_offers_no_realm_and_starts_no_builders() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let pool = RealmPool::new();
+        assert!(pool.take().is_none());
+        time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            pool.take().is_none(),
+            "an unwarmed pool never builds realms on its own"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "timing benchmark; run with --ignored --nocapture"]
+fn runtime_overhead_benchmark() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        use std::time::Instant;
+        let rig = TestRig::new().await?;
+        // warm
+        let _ = script(&rig, "return 1").await?;
+        let iters = 10;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (run, _guard) = rig.run(BUDGET, None)?;
+            let end = run_code(&rig, &run, "return 1").await;
+            let _ = returned(end)?;
+        }
+        let total = t0.elapsed();
+        eprintln!("BENCH run_script('return 1') avg: {:?}", total / iters);
+
+        // phase timing inside a fresh realm
+        let src_files = [
+            ("web_globals", include_str!("js/web_globals.js")),
+            ("abort_globals", include_str!("js/abort_globals.js")),
+            ("bootstrap", include_str!("js/bootstrap.js")),
+            ("playwright_prelude", crate::builtins::PLAYWRIGHT_PRELUDE),
+            ("neo_prelude", include_str!("js/neo_prelude.js")),
+        ];
+        let t1 = Instant::now();
+        let mut phase = [Duration::ZERO; 6];
+        let mut realm_memory = 0;
+        for _ in 0..iters {
+            let rt = AsyncRuntime::new()?;
+            let ctx = AsyncContext::full(&rt).await?;
+            let times: Vec<Duration> = ctx
+                .async_with(async |ctx| {
+                    let mut times = Vec::new();
+                    let t = Instant::now();
+                    install_web_globals(&ctx, Defaults::JS_MEMORY_BYTES)?;
+                    times.push(t.elapsed());
+                    for (_, source) in src_files {
+                        let t = Instant::now();
+                        let _ = ctx.eval::<(), _>(source)?;
+                        times.push(t.elapsed());
+                    }
+                    Ok::<_, rquickjs::Error>(times)
+                })
+                .await?;
+            realm_memory = rt.memory_usage().await.malloc_size;
+            for (i, d) in times.into_iter().enumerate() {
+                phase[i] += d;
+            }
+            drop(ctx);
+            drop(rt);
+        }
+        eprintln!(
+            "BENCH fresh realm eval all files avg: {:?}",
+            t1.elapsed() / iters
+        );
+        eprintln!("BENCH primed realm malloc_size: {realm_memory} bytes");
+        for (i, name) in [
+            "install_web_globals(web+abort)",
+            "web_globals_again",
+            "abort_globals_again",
+            "bootstrap",
+            "playwright_prelude",
+            "neo_prelude",
+        ]
+        .iter()
+        .enumerate()
+        {
+            eprintln!("  phase {i} {name}: {:?}", phase[i] / iters);
+        }
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let rt = AsyncRuntime::new()?;
+            drop(rt);
+        }
+        eprintln!("BENCH AsyncRuntime::new avg: {:?}", t2.elapsed() / iters);
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            let rt = AsyncRuntime::new()?;
+            let ctx = AsyncContext::full(&rt).await?;
+            ctx.async_with(async |ctx| {
+                let _ = ctx.eval::<(), _>("1");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .await?;
+            drop(ctx);
+            drop(rt);
+        }
+        eprintln!(
+            "BENCH AsyncRuntime+AsyncContext avg: {:?}",
+            t3.elapsed() / iters
+        );
+
+        let primed_start = Instant::now();
+        match run_script::build_primed_realm().await {
+            Ok(primed) => {
+                eprintln!("BENCH build_primed_realm ok: {:?}", primed_start.elapsed());
+                drop(primed);
+            }
+            Err(error) => eprintln!("BENCH build_primed_realm ERR: {error}"),
+        }
+        let service = rig.run_service(Duration::from_secs(30));
+        service.warm_realms();
+        time::sleep(Duration::from_millis(200)).await;
+        let t4 = Instant::now();
+        for _ in 0..iters {
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let reply = service.run(request).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        eprintln!(
+            "BENCH RunService.run('return 1') warm pool tight loop avg: {:?}",
+            t4.elapsed() / iters
+        );
+
+        let mut spaced_total = Duration::ZERO;
+        for _ in 0..3 {
+            time::sleep(Duration::from_millis(200)).await;
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let start = Instant::now();
+            let reply = service.run(request).await;
+            spaced_total += start.elapsed();
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        eprintln!(
+            "BENCH RunService.run('return 1') spaced (ready realm) avg: {:?}",
+            spaced_total / 3
+        );
+
+        let cold_service = rig.run_service(Duration::from_secs(30));
+        let cold_start = Instant::now();
+        {
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let reply = cold_service.run(request).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        eprintln!(
+            "BENCH RunService.run first call (cold pool) latency: {:?}",
+            cold_start.elapsed()
+        );
+
+        let t5 = Instant::now();
+        for _ in 0..iters {
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let reply = service.run(request).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+            rig.sink
+                .flush()
+                .await
+                .map_err(|e| Box::new(e) as TestError)?;
+            let _ = rig
+                .store
+                .summary_operations(&[reply.id], neo_trace::OperationFilter::Script)
+                .await
+                .map_err(|e| Box::new(e) as TestError)?;
+        }
+        eprintln!(
+            "BENCH RunService.run+flush+ops avg: {:?}",
+            t5.elapsed() / iters
+        );
+        let t6 = Instant::now();
+        for _ in 0..iters {
+            rig.sink
+                .flush()
+                .await
+                .map_err(|e| Box::new(e) as TestError)?;
+        }
+        eprintln!("BENCH flush alone avg: {:?}", t6.elapsed() / iters);
         Ok(())
     })
 }

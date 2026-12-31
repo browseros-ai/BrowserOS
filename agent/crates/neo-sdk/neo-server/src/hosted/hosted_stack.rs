@@ -291,6 +291,7 @@ impl HostedStack {
             .await
             .map_err(|error| HostedError(format!("connecting to BrowserOS: {error}")))?;
         }
+        service.warm_realms();
         Ok(Arc::new(Self {
             dispatcher,
             service,

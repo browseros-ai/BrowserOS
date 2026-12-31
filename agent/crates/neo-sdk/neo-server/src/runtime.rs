@@ -30,6 +30,7 @@
 mod bridge;
 mod fit_result;
 mod install_web_globals;
+mod realm_pool;
 mod run_init;
 mod run_logs;
 mod run_script;
@@ -42,8 +43,11 @@ use bridge::Bridge;
 pub(crate) use bridge::Bridge;
 #[cfg(feature = "test-support")]
 pub(crate) use bridge::{Envelope, envelope};
+pub(crate) use realm_pool::RealmPool;
 #[cfg(feature = "hosted-run")]
 pub use run_init::HostArgs;
 pub(crate) use run_init::RunInit;
 pub(crate) use run_logs::{LogLevel, LogLine, RunLogs};
-pub(crate) use run_script::{Script, ScriptEnd, ScriptOutcome, run_script};
+#[cfg(test)]
+pub(crate) use run_script::run_script;
+pub(crate) use run_script::{Script, ScriptEnd, ScriptOutcome, run_script_with_pool};
