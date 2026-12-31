@@ -16,10 +16,9 @@
 //! a node's block is the deeper-indented lines after its own, and a line has a ref when it says
 //! `[ref=`, page text included.
 
-use crate::aria_node::{AriaChild, AriaNode};
 use crate::cap::{MaxTokens, Offer, Printed, Section, cap, join, partial_head};
 use crate::neo::{is_kept_role, is_section_role, on_top_head, section_label, unmarked_head};
-use crate::playwright::{IframeText, TreeLine, tree_lines, yaml_lines};
+use crate::playwright::{IframeText, TreeLine, yaml_lines_with_inert};
 use crate::snapshot::Snapshot;
 
 #[cfg(test)]
@@ -35,12 +34,7 @@ mod tests;
 /// The `# inert:` count is the number of lines the inert roots print on their own, each at the
 /// top level; the same lines print, indented, in the tree below it.
 pub(crate) fn full_text(snapshot: &Snapshot, max_tokens: MaxTokens) -> String {
-    let roots = inert_roots(&snapshot.tree);
-    let count = if roots.is_empty() {
-        0
-    } else {
-        tree_lines(roots, IframeText::Dropped).len()
-    };
+    let (lines, count) = yaml_lines_with_inert(snapshot, IframeText::Dropped);
     let inert_head = (count > 0).then(|| {
         format!(
             "# inert: {count} lines of this page cannot be clicked or typed into now. \
@@ -51,7 +45,7 @@ pub(crate) fn full_text(snapshot: &Snapshot, max_tokens: MaxTokens) -> String {
     let body = cap(
         &[],
         pinned.as_slice(),
-        &printed(yaml_lines(snapshot, IframeText::Dropped)),
+        &printed(lines),
         max_tokens.units(),
         Offer::Full,
     );
@@ -62,25 +56,6 @@ pub(crate) fn full_text(snapshot: &Snapshot, max_tokens: MaxTokens) -> String {
             .chain(inert_head.as_deref())
             .chain(Some(body.as_str()).filter(|body| !body.is_empty())),
     )
-}
-
-/// `inertRoots`: the nodes marked inert whose ancestors are not, in document order. The search
-/// does not enter an inert node, so the roots are disjoint, and keeps its own stack, so a tree of
-/// any depth is searched.
-fn inert_roots(tree: &[AriaNode]) -> Vec<&AriaNode> {
-    let mut roots = Vec::new();
-    let mut pending: Vec<&AriaNode> = tree.iter().rev().collect();
-    while let Some(node) = pending.pop() {
-        if node.inert == Some(true) {
-            roots.push(node);
-        } else {
-            pending.extend(node.children.iter().rev().filter_map(|child| match child {
-                AriaChild::Node(node) => Some(&**node),
-                AriaChild::Text(_) => None,
-            }));
-        }
-    }
-    roots
 }
 
 /// `printed`: what the cap needs of each line. A node's block is its line and every

@@ -1,3 +1,5 @@
+use std::iter;
+
 use crate::aria_node::{AriaChild, AriaNode};
 use crate::js;
 use crate::neo::shown_text;
@@ -56,6 +58,17 @@ pub(crate) fn yaml_lines(snapshot: &Snapshot, iframe: IframeText) -> Vec<TreeLin
     with_partial_frames(tree_lines(&snapshot.tree, iframe), &snapshot.partial)
 }
 
+/// [`yaml_lines`] together with the number of lines printed for the tree's inert roots (the nodes
+/// marked inert whose ancestors are not), which [`tree_text::tree_lines`]'s walk counts as it goes
+/// instead of walking the tree again.
+pub(crate) fn yaml_lines_with_inert(
+    snapshot: &Snapshot,
+    iframe: IframeText,
+) -> (Vec<TreeLine<'_>>, usize) {
+    let (lines, inert_lines) = tree_lines_counting_inert(&snapshot.tree, iframe);
+    (with_partial_frames(lines, &snapshot.partial), inert_lines)
+}
+
 /// `treeLines`: upstream's lines for `tree`, each element's key line with its node, `iframe`
 /// saying what an iframe's text is.
 ///
@@ -71,36 +84,58 @@ where
     Tree: IntoIterator<Item = &'a AriaNode>,
     Tree::IntoIter: DoubleEndedIterator,
 {
+    tree_lines_counting_inert(tree, iframe).0
+}
+
+/// [`tree_lines`] plus the count of lines printed under the tree's inert roots.
+fn tree_lines_counting_inert<'a, Tree>(tree: Tree, iframe: IframeText) -> (Vec<TreeLine<'a>>, usize)
+where
+    Tree: IntoIterator<Item = &'a AriaNode>,
+    Tree::IntoIter: DoubleEndedIterator,
+{
     let mut lines = Vec::new();
+    let mut inert_lines = 0usize;
     // One node's own text and key, reused for every node.
     let mut own = String::new();
     let mut key_buf = String::new();
-    let mut steps: Vec<(Step<'_>, usize)> = tree
+    let mut steps: Vec<(Step<'_>, usize, bool)> = tree
         .into_iter()
         .rev()
-        .map(|node| (Step::Node(node), 0))
+        .map(|node| (Step::Node(node), 0, false))
         .collect();
-    while let Some((step, depth)) = steps.pop() {
+    while let Some((step, depth, parent_inert)) = steps.pop() {
         own.clear();
-        let node = match step {
+        let (node, under_inert) = match step {
             Step::Text(text) => {
                 text_line(text, &mut own);
                 lines.push(TreeLine {
                     text: line_headed(depth, &own, ""),
                     node: None,
                 });
+                if parent_inert {
+                    inert_lines += 1;
+                }
                 continue;
             }
             // A text node prints as its text alone, and its line is no element's.
             Step::Node(node) if node.role == "text" => {
+                let under_inert = parent_inert || node.inert == Some(true);
                 text_line(node.text.as_deref().unwrap_or_default(), &mut own);
                 lines.push(TreeLine {
                     text: line_headed(depth, &own, ""),
                     node: None,
                 });
+                if under_inert {
+                    inert_lines += 1;
+                } else {
+                    scan_skipped_children(node, iframe, &mut inert_lines);
+                }
                 continue;
             }
-            Step::Node(node) => node,
+            Step::Node(node) => {
+                let under_inert = parent_inert || node.inert == Some(true);
+                (node, under_inert)
+            }
         };
         let text = match iframe {
             IframeText::Fallback => node.text.as_deref(),
@@ -127,24 +162,63 @@ where
             text: line_headed(depth, key, colon),
             node: Some(node),
         });
+        if under_inert {
+            inert_lines += 1;
+        }
         for line in own_lines {
             lines.push(TreeLine {
                 text: line_headed(depth, line, ""),
                 node: None,
             });
+            if under_inert {
+                inert_lines += 1;
+            }
         }
-        // Upstream prints no child of a node with a text.
+        // Upstream prints no child of a node with a text; those children are not walked for the
+        // lines, but an inert root among them still prints its own lines at the top level when
+        // `mode: 'full'` counts the lines of the inert roots.
         if text.is_none() {
             steps.extend(node.children.iter().rev().map(|child| {
                 let step = match child {
                     AriaChild::Text(text) => Step::Text(text),
                     AriaChild::Node(node) => Step::Node(node),
                 };
-                (step, depth + 1)
+                (step, depth + 1, under_inert)
+            }));
+        } else if !under_inert {
+            scan_skipped_children(node, iframe, &mut inert_lines);
+        }
+    }
+    (lines, inert_lines)
+}
+
+/// Counts the lines of the inert roots among a node's children, whose subtrees the line walk
+/// skips because it prints no child of a node with text (or of a `text` node).
+fn scan_skipped_children(node: &AriaNode, iframe: IframeText, inert_lines: &mut usize) {
+    for child in &node.children {
+        if let AriaChild::Node(child) = child {
+            collect_inert_roots(child, &mut |root| {
+                let (lines, _) = tree_lines_counting_inert(iter::once(root), iframe);
+                *inert_lines += lines.len();
+            });
+        }
+    }
+}
+
+/// Calls `found` for each node marked inert whose ancestors are not, without entering an inert
+/// node, as `inertRoots` does.
+fn collect_inert_roots<'a>(node: &'a AriaNode, found: &mut impl FnMut(&'a AriaNode)) {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.inert == Some(true) {
+            found(node);
+        } else {
+            pending.extend(node.children.iter().rev().filter_map(|child| match child {
+                AriaChild::Node(node) => Some(&**node),
+                AriaChild::Text(_) => None,
             }));
         }
     }
-    lines
 }
 
 /// One line at `depth`: two spaces per level, then `text` and `tail`, in one allocation.

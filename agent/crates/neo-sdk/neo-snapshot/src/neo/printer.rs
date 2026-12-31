@@ -39,6 +39,10 @@ pub(super) struct Mode {
     pub(super) measure: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the printer's walk flags are independent one-bit states; enums would not make them clearer"
+)]
 pub(super) struct Printer<'a> {
     lines: Vec<Line>,
     /// The walk's pending steps; the next one is last.
@@ -57,6 +61,20 @@ pub(super) struct Printer<'a> {
     /// Measuring the text form's joined length only: element and comment lines keep their units
     /// and not their text, so the page's text can be measured without printing it.
     measure: bool,
+    /// Whether a text line was ever pushed, so a printer without one has no separator-only lines
+    /// to drop when it is done.
+    has_text: bool,
+    /// Measuring: the current text line's joined pieces while it is still the last line, reused
+    /// for every text line instead of keeping its string on the line.
+    measure_text: String,
+    /// Measuring: whether `measure_text` belongs to the last line.
+    measure_text_active: bool,
+    /// Measuring: how many kept blocks' content is being walked, where a kept block's sole text
+    /// line is needed again for its leaf form.
+    in_kept: usize,
+    /// Measuring: the next element line opens a block that may be dropped again, so the text line
+    /// before it keeps its body in case it is restored and joined by a later piece.
+    preserve_text: bool,
     /// The serial the next line gets.
     next_serial: usize,
 }
@@ -108,6 +126,8 @@ struct Line {
     body_units: usize,
     kind: LineKind,
     has_ref: bool,
+    /// A text line that holds only separators, judged when it is finalized in measuring mode.
+    separators: bool,
     section: Option<Section>,
     kept_end: Option<usize>,
     /// Which line this is: no two lines of one printer share one, as no two JavaScript objects
@@ -198,6 +218,11 @@ impl<'a> Printer<'a> {
             scratch: String::new(),
             key_buf: String::new(),
             measure: mode.measure,
+            has_text: false,
+            measure_text: String::new(),
+            measure_text_active: false,
+            in_kept: 0,
+            preserve_text: false,
             next_serial: 0,
         }
     }
@@ -232,7 +257,10 @@ impl<'a> Printer<'a> {
                     header,
                     level,
                     hidden,
-                } => self.close_kept(node, header, level, hidden),
+                } => {
+                    self.in_kept = self.in_kept.saturating_sub(1);
+                    self.close_kept(node, header, level, hidden);
+                }
                 Step::Section { node, header } => self.close_section(node, header),
             }
         }
@@ -261,13 +289,14 @@ impl<'a> Printer<'a> {
                 omissions
                     .segments
                     .into_iter()
-                    .flat_map(|segment| printed(segment.lines))
+                    .flat_map(|segment| printed(segment.lines, segment.has_text))
                     .collect(),
                 omissions.skipped,
             ),
         };
+        let has_text = self.has_text;
         Walked {
-            lines: printed(self.lines),
+            lines: printed(self.lines, has_text),
             omitted,
             skipped,
         }
@@ -275,22 +304,58 @@ impl<'a> Printer<'a> {
 
     /// The UTF-16 units the lines would join to, without materialising them: what the length rule
     /// needs of the text form? Only a page whose text is left out asks, and it never prints them.
-    pub(super) fn joined_units(&self) -> usize {
+    pub(super) fn joined_units(&mut self) -> usize {
+        self.finalize_text(false);
         let mut units = 0usize;
         let mut kept = 0usize;
         for line in &self.lines {
             if separators_only(line) {
                 continue;
             }
-            let body = match line.kind {
-                LineKind::Text => text_line_units(&line.body),
-                LineKind::Element | LineKind::Comment if self.measure => line.body_units,
+            let units_of_line = match line.kind {
+                LineKind::Text if self.measure && line.body.is_empty() => {
+                    line.level.saturating_mul(2) + line.body_units
+                }
+                LineKind::Text => line.level.saturating_mul(2) + text_line_units(&line.body),
+                LineKind::Element | LineKind::Comment if self.measure => {
+                    line.level.saturating_mul(2) + line.body_units
+                }
+                // Element and comment lines carry their indentation in their body.
                 LineKind::Element | LineKind::Comment => js::units(&line.body),
             };
-            units += line.level.saturating_mul(2) + body;
+            units += units_of_line;
             kept += 1;
         }
         units + kept.saturating_sub(1)
+    }
+
+    /// Ends the current measuring text line: keeps its units (and, when `preserve` and a block
+    /// that may be dropped follows, its raw body in case it is restored), then clears the buffer.
+    fn finalize_text(&mut self, preserve: bool) {
+        if !self.measure || !self.measure_text_active {
+            return;
+        }
+        self.measure_text_active = false;
+        let separators = is_separator_text(&self.measure_text);
+        let units = if separators {
+            0
+        } else {
+            text_line_units(&self.measure_text)
+        };
+        let body = if preserve {
+            mem::take(&mut self.measure_text)
+        } else {
+            self.measure_text.clear();
+            String::new()
+        };
+        if let Some(line) = self.lines.last_mut() {
+            line.separators = separators;
+            if preserve {
+                line.body = body;
+            } else {
+                line.body_units = units;
+            }
+        }
     }
 
     /// One child of the node being walked, by the first rule that matches it. `hidden` is what its
@@ -417,6 +482,41 @@ impl<'a> Printer<'a> {
             return;
         }
         let joins = self.lines.len() > self.text_boundary;
+        if self.measure && self.in_kept == 0 {
+            // Outside a kept block the line's raw text is only needed while the line can still
+            // grow (or be restored after a dropped block); joined pieces go into one reused
+            // buffer and the line keeps just their measured length.
+            if joins
+                && let Some(last) = self.lines.last()
+                && last.kind == LineKind::Text
+                && last.level == level
+            {
+                if self.measure_text_active {
+                    self.measure_text.push(' ');
+                    self.measure_text.push_str(raw);
+                    return;
+                }
+                if !last.body.is_empty() {
+                    // A finalized line kept its body because a block opened after it; the block
+                    // was dropped, so the line is joined again: take its body as the buffer.
+                    if let Some(last) = self.lines.last_mut() {
+                        self.measure_text = mem::take(&mut last.body);
+                        last.body_units = 0;
+                        last.separators = false;
+                    }
+                    self.measure_text_active = true;
+                    self.measure_text.push(' ');
+                    self.measure_text.push_str(raw);
+                    return;
+                }
+            }
+            self.finalize_text(false);
+            self.measure_text.clear();
+            self.measure_text.push_str(raw);
+            self.measure_text_active = true;
+            self.push_parts(level, String::new(), 0, LineKind::Text, false);
+            return;
+        }
         if let Some(last) = self.lines.last_mut()
             && joins
             && last.kind == LineKind::Text
@@ -425,6 +525,9 @@ impl<'a> Printer<'a> {
             last.body.push(' ');
             last.body.push_str(raw);
             return;
+        }
+        if self.measure {
+            self.finalize_text(false);
         }
         self.push(level, raw.to_owned(), LineKind::Text, false);
     }
@@ -438,6 +541,9 @@ impl<'a> Printer<'a> {
             text: None,
             hidden,
         };
+        if self.measure {
+            self.preserve_text = true;
+        }
         let header = self.header(node_line(node, keep), level);
         self.steps.push(Step::Kept {
             node,
@@ -445,6 +551,7 @@ impl<'a> Printer<'a> {
             level,
             hidden,
         });
+        self.in_kept += 1;
         // Its text is what tells the agent what its buttons do, so it prints whatever the form.
         self.content(node, level + 1, true, hidden.under(node));
     }
@@ -483,6 +590,9 @@ impl<'a> Printer<'a> {
             text: None,
             hidden,
         };
+        if self.measure {
+            self.preserve_text = true;
+        }
         let header = self.header(node_line(node, keep), level);
         if node.role == "iframe"
             && let Some(iframe) = node.r#ref.as_deref()
@@ -619,7 +729,7 @@ impl<'a> Printer<'a> {
     /// Upstream's lines for one childless node, at `level`.
     fn element(&mut self, line: NodeAlone<'_>, level: usize) {
         self.scratch.clear();
-        self.scratch.reserve(96);
+        self.scratch.reserve(level * 2 + 96);
         node_text_in(&line, &mut self.scratch, &mut self.key_buf);
         if self.scratch.contains('\n') {
             if self.measure {
@@ -662,7 +772,7 @@ impl<'a> Printer<'a> {
             ..line
         };
         self.scratch.clear();
-        self.scratch.reserve(96);
+        self.scratch.reserve(level * 2 + 96);
         node_text_in(&key, &mut self.scratch, &mut self.key_buf);
         if self.measure {
             let units = js::units(&self.scratch);
@@ -683,7 +793,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn push(&mut self, level: usize, body: String, kind: LineKind, has_ref: bool) {
+    fn push(&mut self, level: usize, mut body: String, kind: LineKind, has_ref: bool) {
         let body_units = if self.measure && !matches!(kind, LineKind::Text) {
             js::units(&body)
         } else {
@@ -692,6 +802,11 @@ impl<'a> Printer<'a> {
         let body = if self.measure && !matches!(kind, LineKind::Text) {
             String::new()
         } else {
+            // An element or comment line's body is final once pushed: indentation is added here so
+            // printing it later moves the string instead of building a copy.
+            if !self.measure && !matches!(kind, LineKind::Text) {
+                indent_body(&mut body, level);
+            }
             body
         };
         self.push_parts(level, body, body_units, kind, has_ref);
@@ -709,6 +824,13 @@ impl<'a> Printer<'a> {
         kind: LineKind,
         has_ref: bool,
     ) {
+        if kind != LineKind::Text {
+            let preserve = mem::take(&mut self.preserve_text);
+            self.finalize_text(preserve);
+        }
+        if kind == LineKind::Text {
+            self.has_text = true;
+        }
         self.lines.push(Line {
             level,
             body,
@@ -718,6 +840,7 @@ impl<'a> Printer<'a> {
             section: None,
             kept_end: None,
             serial: self.next_serial,
+            separators: false,
         });
         self.next_serial += 1;
     }
@@ -728,6 +851,7 @@ impl<'a> Printer<'a> {
     /// `keep_empty` or a comment hangs under it; otherwise it goes, so the text before and after
     /// it can join as if it was never there. Says whether it stayed.
     fn close(&mut self, header: usize, keep_empty: bool) -> bool {
+        self.finalize_text(false);
         let inside = self.lines.get(header + 1..).unwrap_or_default();
         if inside
             .iter()
@@ -755,7 +879,20 @@ impl<'a> Printer<'a> {
 /// reason to drop it while its line can still grow. Block ends are indices into these lines, so
 /// each moves back by the lines dropped before it. Then each line is indented, and a text line
 /// printed as upstream prints a text node.
-fn printed(lines: Vec<Line>) -> Vec<Printed> {
+fn printed(lines: Vec<Line>, has_text: bool) -> Vec<Printed> {
+    if !has_text {
+        // No text line exists, so no line can be dropped as separators only and every end index
+        // stays where it was; element and comment bodies already carry their indentation.
+        return lines
+            .into_iter()
+            .map(|line| Printed {
+                text: line.body,
+                has_ref: line.has_ref,
+                section: line.section,
+                kept_end: line.kept_end,
+            })
+            .collect();
+    }
     let mut moved = Vec::with_capacity(lines.len() + 1);
     let mut kept: Vec<Line> = Vec::with_capacity(lines.len());
     for line in lines {
@@ -778,15 +915,17 @@ fn printed(lines: Vec<Line>) -> Vec<Printed> {
     kept.into_iter()
         .zip(ends)
         .map(|(line, (section_end, kept_end))| {
-            let extra = if line.kind == LineKind::Text { 12 } else { 0 };
-            let mut text = String::with_capacity(line.level * 2 + line.body.len() + extra);
-            for _ in 0..line.level {
-                text.push_str("  ");
-            }
-            match line.kind {
-                LineKind::Text => text_line(&line.body, &mut text),
-                LineKind::Element | LineKind::Comment => text.push_str(&line.body),
-            }
+            let text = match line.kind {
+                LineKind::Text => {
+                    let mut text = String::with_capacity(line.level * 2 + line.body.len() + 12);
+                    for _ in 0..line.level {
+                        text.push_str("  ");
+                    }
+                    text_line(&line.body, &mut text);
+                    text
+                }
+                LineKind::Element | LineKind::Comment => line.body,
+            };
             Printed {
                 text,
                 has_ref: line.has_ref,
@@ -800,6 +939,17 @@ fn printed(lines: Vec<Line>) -> Vec<Printed> {
         .collect()
 }
 
+/// Prepends `level` indents of two spaces to a line body in place.
+fn indent_body(body: &mut String, level: usize) {
+    const SPACES: &str = "                                                                ";
+    let mut remaining = level.saturating_mul(2);
+    while remaining > 0 {
+        let count = remaining.min(SPACES.len());
+        body.insert_str(0, SPACES.get(..count).unwrap_or(SPACES));
+        remaining -= count;
+    }
+}
+
 /// `separatorsOnly`: a text line whose joined text holds only these says nothing. Hacker News
 /// printed `- text: "|"` between its links, 12% of its front page. Currency signs, `%`, `@`, `#`,
 /// `*`, `+`, `=`, `?`, `!` and `&` are not here: beside a field they mean something.
@@ -808,38 +958,43 @@ fn printed(lines: Vec<Line>) -> Vec<Printed> {
 /// class is one UTF-16 unit, so testing characters is testing the units JavaScript tests.
 fn separators_only(line: &Line) -> bool {
     line.kind == LineKind::Text
-        && line.body.chars().all(|character| {
-            js::is_space(character)
-                || matches!(
-                    character,
-                    '|' | '\u{b7}'
-                        | '\u{2022}'
-                        | '\u{2027}'
-                        | '\u{2219}'
-                        | '/'
-                        | '\\'
-                        | '-'
-                        | '\u{2013}'
-                        | '\u{2014}'
-                        | '\u{2010}'
-                        | '\u{203a}'
-                        | '\u{bb}'
-                        | '\u{ab}'
-                        | '\u{2039}'
-                        | '>'
-                        | '<'
-                        | ':'
-                        | ';'
-                        | ','
-                        | '.'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                )
-        })
+        && (line.separators || (!line.body.is_empty() && is_separator_text(&line.body)))
+}
+
+/// Whether a text line's joined text holds only separator characters.
+fn is_separator_text(text: &str) -> bool {
+    text.chars().all(|character| {
+        js::is_space(character)
+            || matches!(
+                character,
+                '|' | '\u{b7}'
+                    | '\u{2022}'
+                    | '\u{2027}'
+                    | '\u{2219}'
+                    | '/'
+                    | '\\'
+                    | '-'
+                    | '\u{2013}'
+                    | '\u{2014}'
+                    | '\u{2010}'
+                    | '\u{203a}'
+                    | '\u{bb}'
+                    | '\u{ab}'
+                    | '\u{2039}'
+                    | '>'
+                    | '<'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '.'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+            )
+    })
 }
 
 /// One option of a native select, and what its line inherits of an `aria-hidden` node above it.

@@ -17,6 +17,34 @@ pub(crate) enum YamlEscape {
 impl YamlEscape {
     /// How many UTF-16 units [`Self::write`] would append for `text`, without writing it.
     pub(crate) fn written_units(self, text: &str) -> usize {
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            if !needs_quotes_ascii(text) {
+                return bytes.len();
+            }
+            return match self {
+                Self::Key => {
+                    let mut apostrophes = 0usize;
+                    for &byte in bytes {
+                        if byte == b'\'' {
+                            apostrophes += 1;
+                        }
+                    }
+                    2 + bytes.len() + apostrophes
+                }
+                Self::Value => {
+                    let mut units = 2;
+                    for &byte in bytes {
+                        units += match byte {
+                            b'\\' | b'"' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+                            0x00..=0x1f | 0x7f => 4,
+                            _ => 1,
+                        };
+                    }
+                    units
+                }
+            };
+        }
         if !needs_quotes(text) {
             return js::units(text);
         }
@@ -101,6 +129,9 @@ const YAML_WORDS: [&str; 9] = ["y", "n", "yes", "no", "true", "false", "on", "of
 /// tests are regular expressions; each is written here as explicit character tests with the
 /// expression beside it. `\s` is JavaScript's whitespace set, never Rust's.
 fn needs_quotes(text: &str) -> bool {
+    if text.is_ascii() {
+        return needs_quotes_ascii(text);
+    }
     let (Some(first), Some(last)) = (text.chars().next(), text.chars().next_back()) else {
         // `str.length === 0`
         return true;
@@ -115,31 +146,62 @@ fn needs_quotes(text: &str) -> bool {
         )
         // `/[\n:]$/`, the end-of-string half of `/[\n:](\s|$)/`
         || matches!(last, '\n' | ':')
-        || has_quoted_character_or_pair(text)
+        || has_quoted_character_or_pair_unicode(text)
         // `!isNaN(Number(str))`
         || js::is_number(text)
         || is_yaml_word(text)
 }
 
-/// The tests of `yamlStringNeedsQuotes` that look anywhere in the string, in one pass.
-fn has_quoted_character_or_pair(text: &str) -> bool {
-    if text.is_ascii() {
-        let is_space = |byte: u8| matches!(byte, b'\t'..=b'\r' | b' ');
-        let mut previous: Option<u8> = None;
-        for &byte in text.as_bytes() {
-            // The ASCII members of the classes: a control is anything below 0x20 except the
-            // tab, or DEL.
-            let control = (byte < 0x20 && byte != b'\t') || byte == 0x7f;
-            let flow = matches!(byte, b'{' | b'}' | b'`');
-            let mapping = matches!(previous, Some(b'\n' | b':')) && is_space(byte);
-            let comment = previous.is_some_and(is_space) && byte == b'#';
-            if control || flow || mapping || comment {
-                return true;
-            }
-            previous = Some(byte);
+/// [`needs_quotes`] for ASCII text, where every character is one byte and one UTF-16 unit.
+fn needs_quotes_ascii(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return true;
+    };
+    is_space_byte(first)
+        || is_space_byte(last)
+        || matches!(
+            first,
+            b'-' | b'&' | b'*' | b']' | b',' | b'?' | b'!' | b'>' | b'|' | b'@' | b'"' | b'\''
+                | b'#' | b'%' | b'['
+        )
+        || matches!(last, b'\n' | b':')
+        || has_quoted_ascii(bytes)
+        // No numeric literal or YAML word starts any other way, and every YAML word is at most
+        // five bytes, so these test only the text that could match.
+        || (matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.' | b'I') && js::is_number(text))
+        || (bytes.len() <= 5 && is_yaml_word(text))
+}
+
+/// JavaScript's whitespace among ASCII bytes: tab, line feed, vertical tab, form feed, carriage
+/// return and space.
+fn is_space_byte(byte: u8) -> bool {
+    byte == b' ' || byte.wrapping_sub(b'\t') <= 4
+}
+
+/// The ASCII tests of `yamlStringNeedsQuotes` that look anywhere in the string, in one pass.
+fn has_quoted_ascii(bytes: &[u8]) -> bool {
+    // No byte is a stand-in for "no previous byte": 0 is neither a space nor a newline/colon.
+    let mut previous = 0_u8;
+    for &byte in bytes {
+        // The ASCII members of the classes: a control is anything below 0x20 except the tab, or
+        // DEL, and the flow characters are braces and backtick.
+        if (byte < 0x20 && byte != b'\t') || byte == 0x7f || matches!(byte, b'{' | b'}' | b'`') {
+            return true;
         }
-        return false;
+        if (previous == b'\n' || previous == b':') && is_space_byte(byte) {
+            return true;
+        }
+        if byte == b'#' && is_space_byte(previous) {
+            return true;
+        }
+        previous = byte;
     }
+    false
+}
+
+/// The tests of `yamlStringNeedsQuotes` that look anywhere in non-ASCII text, in one pass.
+fn has_quoted_character_or_pair_unicode(text: &str) -> bool {
     let mut previous: Option<char> = None;
     for character in text.chars() {
         // `/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/` and `/[\n\r]/`: together, every control
