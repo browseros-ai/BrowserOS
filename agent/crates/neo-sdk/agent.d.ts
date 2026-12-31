@@ -216,6 +216,66 @@ declare global {
     snapshotError?: string
   }
 
+  /** One branch handed to a `neo.parallel()` function. */
+  interface NeoParallelBranch {
+    index: number
+    /** The branch's own tab: a new tab in its isolated task, or the shared page. */
+    page: Page
+    /** The branch's isolated task when `isolate` is on, else `null`. */
+    task: Task | null
+    /** The branch's `neo` view; when isolated, `open()` and `findPage()` stay in its task. */
+    neo: Neo
+    /** The branch's `context` view; when isolated, `newPage()` and `pages()` stay in its task. */
+    context: pw.BrowserContext
+  }
+
+  /** A branch of `neo.parallel()`: an async function called with its branch object, or a
+   * string compiled as an async function body with `neo`, `page`, `context`, `task` and
+   * `branch` in scope. */
+  type NeoParallelScript =
+    | ((branch: NeoParallelBranch) => unknown | Promise<unknown>)
+    | string
+
+  interface NeoParallelOptions {
+    /** Most branches running at once. Default `min(4, scripts.length)`. */
+    concurrency?: number
+    /** Give each branch its own task (`neo.createTask`) and new tab (`task.newPage`).
+     * Default `true`, or `false` when `page` is given. */
+    isolate?: boolean
+    /** Shared page for every branch (implies `isolate: false`). Default the built-in `page`. */
+    page?: Page
+  }
+
+  interface NeoParallelSuccess {
+    index: number
+    ok: true
+    value: unknown
+    taskId: string | null
+    tabId: number | null
+  }
+
+  interface NeoParallelFailure {
+    index: number
+    ok: false
+    error: string
+    code?: string
+    owner?: 'neo' | 'script' | 'website' | 'host'
+    delivery?: 'not_sent' | 'done' | 'unknown'
+    retryable?: boolean
+    operationId?: string
+    taskId: string | null
+    tabId: number | null
+  }
+
+  type NeoParallelResultEntry = NeoParallelSuccess | NeoParallelFailure
+
+  interface NeoParallelResult {
+    ok: boolean
+    total: number
+    failed: number
+    results: NeoParallelResultEntry[]
+  }
+
   interface Neo {
     /** Send one CDP request. Works only when the host launch file sets flags.script_cdp to true.
      * With page, use its tab session. Bypasses Neo's page model; prefer Playwright when possible. */
@@ -297,6 +357,21 @@ declare global {
       title: string
       snapshot: string | null
     }>
+    /** Run several script branches concurrently with bounded `concurrency` (default
+     * `min(4, scripts.length)`) and return their results in input order. A branch is an async
+     * function called with a `NeoParallelBranch`, or a string compiled as an async function
+     * body with `neo`, `page`, `context`, `task`, `branch` in scope. Every branch settles:
+     * a throwing branch becomes `{ ok: false, error, code?, … }` in its slot instead of
+     * rejecting the call (a `stopped` error still stops the script). With default
+     * `isolate: true`, each branch gets its own task and tab; branch `context.newPage()` and
+     * branch `neo.open()`/`findPage()` stay inside that task. Pass `isolate: false` (or
+     * `page`) to share the run's page or the given page instead. Tasks and tabs stay open
+     * afterwards; result entries carry their `taskId`/`tabId` so you can close them with
+     * `(await neo.task(taskId)).close()` or reuse them. */
+    parallel(
+      scripts: NeoParallelScript[],
+      options?: NeoParallelOptions,
+    ): Promise<NeoParallelResult>
     /** One call: run a short sequence of locator actions, then snapshot. Every action is
      * validated before the first one runs; an action failure returns `ok: false` with
      * `failedAt`/`error` and stops by default (`stopOnError: false` continues). */

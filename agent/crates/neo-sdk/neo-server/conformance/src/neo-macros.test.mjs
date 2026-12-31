@@ -12,6 +12,10 @@ const prelude = readFileSync(
   'utf8',
 )
 
+let invokeHandler = async () => {
+  throw new Error('native invoke is not expected in macro unit tests')
+}
+
 const factory = (() => {
   let registered = null
   const previousNeo = globalThis.__neo
@@ -28,9 +32,7 @@ const factory = (() => {
       return error
     },
     onReply() {},
-    invoke: async () => {
-      throw new Error('native invoke is not expected in macro unit tests')
-    },
+    invoke: (...args) => invokeHandler(...args),
     callSite: () => '(macro test)',
   }
   globalThis.__neo_sleep = async () => {}
@@ -41,12 +43,16 @@ const factory = (() => {
   return registered
 })()
 
-function createNeo({ page, pages, newPage } = {}) {
+function createNeo({ page, pages, newPage, invoke } = {}) {
+  invokeHandler = invoke ?? (async () => {
+    throw new Error('native invoke is not expected in macro unit tests')
+  })
   const openedPages = []
   const context = {
     _knownPages: () => pages ?? (page ? [page] : []),
     pages: () => pages ?? (page ? [page] : []),
     _settleFrames: async () => {},
+    _pageFromResult: (listed) => listed,
     newPage: async () => {
       const next = newPage ? newPage() : makePage({ url: 'about:blank', title: '' })
       openedPages.push(next)
@@ -221,6 +227,7 @@ describe('neo prelude macros', () => {
       'extractTable',
       'extractLinks',
       'findPage',
+      'parallel',
     ]) {
       expect(typeof neo[name]).toBe('function')
     }
@@ -516,5 +523,237 @@ describe('neo prelude macros', () => {
     expect(() => neo.findPage('')).toThrow()
     expect(() => neo.findPage(/x/, { taskId: 42 })).toThrow()
     expect(neo.findPage('other', { taskId: 'missing-task' })).toBeNull()
+  })
+
+  test('neo.parallel runs branches with bounded concurrency and returns input order', async () => {
+    const page = makePage()
+    const { neo } = createNeo({ page })
+    const gates = Array.from({ length: 4 }, () => {
+      let resolve
+      const promise = new Promise((done) => {
+        resolve = done
+      })
+      return { promise, resolve }
+    })
+    const started = []
+    let active = 0
+    let maxActive = 0
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+    const scripts = gates.map((gate, i) => async (branch) => {
+      expect(branch.index).toBe(i)
+      expect(branch.page).toBe(page)
+      expect(branch.task).toBeNull()
+      expect(branch.neo).toBe(neo)
+      started.push(i)
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await gate.promise
+      active -= 1
+      return `value-${i}`
+    })
+    const pending = neo.parallel(scripts, { concurrency: 2, page })
+    expect(started).toEqual([0, 1])
+    gates[1].resolve()
+    await flush()
+    expect(started).toEqual([0, 1, 2])
+    expect(maxActive).toBe(2)
+    gates[0].resolve()
+    gates[2].resolve()
+    await flush()
+    expect(started).toEqual([0, 1, 2, 3])
+    gates[3].resolve()
+    const out = await pending
+    expect(out).toEqual({
+      ok: true,
+      total: 4,
+      failed: 0,
+      results: [0, 1, 2, 3].map((index) => ({
+        index,
+        ok: true,
+        value: `value-${index}`,
+        taskId: 'task-1',
+        tabId: 11,
+      })),
+    })
+  })
+
+  test('neo.parallel shares the default page with isolate false and creates no tasks', async () => {
+    const page = makePage()
+    const { neo } = createNeo({ page })
+    const out = await neo.parallel(
+      ['return page.tabId', async (branch) => branch.page === page],
+      { isolate: false },
+    )
+    expect(out.ok).toBe(true)
+    expect(out.results.map((entry) => entry.value)).toEqual([11, true])
+    expect(page.log).toEqual([])
+  })
+
+  test('neo.parallel isolates a task and tab per branch by default', async () => {
+    const tasks = []
+    const opened = []
+    const pages = []
+    let nextTab = 40
+    const invoke = async (name, input) => {
+      if (name === 'neo.createTask') {
+        const id = `task-p${tasks.length + 1}`
+        tasks.push(id)
+        return { id, pages: [] }
+      }
+      if (name === 'task.newPage') {
+        const tabId = nextTab++
+        const page = makePage({ tabId, taskId: input.task, url: 'about:blank' })
+        opened.push({ tabId, taskId: input.task })
+        pages.push(page)
+        return { page, url: 'about:blank' }
+      }
+      throw new Error(`unexpected invoke ${name}`)
+    }
+    const { neo } = createNeo({ pages, invoke })
+    const out = await neo.parallel([
+      async (branch) => {
+        const extra = await branch.context.newPage()
+        return {
+          task: branch.task.id,
+          tab: branch.page.tabId,
+          pageTask: branch.page.taskId,
+          extraTask: extra.taskId,
+          contextPages: branch.context.pages().map((page) => page.tabId),
+        }
+      },
+      'return { task: task.id, tab: page.tabId, own: neo.findPage("example")?.tabId ?? null, contextPages: context.pages().map((page) => page.tabId) }',
+    ])
+    expect(out.ok).toBe(true)
+    expect(opened).toEqual([
+      { tabId: 40, taskId: 'task-p1' },
+      { tabId: 41, taskId: 'task-p2' },
+      { tabId: 42, taskId: 'task-p1' },
+    ])
+    expect(out.results[0]).toEqual({
+      index: 0,
+      ok: true,
+      value: {
+        task: 'task-p1',
+        tab: 40,
+        pageTask: 'task-p1',
+        extraTask: 'task-p1',
+        contextPages: [40, 42],
+      },
+      taskId: 'task-p1',
+      tabId: 40,
+    })
+    expect(out.results[1]).toEqual({
+      index: 1,
+      ok: true,
+      value: { task: 'task-p2', tab: 41, own: 41, contextPages: [41] },
+      taskId: 'task-p2',
+      tabId: 41,
+    })
+  })
+
+  test('neo.parallel records every branch failure and keeps successful values', async () => {
+    const page = makePage()
+    const { neo } = createNeo({ page })
+    const failure = Object.assign(new Error('boom'), {
+      code: 'page_closed',
+      owner: 'website',
+      delivery: 'done',
+      retryable: false,
+      operationId: 'op-9',
+    })
+    const out = await neo.parallel(
+      [
+        async () => 'first',
+        async () => {
+          throw failure
+        },
+        'return page.tabId',
+      ],
+      { isolate: false, concurrency: 2 },
+    )
+    expect(out.ok).toBe(false)
+    expect(out.total).toBe(3)
+    expect(out.failed).toBe(1)
+    expect(out.results[0]).toEqual({
+      index: 0,
+      ok: true,
+      value: 'first',
+      taskId: 'task-1',
+      tabId: 11,
+    })
+    expect(out.results[1]).toEqual({
+      index: 1,
+      ok: false,
+      error: 'boom',
+      code: 'page_closed',
+      owner: 'website',
+      delivery: 'done',
+      retryable: false,
+      operationId: 'op-9',
+      taskId: 'task-1',
+      tabId: 11,
+    })
+    expect(out.results[2]).toEqual({
+      index: 2,
+      ok: true,
+      value: 11,
+      taskId: 'task-1',
+      tabId: 11,
+    })
+  })
+
+  test('neo.parallel rethrows a stopped branch and refuses bad input before side effects', async () => {
+    const page = makePage()
+    let invokes = 0
+    const { neo } = createNeo({
+      page,
+      invoke: async () => {
+        invokes += 1
+        throw new Error('unexpected invoke')
+      },
+    })
+    const stopped = Object.assign(new Error('stopped'), {
+      name: 'NeoError',
+      code: 'stopped',
+    })
+    await expect(
+      neo.parallel(
+        [
+          async () => {
+            throw stopped
+          },
+          async () => 'later',
+        ],
+        { isolate: false },
+      ),
+    ).rejects.toBe(stopped)
+    const plain = makePage()
+    const shared = createNeo({ page: plain })
+    await expect(shared.neo.parallel([])).rejects.toMatchObject({
+      code: 'invalid_input',
+    })
+    await expect(shared.neo.parallel('not-an-array')).rejects.toMatchObject({
+      code: 'invalid_input',
+    })
+    await expect(
+      shared.neo.parallel([async () => 1, 42]),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(shared.neo.parallel(['   '])).rejects.toMatchObject({
+      code: 'invalid_input',
+    })
+    await expect(
+      shared.neo.parallel(['if (']),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      shared.neo.parallel([async () => 1], { concurrency: 0 }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      shared.neo.parallel([async () => 1], { isolate: 'yes' }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    await expect(
+      shared.neo.parallel([async () => 1], { page: plain, isolate: true }),
+    ).rejects.toMatchObject({ code: 'invalid_input' })
+    expect(invokes).toBe(0)
+    expect(plain.log).toEqual([])
   })
 })
