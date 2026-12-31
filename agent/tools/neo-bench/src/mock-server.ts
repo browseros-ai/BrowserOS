@@ -35,6 +35,8 @@ export interface MockServer {
   url: string
   stop(): Promise<void>
   requests: number
+  /** Peak number of `tools/call` runs in flight at the same time. */
+  maxConcurrent: number
   /** Headers of each POST /mcp request in arrival order (lower-case keys). */
   headers: Record<string, string>[]
   /** Parsed bodies of each POST /mcp request in arrival order. */
@@ -87,6 +89,8 @@ export function startMockServer(options: MockServerOptions = {}): MockServer {
   const model = { ...DEFAULT_LATENCY, ...(options.latency ?? {}) }
   let nextRunId = 1
   let requests = 0
+  let activeCalls = 0
+  let maxConcurrent = 0
   const requestHeaders: Record<string, string>[] = []
   const requestBodies: Record<string, unknown>[] = []
   const toolDescription =
@@ -156,7 +160,13 @@ export function startMockServer(options: MockServerOptions = {}): MockServer {
         if (params.name !== 'run') return fail(-32602, `unknown tool ${String(params.name)}`)
         const args = (params.arguments ?? {}) as { code?: string }
         const code = typeof args.code === 'string' ? args.code : ''
-        await sleep(simulatedMs(code, model))
+        activeCalls += 1
+        maxConcurrent = Math.max(maxConcurrent, activeCalls)
+        try {
+          await sleep(simulatedMs(code, model))
+        } finally {
+          activeCalls -= 1
+        }
         const runId = nextRunId++
         const meta = {
           id: runId,
@@ -194,6 +204,9 @@ export function startMockServer(options: MockServerOptions = {}): MockServer {
     url: `http://127.0.0.1:${server.port}/mcp`,
     get requests() {
       return requests
+    },
+    get maxConcurrent() {
+      return maxConcurrent
     },
     get headers() {
       return requestHeaders

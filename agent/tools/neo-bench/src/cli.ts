@@ -27,6 +27,9 @@ Options:
   --only <a,b>               Scenario ids, groups, or id prefixes to run (default all)
   --no-browser               Skip scenarios that need a real browser page
   --concurrency <n>          Run each scenario in n concurrent client workers (default 1)
+  --parallel                 Run the parallel concurrency sweep instead of the scenario catalogue
+  --levels <a,b>             Parallel concurrency levels (default 1,2,4,8,16; also --concurrency a,b)
+  --par-runs <n>             Fixed scenario iterations per parallel level (default max(runs,16))
   --timeout <ms>             Per-request timeout (default 120000)
   --host-api <url>           Neo host API base for per-operation trace breakdown
   --host-token-file <path>   Bearer token file for --host-api
@@ -44,6 +47,7 @@ Examples:
   bun src/cli.ts --mock --runs 5 --md /tmp/opencode/mock-bench.md
   bun src/cli.ts --url http://127.0.0.1:9200/mcp --no-browser --host-api http://127.0.0.1:9300 --host-token-file /tmp/token
   bun src/cli.ts --url http://127.0.0.1:9200/mcp --runs 15 --json out/bench.json --md out/bench.md
+  bun src/cli.ts --url http://127.0.0.1:9200/mcp --parallel --no-browser --levels 1,2,4,8,16 --par-runs 32 --json out/par.json --md out/par.md
 `
 
 const { values: args } = parseArgs({
@@ -56,6 +60,9 @@ const { values: args } = parseArgs({
     only: { type: 'string' },
     'no-browser': { type: 'boolean', default: false },
     concurrency: { type: 'string' },
+    parallel: { type: 'boolean', default: false },
+    levels: { type: 'string' },
+    'par-runs': { type: 'string' },
     timeout: { type: 'string' },
     'host-api': { type: 'string' },
     'host-token-file': { type: 'string' },
@@ -86,6 +93,48 @@ function numberArg(name: string, fallback: number): number {
     process.exit(2)
   }
   return value
+}
+
+function positiveIntList(raw: string, flag: string): number[] {
+  const values = raw.split(',').map((item) => Number(item.trim()))
+  if (
+    values.length === 0 ||
+    values.some((value) => !Number.isInteger(value) || value < 1)
+  ) {
+    console.error(`neo-bench: --${flag} must be a comma list of positive integers, got ${raw}`)
+    process.exit(2)
+  }
+  return values
+}
+
+function positiveIntArg(name: string, fallback: number): number {
+  const raw = args[name as keyof typeof args] as string | undefined
+  if (raw === undefined) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < 1) {
+    console.error(`neo-bench: --${name} must be a positive integer, got ${raw}`)
+    process.exit(2)
+  }
+  return value
+}
+
+const parallelMode = args.parallel
+const levelsRaw = args.levels
+const concurrencyRaw = args.concurrency
+if (levelsRaw !== undefined && !parallelMode) {
+  console.error('neo-bench: --levels needs --parallel')
+  process.exit(2)
+}
+let parallelLevels: number[] | undefined
+if (parallelMode) {
+  if (levelsRaw !== undefined) {
+    parallelLevels = positiveIntList(levelsRaw, 'levels')
+  } else if (concurrencyRaw !== undefined) {
+    parallelLevels = positiveIntList(concurrencyRaw, 'concurrency')
+  }
+} else if (concurrencyRaw !== undefined && concurrencyRaw.includes(',')) {
+  console.error('neo-bench: a comma list for --concurrency needs --parallel')
+  process.exit(2)
 }
 
 const protocol = args.protocol ?? 'legacy'
@@ -126,14 +175,23 @@ const url =
     : (args.url ?? process.env.NEO_MCP_URL ?? 'http://127.0.0.1:9200/mcp')
 
 const log = args.quiet ? () => {} : (line: string) => console.log(line)
-log(`neo-bench: ${url} (${protocol}, ${args.runs ?? 10} runs, ${args.warmup ?? 3} warmup)`)
+const runs = numberArg('runs', 10)
+const parallelIterations = parallelMode
+  ? positiveIntArg('par-runs', Math.max(runs, 16))
+  : undefined
+const levels = parallelLevels ?? [1, 2, 4, 8, 16]
+log(
+  parallelMode
+    ? `neo-bench: ${url} (${protocol}, parallel levels ${levels.join('/')}, ${parallelIterations} iterations per level)`
+    : `neo-bench: ${url} (${protocol}, ${args.runs ?? 10} runs, ${args.warmup ?? 3} warmup)`,
+)
 
 let report: RunReport
 try {
   report = await runBench({
     url,
     protocol,
-    runs: numberArg('runs', 10),
+    runs,
     warmup: numberArg('warmup', 3),
     cold: args.cold,
     timeoutMs: numberArg('timeout', 120_000),
@@ -141,7 +199,10 @@ try {
     noBrowser: args['no-browser'] || mock,
     vars: {},
     hostApi,
-    concurrency: numberArg('concurrency', 1),
+    concurrency: parallelMode ? 1 : numberArg('concurrency', 1),
+    parallel: parallelMode,
+    parallelLevels: parallelMode ? levels : undefined,
+    parallelIterations,
     keepSamples: args['keep-samples'],
     log,
   })
@@ -155,7 +216,9 @@ const notes = args['no-notes']
   ? undefined
   : mock
     ? 'Synthetic numbers from the local mock server; use a real Neo endpoint or tools/neo-bench-server for measurements.'
-    : 'Browser scenarios use embedded data-URL fixtures (no network). Chain scenarios are the pre-macro agent shape; macro scenarios require the neo.go / neo.open / neo.fillForm / neo.batch / neo.extractTable / neo.extractLinks / neo.findPage helpers in neo_prelude.js.'
+    : parallelMode
+      ? 'Parallel sweep runs a fixed number of scenario iterations at every concurrency level across independent MCP clients; wall time and throughput compare directly across levels. Browser parallel scenarios use embedded data-URL fixtures (no network).'
+      : 'Browser scenarios use embedded data-URL fixtures (no network). Chain scenarios are the pre-macro agent shape; macro scenarios require the neo.go / neo.open / neo.fillForm / neo.batch / neo.extractTable / neo.extractLinks / neo.findPage helpers in neo_prelude.js.'
 const markdown = renderMarkdown(report, {
   label: args.label,
   mock: Boolean(mock),
@@ -184,6 +247,14 @@ else if (!args.quiet) {
     console.log(
       `${result.status.padEnd(7)} ${result.id.padEnd(28)} calls ${result.callsPerIteration}  p50 ${result.latency.p50}  p95 ${result.latency.p95}  ${base}`,
     )
+  }
+  for (const scenario of report.parallel?.scenarios ?? []) {
+    console.log(`${scenario.status.padEnd(7)} ${scenario.id.padEnd(28)} ${scenario.reason ?? ''}`)
+    for (const level of scenario.levels) {
+      console.log(
+        `        N=${String(level.concurrency).padStart(2)}  wall ${level.wallMs} ms  ${level.throughput} ops/s  p50 ${level.latency.p50} ms  p95 ${level.latency.p95} ms  errors ${level.errors}${level.vsSequential ? `  speedup ${level.vsSequential.throughputSpeedup}x  eff ${level.vsSequential.parallelEfficiencyPct}%` : ''}`,
+      )
+    }
   }
 }
 
