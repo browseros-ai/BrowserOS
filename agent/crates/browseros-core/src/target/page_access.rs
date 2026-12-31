@@ -56,7 +56,9 @@ impl PageAccess {
                 self.view.epoch_guard()?,
             )
             .await?;
-        self.fresh().await?;
+        // `get_session_admitted_with_epoch` already refreshed and admitted the returned
+        // incarnation after attachment; a second fresh here spent four CDP calls re-asking
+        // the same tab before the caller's first send (which checks admission itself).
         session.session = session.session.with_admission(Arc::new(PageProtocol {
             access: self.clone(),
             root_session: session.session_id.clone(),
