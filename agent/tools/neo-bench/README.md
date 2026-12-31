@@ -23,6 +23,11 @@ bun src/cli.ts --url http://127.0.0.1:<port>/mcp --no-browser \
 # 3. A running Neo (BrowserOS desktop app or `neo-server` on :9200)
 bun src/cli.ts --url http://127.0.0.1:9200/mcp --runs 20 --warmup 5 \
   --json out/live.json --md out/live.md
+
+# 4. Parallel concurrency sweep (fixed iterations per level, independent MCP clients)
+bun src/cli.ts --url http://127.0.0.1:<port>/mcp --no-browser --parallel \
+  --levels 1,2,4,8,16 --par-runs 24 --json out/parallel.json --md out/parallel.md
+# (--concurrency 1,2,4,8,16 is accepted as the levels list when --parallel is set)
 ```
 
 The benchmark exits non-zero when any measured scenario fails (a skipped scenario does not
@@ -51,7 +56,10 @@ task names and closes them in teardown.
 | `--cold` | off | run setup + teardown inside every iteration (fresh task/tab/context each time) |
 | `--only` | all | comma list of scenario ids, groups or prefixes/substrings |
 | `--no-browser` | off | skip scenarios that need a page |
-| `--concurrency` | `1` | N concurrent clients per scenario; adds wall time and calls/sec to the report |
+| `--concurrency` | `1` | N concurrent clients per scenario; adds wall time and calls/sec to the report. With `--parallel`, accepts a comma list as the levels list. |
+| `--parallel` | off | run the parallel concurrency sweep (`PARALLEL_SCENARIOS`) instead of the scenario catalogue and emit a `parallel` report section |
+| `--levels` | `1,2,4,8,16` | parallel sweep concurrency levels (with `--parallel`) |
+| `--par-runs` | `max(runs,16)` | fixed scenario iterations per parallel level (same total work at every level) |
 | `--timeout` | `120000` | per-request timeout in ms |
 | `--host-api` + `--host-token-file` | off | fetch `GET /v1/runs/{id}?wait=5` for server-side operation breakdown |
 | `--json` / `--md` | stdout | report files (parent dirs created) |
@@ -74,8 +82,17 @@ task names and closes them in teardown.
 - **Trace operation breakdown** (needs `--host-api`) — for the last measured iteration, the
   server's `durationMs` for each run and the duration of every internal SDK operation (`name`,
   count, total/mean/max), from the host API trace record.
+- **Parallel concurrency sweep** (with `--parallel`) — for each parallel scenario and each
+  concurrency level: fixed iteration count, independent MCP clients (workers), wall ms,
+  iterations/sec and calls/sec (ops/sec), per-call latency p50/p95/p99/mean, per-iteration wall,
+  error and failed-call counts with error samples, phase means, and comparisons against the
+  concurrency-1 reference (throughput speedup, parallel efficiency %, per-call latency overhead
+  %, wall-time saved %). With `--host-api` each level also samples up to 8 runs for server vs
+  client overhead and SDK operation durations.
 
-JSON output is the same data in machine-readable form (`RunReport` in `src/runner.ts`).
+JSON output is the same data in machine-readable form (`RunReport` in `src/runner.ts`,
+`ParallelReport` in `src/parallel.ts`). Old runs (without `--parallel`) keep the previous JSON
+shape: no `parallel` field and no `mode.parallel`.
 
 ## Scenario model
 
@@ -101,6 +118,18 @@ Initial scenario groups:
 | `snapshot` | default, full, `ariaSnapshot` delta, links/URLs extraction |
 | `chain.*` vs `macro.*` | nav+snapshot, look→act→look, form fill, table extraction, link extraction |
 | `macro.find_page` | locate a tab by title/url across tasks |
+
+### Parallel scenarios (`--parallel`)
+
+`PARALLEL_SCENARIOS` in `src/parallel.ts` (7 scenarios, same `--only` matching) cover concurrent
+agent workloads. A level with concurrency N starts N independent MCP clients (own handshake and
+task/page work); a shared counter hands each client iterations until the fixed per-level iteration
+count is exhausted. Across calls: `parallel.noop`, `parallel.task_create_close`,
+`parallel.task_create_lookup_close`, `parallel.multipage_read_chain` (2-call chain).
+Inside one script with `Promise.all`: `parallel.promise_all_tasks`. Parallel tab opens:
+`parallel.newpage` and `parallel.promise_all_newpage` (both need a real browser; skipped with
+`--no-browser`). `parallel.multipage_read_chain` navigates/snapshots/extracts the table fixture in
+concurrently running chain iterations.
 
 ## Design notes
 
