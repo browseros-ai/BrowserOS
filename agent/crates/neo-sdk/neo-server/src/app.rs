@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 use axum::Router;
+use axum::serve::ListenerExt;
 use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_captcha::config::{CAPSOLVER_KEY_FILE_ENV, TWOCAPTCHA_KEY_FILE_ENV};
@@ -408,6 +409,11 @@ impl App {
                 shutdown.cancel();
             }
         };
+        // TCP_NODELAY: without it, the SSE reply headers and its event body leave in separate
+        // writes and Nagle's algorithm + the client's delayed ACK add ~40-50 ms to every call.
+        let agent = agent.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let serving = axum::serve(agent, router).with_graceful_shutdown(stop);
         tokio::select! {
             served = serving.into_future() => served?,
