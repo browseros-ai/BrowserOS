@@ -15,6 +15,8 @@ pub enum ConnectionLoss {
     /// Reading the socket failed, in the WebSocket library's words: an I/O error, or a reset
     /// without the closing handshake.
     Read(String),
+    /// Writing a frame to the socket failed, in the WebSocket library's words.
+    Write(String),
     /// The keepalive's `Browser.getVersion` and ping went unanswered for `keepalive_timeout`.
     KeepaliveTimeout,
 }
@@ -33,6 +35,7 @@ impl fmt::Display for ConnectionLoss {
             }
             Self::Ended => f.write_str("the socket ended without a close frame"),
             Self::Read(error) => write!(f, "reading the socket failed: {error}"),
+            Self::Write(error) => write!(f, "writing to the socket failed: {error}"),
             Self::KeepaliveTimeout => f.write_str("the keepalive went unanswered"),
         }
     }

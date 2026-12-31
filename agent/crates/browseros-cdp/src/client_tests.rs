@@ -275,13 +275,37 @@ impl Encoding {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DispatchWait {
-    PendingMap,
-    Socket,
+/// Polls a paused dispatch until the reopen publication queues on the held sink guard.
+/// Taking the old reader precedes that await, and no other await lies between them. Manual
+/// polling on this single thread makes FIFO mutex admission deterministic, without sleeps or
+/// a production test hook.
+async fn wait_until_publication_queued<F>(client: &CdpClient, mut reopen: std::pin::Pin<&mut F>)
+where
+    F: std::future::Future<Output = Result<(), CdpError>>,
+{
+    timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = reopen.as_mut().poll(cx) {
+                panic!("reopen should wait for held sink: {result:?}");
+            }
+            if client
+                .inner
+                .reader_task
+                .try_lock()
+                .is_ok_and(|reader| reader.is_none())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("publication did not reach sink guard: {err}"));
 }
 
-async fn rejects_paused_dispatch(encoding: Encoding, wait: DispatchWait) {
+async fn rejects_paused_dispatch(encoding: Encoding) {
     // Session IDs may also be reused by a replacement. Cover both browser-root
     // and session-routed frames without giving either encoder a separate guard.
     for session in [None, Some(SessionId::from("reused-session"))] {
@@ -290,55 +314,16 @@ async fn rejects_paused_dispatch(encoding: Encoding, wait: DispatchWait) {
         let epoch = client.epoch();
         let mut request = Box::pin(encoding.close_window(&client, epoch, session.as_ref()));
 
-        match wait {
-            DispatchWait::PendingMap => {
-                let pending_guard = client.inner.pending.lock().await;
-                // Polling once enters the public API and suspends at the held
-                // pending-map lock. The real reopen can now overtake dispatch.
-                assert!(poll!(request.as_mut()).is_pending());
-                timeout(Duration::from_secs(2), open_socket(client.inner.clone()))
-                    .await
-                    .unwrap_or_else(|err| panic!("reopen timed out: {err}"))
-                    .unwrap_or_else(|err| panic!("reopen failed: {err}"));
-                drop(pending_guard);
-            }
-            DispatchWait::Socket => {
-                let sink_guard = client.inner.sink.lock().await;
-                let mut reopen = Box::pin(open_socket(client.inner.clone()));
-                // Drive discovery/upgrade until publication queues on the held
-                // sink guard. Taking the old reader precedes that await, and no
-                // other await lies between them. Manual polling on this single
-                // thread makes FIFO mutex admission deterministic, without sleeps
-                // or a production test hook.
-                timeout(
-                    Duration::from_secs(2),
-                    poll_fn(|cx| {
-                        if let Poll::Ready(result) = reopen.as_mut().poll(cx) {
-                            panic!("reopen should wait for held sink: {result:?}");
-                        }
-                        if client
-                            .inner
-                            .reader_task
-                            .try_lock()
-                            .is_ok_and(|reader| reader.is_none())
-                        {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    }),
-                )
-                .await
-                .unwrap_or_else(|err| panic!("publication did not queue: {err}"));
-                // Dispatch queues after publication, so it selects the new sink
-                // despite having entered with IDs resolved on the old socket.
-                assert!(poll!(request.as_mut()).is_pending());
-                drop(sink_guard);
-                reopen
-                    .await
-                    .unwrap_or_else(|err| panic!("reopen failed: {err}"));
-            }
-        }
+        let sink_guard = client.inner.sink.lock().await;
+        let mut reopen = Box::pin(open_socket(client.inner.clone()));
+        wait_until_publication_queued(&client, reopen.as_mut()).await;
+        // Dispatch queues after publication, so it selects the new sink
+        // despite having entered with IDs resolved on the old socket.
+        assert!(poll!(request.as_mut()).is_pending());
+        drop(sink_guard);
+        reopen
+            .await
+            .unwrap_or_else(|err| panic!("reopen failed: {err}"));
 
         let result = request.await;
         assert_replacement_untouched(&client, result, epoch).await;
@@ -347,23 +332,57 @@ async fn rejects_paused_dispatch(encoding: Encoding, wait: DispatchWait) {
 }
 
 #[tokio::test]
-async fn bound_dispatch_waiting_for_pending_map_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Value, DispatchWait::PendingMap).await;
-}
-
-#[tokio::test]
-async fn bound_raw_dispatch_waiting_for_pending_map_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Raw, DispatchWait::PendingMap).await;
-}
-
-#[tokio::test]
 async fn bound_dispatch_waiting_for_socket_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Value, DispatchWait::Socket).await;
+    rejects_paused_dispatch(Encoding::Value).await;
 }
 
 #[tokio::test]
 async fn bound_raw_dispatch_waiting_for_socket_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Raw, DispatchWait::Socket).await;
+    rejects_paused_dispatch(Encoding::Raw).await;
+}
+
+/// Many commands racing socket replacements: whichever side of a reconnect a bound send lands
+/// on, it must either run on the socket it named or fail `ConnectionEpochChanged`; a
+/// replacement socket must never receive a stale request.
+#[tokio::test]
+async fn bound_sends_racing_reconnect_never_mutate_replacement() {
+    let browser = LoopbackBrowser::start().await;
+    let client = browser.connect().await;
+    let mut sends = JoinSet::new();
+    for _ in 0..64 {
+        let client = client.clone();
+        let epoch = client.epoch();
+        sends.spawn(async move {
+            (
+                epoch,
+                Encoding::Value.close_window(&client, epoch, None).await,
+            )
+        });
+    }
+    for _ in 0..8 {
+        let _ = timeout(Duration::from_secs(2), open_socket(client.inner.clone()))
+            .await
+            .unwrap_or_else(|err| panic!("reopen timed out: {err}"))
+            .unwrap_or_else(|err| panic!("reopen failed: {err}"));
+    }
+    while let Some(joined) = sends.join_next().await {
+        let (epoch, result) = joined.unwrap_or_else(|err| panic!("send task: {err}"));
+        match result {
+            Ok(_) => {}
+            Err(CdpError::ConnectionEpochChanged { expected, .. }) if expected == epoch => {}
+            Err(CdpError::ConnectionLost | CdpError::Timeout { .. }) => {}
+            Err(error) => panic!("send on epoch {epoch} failed unexpectedly: {error:?}"),
+        }
+    }
+    // The last socket is a fresh browser instance; any earlier epoch's window mutation must
+    // not have reached it. Querying it orders this check after every send task finished.
+    let state = client
+        .send("Browser.getWindows", json!({}), None)
+        .await
+        .unwrap_or_else(|err| panic!("query replacement state: {err}"));
+    assert_eq!(state["mutations"], 0, "stale send mutated replacement");
+    assert_eq!(state["windows"], json!([{ "windowId": 7 }]));
+    client.disconnect().await;
 }
 
 #[tokio::test]
@@ -470,7 +489,7 @@ async fn a_send_its_caller_abandons_frees_its_reply_slot() {
     assert!(abandoned.is_err(), "the peer never answers");
     let mut freed = false;
     for _ in 0..50 {
-        if client.inner.pending.lock().await.is_empty() {
+        if client.inner.pending.lock().unwrap().is_empty() {
             freed = true;
             break;
         }
@@ -496,7 +515,7 @@ async fn a_detached_sessions_unanswered_requests_fail_as_gone_and_others_wait() 
     });
     let mut both_pending = false;
     for _ in 0..50 {
-        if client.inner.pending.lock().await.len() == 2 {
+        if client.inner.pending.lock().unwrap().len() == 2 {
             both_pending = true;
             break;
         }
@@ -521,7 +540,7 @@ async fn a_detached_sessions_unanswered_requests_fail_as_gone_and_others_wait() 
         .unwrap_or_else(|err| panic!("join: {err}"));
     assert!(matches!(failed, Err(CdpError::SessionGone)), "{failed:?}");
     assert_eq!(
-        client.inner.pending.lock().await.len(),
+        client.inner.pending.lock().unwrap().len(),
         1,
         "another session's request keeps waiting for its own reply"
     );
@@ -834,9 +853,9 @@ fn columns(rows: usize) -> String {
 
 /// Registers a request the test answers itself through `handle_text_message`, as the reader
 /// loop would on the browser's reply.
-async fn pending(client: &CdpClient, id: u64) -> oneshot::Receiver<Result<RawReply, CdpError>> {
+fn pending(client: &CdpClient, id: u64) -> oneshot::Receiver<Result<RawReply, CdpError>> {
     let (reply, receiver) = oneshot::channel();
-    client.inner.pending.lock().await.insert(
+    client.inner.pending.lock().unwrap().insert(
         id,
         Pending {
             session: None,
@@ -856,8 +875,8 @@ async fn the_reader_hands_a_large_reply_over_as_text_and_its_caller_decodes_it()
     let browser = LoopbackBrowser::start().await;
     let client = browser.connect().await;
     let large = columns(50_000);
-    let mut first = pending(&client, 9_001).await;
-    let mut other = pending(&client, 9_002).await;
+    let mut first = pending(&client, 9_001);
+    let mut other = pending(&client, 9_002);
 
     let message = Utf8Bytes::from(format!(
         r#"{{"id":9001,"result":{large},"sessionId":"tab-a"}}"#

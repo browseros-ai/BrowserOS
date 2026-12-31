@@ -40,6 +40,17 @@ struct Pending {
     reply: PendingSender,
 }
 
+/// One published socket's outbound frame queue. Dispatch validates epoch and connection under
+/// the publication lock, then queues on this sender; a dedicated writer task owns the socket
+/// and serializes writes without making every command wait on the previous command's write.
+struct Sink {
+    frames: mpsc::Sender<Message>,
+}
+
+/// Frames queued for one socket before dispatch backpressures on the queue. The writer drains
+/// them in order; dispatching never waits for another command's socket write.
+const WRITE_QUEUE: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconnectPolicy {
     Exit(i32),
@@ -101,10 +112,12 @@ pub struct CdpClient {
 struct Inner {
     opts: ConnectOptions,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, Pending>>,
+    /// Never held across an await: insertion and removal are synchronous map operations, so
+    /// the reader loop and concurrent senders do not queue on a timer-driven lock.
+    pending: std::sync::Mutex<HashMap<u64, Pending>>,
     /// Serializes socket publication with dispatch. An epoch-bound request must
     /// validate under this guard so reused browser IDs cannot reach a replacement.
-    sink: Mutex<Option<WsSink>>,
+    sink: Mutex<Option<Sink>>,
     /// Every event no targeted subscriber took, for [`CdpClient::events`] and the
     /// [`EventStream`]s. A broadcast receiver clones what it carries, and cloning a `CdpEvent`
     /// copies its whole params tree, a megabyte for a large console message, once per
@@ -135,6 +148,7 @@ struct Inner {
     link_wake: Notify,
     last_host: Mutex<Option<String>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
     keepalive_task: Mutex<Option<JoinHandle<()>>>,
     link_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -152,7 +166,7 @@ impl CdpClient {
         let inner = Arc::new(Inner {
             opts,
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
+            pending: std::sync::Mutex::new(HashMap::new()),
             sink: Mutex::new(None),
             events_tx,
             events_broadcast: std::sync::Mutex::new(0),
@@ -165,6 +179,7 @@ impl CdpClient {
             link_wake: Notify::new(),
             last_host: Mutex::new(None),
             reader_task: Mutex::new(None),
+            writer_task: Mutex::new(None),
             keepalive_task: Mutex::new(None),
             link_task: Mutex::new(None),
         });
@@ -179,14 +194,20 @@ impl CdpClient {
         self.inner.disconnecting.store(true, Ordering::SeqCst);
         self.inner.connected.store(false, Ordering::SeqCst);
 
-        if let Some(mut sink) = self.inner.sink.lock().await.take() {
+        if let Some(sink) = self.inner.sink.lock().await.take() {
             let _ = sink
+                .frames
                 .send(Message::Close(Some(CloseFrame {
                     code:
                         tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
                     reason: "disconnect".into(),
                 })))
                 .await;
+            drop(sink);
+        }
+        if let Some(mut handle) = self.inner.writer_task.lock().await.take() {
+            let _ = timeout(Duration::from_secs(1), &mut handle).await;
+            handle.abort();
         }
 
         if let Some(handle) = self.inner.reader_task.lock().await.take() {
@@ -509,16 +530,22 @@ impl CdpClient {
             session: session.cloned(),
             reply,
         };
-        self.inner.pending.lock().await.insert(id, pending);
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, pending);
         let _slot = PendingSlot {
             inner: Arc::clone(&self.inner),
             id,
         };
 
         let send_result = {
-            let mut guard = self.inner.sink.lock().await;
+            let guard = self.inner.sink.lock().await;
             // Admission before either lock wait cannot bind a request to a socket.
-            // Publication takes this same guard, which stays held through the write.
+            // Publication takes this same guard and publishes a new queue; cloning the
+            // queue while holding it binds this frame to the socket it was admitted on, and
+            // the writer task serializes actual socket writes off the dispatch path.
             let actual_epoch = self.epoch();
             if let Some(expected) = expected_epoch
                 && expected != actual_epoch
@@ -530,17 +557,19 @@ impl CdpClient {
             } else if !self.is_connected() {
                 Err(CdpError::NotConnected)
             } else {
-                match guard.as_mut() {
-                    Some(sink) => sink
-                        .send(message)
-                        .await
-                        .map_err(|err| CdpError::Transport(err.to_string())),
+                match guard.as_ref() {
+                    Some(sink) => Ok(sink.frames.clone()),
                     None => Err(CdpError::NotConnected),
                 }
             }
         };
-
-        send_result?;
+        match send_result {
+            Ok(frames) => frames
+                .send(message)
+                .await
+                .map_err(|_| CdpError::ConnectionLost)?,
+            Err(error) => return Err(error),
+        };
         if let ReplyDeadline::Disconnect = deadline {
             return rx.await.unwrap_or(Err(CdpError::ConnectionLost));
         }
@@ -567,15 +596,13 @@ struct PendingSlot {
 impl Drop for PendingSlot {
     fn drop(&mut self) {
         let id = self.id;
-        if let Ok(mut pending) = self.inner.pending.try_lock() {
-            pending.remove(&id);
-        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // The reader or another send holds the map; remove once it is free.
-            let inner = Arc::clone(&self.inner);
-            runtime.spawn(async move {
-                inner.pending.lock().await.remove(&id);
-            });
-        }
+        // The map is never held across an await, so removal is always immediate here; a
+        // blocking standard lock guarantees an abandoned send frees its slot on every thread.
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
     }
 }
 
@@ -589,18 +616,24 @@ fn open_socket(inner: Arc<Inner>) -> BoxFuture<'static, Result<(), CdpError>> {
         if let Some(handle) = inner.reader_task.lock().await.take() {
             handle.abort();
         }
+        if let Some(handle) = inner.writer_task.lock().await.take() {
+            handle.abort();
+        }
 
         let (sink, reader) = ws.split();
+        let (frames, pending_frames) = mpsc::channel::<Message>(WRITE_QUEUE);
         let epoch = {
             let mut guard = inner.sink.lock().await;
-            // Publishing the sink separately would let a stale request validate the
-            // old epoch and write to the new socket. Dispatch observes all three
+            // Publishing the queue separately would let a stale request validate the
+            // old epoch and enqueue on the new socket. Dispatch observes all three
             // values under this guard, even if it queued before the reconnect.
-            *guard = Some(sink);
+            *guard = Some(Sink { frames });
             let epoch = inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             inner.connected.store(true, Ordering::SeqCst);
             epoch
         };
+        let writer = tokio::spawn(writer_loop(inner.clone(), sink, pending_frames, epoch));
+        *inner.writer_task.lock().await = Some(writer);
         // Logged at info, and with the outage, because "did it come back" is the
         // only question a disconnect report actually asks.
         let outage = inner
@@ -707,6 +740,47 @@ async fn reader_loop(inner: Arc<Inner>, mut reader: WsReader) {
     mark_connection_lost(inner, loss).await;
 }
 
+/// Owns one socket's write half and writes queued frames in dispatch order. Holding the write
+/// await here keeps every command's dispatch lock short: concurrent commands queue their
+/// frames without waiting for the previous command's socket write to finish.
+async fn writer_loop(
+    inner: Arc<Inner>,
+    mut sink: WsSink,
+    mut frames: mpsc::Receiver<Message>,
+    epoch: u64,
+) {
+    while let Some(message) = frames.recv().await {
+        if let Err(err) = sink.send(message).await {
+            mark_writer_lost(&inner, epoch, err.to_string()).await;
+            break;
+        }
+    }
+}
+
+/// A write failed on the socket published at `epoch`. Only that socket's loss is recorded;
+/// a writer torn down by a newer reconnect must not disturb the replacement link.
+async fn mark_writer_lost(inner: &Arc<Inner>, epoch: u64, error: String) {
+    let mut sink = inner.sink.lock().await;
+    if inner.epoch.load(Ordering::SeqCst) != epoch || !inner.connected.load(Ordering::SeqCst) {
+        return;
+    }
+    sink.take();
+    let loss = ConnectionLoss::Write(error);
+    if inner.connected.swap(false, Ordering::SeqCst) {
+        warn!(epoch, "CDP link lost: {loss}");
+        *inner
+            .last_loss
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loss);
+        if let Ok(mut since) = inner.down_since.lock() {
+            since.get_or_insert_with(Instant::now);
+        }
+    }
+    drop(sink);
+    reject_all_pending(inner, CdpError::ConnectionLost).await;
+    inner.link_wake.notify_one();
+}
+
 /// The loss a close frame reports. The public type stays free of the WebSocket library's.
 fn closed(frame: Option<CloseFrame>) -> ConnectionLoss {
     match frame {
@@ -730,7 +804,12 @@ fn closed(frame: Option<CloseFrame>) -> ConnectionLoss {
 async fn handle_text_message(inner: &Arc<Inner>, text: &Utf8Bytes) {
     let event = match inbound::read(text) {
         Ok(Inbound::Reply { id, outcome }) => {
-            if let Some(pending) = inner.pending.lock().await.remove(&id) {
+            let pending = inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            if let Some(pending) = pending {
                 let _ = pending.reply.send(outcome);
             }
             return;
@@ -765,7 +844,12 @@ async fn fail_unreadable(inner: &Arc<Inner>, bytes: usize, unreadable: Unreadabl
     match envelope {
         Envelope::Reply(id) => {
             warn!(id, bytes, "CDP reply could not be read: {error}");
-            if let Some(pending) = inner.pending.lock().await.remove(&id) {
+            let pending = inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            if let Some(pending) = pending {
                 let _ = pending.reply.send(Err(CdpError::Protocol {
                     code: UNREADABLE_REPLY,
                     message: format!("the browser's reply could not be read: {error}"),
@@ -807,13 +891,17 @@ async fn start_keepalive(inner: Arc<Inner>) {
             };
             let keepalive = async {
                 client.send("Browser.getVersion", json!({}), None).await?;
-                let mut guard = task_inner.sink.lock().await;
-                let Some(sink) = guard.as_mut() else {
-                    return Err(CdpError::NotConnected);
+                let frames = {
+                    let guard = task_inner.sink.lock().await;
+                    guard
+                        .as_ref()
+                        .map(|sink| sink.frames.clone())
+                        .ok_or(CdpError::NotConnected)?
                 };
-                sink.send(Message::Ping(Vec::new().into()))
+                frames
+                    .send(Message::Ping(Vec::new().into()))
                     .await
-                    .map_err(|err| CdpError::Transport(err.to_string()))
+                    .map_err(|_| CdpError::ConnectionLost)
             };
             if timeout(task_inner.opts.keepalive_timeout, keepalive)
                 .await
@@ -858,6 +946,9 @@ async fn mark_connection_lost(inner: Arc<Inner>, loss: ConnectionLoss) {
         }
     }
     *inner.sink.lock().await = None;
+    if let Some(handle) = inner.writer_task.lock().await.take() {
+        handle.abort();
+    }
     reject_all_pending(&inner, CdpError::ConnectionLost).await;
     inner.link_wake.notify_one();
 }
@@ -867,6 +958,9 @@ async fn close_socket(inner: &Arc<Inner>) {
     inner.connected.store(false, Ordering::SeqCst);
     *inner.sink.lock().await = None;
     if let Some(handle) = inner.reader_task.lock().await.take() {
+        handle.abort();
+    }
+    if let Some(handle) = inner.writer_task.lock().await.take() {
         handle.abort();
     }
     reject_all_pending(inner, CdpError::NotConnected).await;
@@ -938,7 +1032,13 @@ async fn link_supervisor(inner: Arc<Inner>) {
 }
 
 async fn reject_all_pending(inner: &Arc<Inner>, error: CdpError) {
-    let pending = std::mem::take(&mut *inner.pending.lock().await);
+    let pending = {
+        let mut map = inner
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *map)
+    };
     for request in pending.into_values() {
         let _ = request.reply.send(Err(error.clone()));
     }
@@ -954,7 +1054,10 @@ async fn reject_all_pending(inner: &Arc<Inner>, error: CdpError) {
 /// The detach event is read on the same socket after any reply the session sent, so no reply
 /// can still arrive for these requests.
 async fn reject_detached(inner: &Arc<Inner>, detached: &str) {
-    let mut pending = inner.pending.lock().await;
+    let mut pending = inner
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let gone: Vec<u64> = pending
         .iter()
         .filter(|(_, request)| {
