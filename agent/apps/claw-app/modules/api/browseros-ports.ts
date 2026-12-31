@@ -83,31 +83,56 @@ export async function resolveBrowserOSMcpBaseUrl(
   return port ? loopbackBaseUrl(port) : resolveApiBaseUrlFromSources(sources)
 }
 
-async function readBrowserOSPort(prefName: string): Promise<number | null> {
+const PORT_CACHE_TTL_MS = 5_000
+const portCache = new WeakMap<object, Map<string, PortCacheEntry>>()
+
+interface PortCacheEntry {
+  value: Promise<number | null>
+  expiresAt: number
+}
+
+function browserOSPrefApi(): object | null {
   if (
     typeof chrome === 'undefined' ||
     typeof chrome.browserOS?.getPref !== 'function'
   ) {
     return null
   }
+  return chrome.browserOS as unknown as object
+}
 
-  try {
-    const pref = await new Promise<chrome.browserOS.PrefObject>(
-      (resolve, reject) => {
-        chrome.browserOS.getPref(prefName, (value) => {
-          const message = chrome.runtime?.lastError?.message
-          if (message) {
-            reject(new Error(message))
-            return
-          }
-          resolve(value)
-        })
-      },
-    )
-    return validPort(pref.value)
-  } catch {
-    return null
+async function readBrowserOSPort(prefName: string): Promise<number | null> {
+  const key = browserOSPrefApi()
+  if (!key) return null
+
+  const now = Date.now()
+  let entries = portCache.get(key)
+  if (!entries) {
+    entries = new Map()
+    portCache.set(key, entries)
   }
+  const cached = entries.get(prefName)
+  if (cached && now < cached.expiresAt) return cached.value
+
+  // Share the in-flight pref query between callers and cache the result for a
+  // short TTL; the port changes only on a sidecar restart. Keying on the
+  // browserOS object keeps fresh test/global chrome shims isolated.
+  const value = queryBrowserOSPort(prefName).catch(() => null)
+  entries.set(prefName, { value, expiresAt: now + PORT_CACHE_TTL_MS })
+  return value
+}
+
+function queryBrowserOSPort(prefName: string): Promise<number | null> {
+  return new Promise<chrome.browserOS.PrefObject>((resolve, reject) => {
+    chrome.browserOS.getPref(prefName, (value) => {
+      const message = chrome.runtime?.lastError?.message
+      if (message) {
+        reject(new Error(message))
+        return
+      }
+      resolve(value)
+    })
+  }).then((pref) => validPort(pref.value))
 }
 
 function validPort(value: unknown): number | null {

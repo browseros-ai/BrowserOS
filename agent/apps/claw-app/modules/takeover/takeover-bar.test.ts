@@ -109,4 +109,44 @@ describe('takeover bar', () => {
     bar.update(null)
     expect((root.querySelector('.nt-root') as HTMLElement).hidden).toBe(true)
   })
+
+  it('arms one timer only while a takeover is active and clears it on hide/destroy', () => {
+    const originalSet = globalThis.setInterval
+    const originalClear = globalThis.clearInterval
+    let started = 0
+    let cleared = 0
+    const live = new Set<object>()
+    const fakeSet = ((_callback: () => void, _delay: number) => {
+      started += 1
+      const handle = { id: started }
+      live.add(handle)
+      return handle as unknown as ReturnType<typeof setInterval>
+    }) as typeof setInterval
+    const fakeClear = ((handle: unknown) => {
+      if (live.delete(handle as object)) cleared += 1
+    }) as typeof clearInterval
+    globalThis.setInterval = fakeSet
+    globalThis.clearInterval = fakeClear
+    try {
+      bar = createTakeoverBar(root, { onHandBack: () => {} })
+      expect(started).toBe(0)
+
+      bar.update(context())
+      expect(started).toBe(1)
+      bar.update(context())
+      expect(started).toBe(1)
+
+      bar.update(null)
+      expect(cleared).toBe(1)
+
+      bar.update(context({ sessionId: 'session-2' }))
+      expect(started).toBe(2)
+      bar.destroy()
+      bar = null
+      expect(cleared).toBe(2)
+    } finally {
+      globalThis.setInterval = originalSet
+      globalThis.clearInterval = originalClear
+    }
+  })
 })

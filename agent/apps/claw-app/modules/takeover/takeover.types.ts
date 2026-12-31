@@ -34,3 +34,9 @@ export interface TakeoverResolveMessage {
   sessionId: string
   note?: string
 }
+
+/** Background push: the sender tab's takeover state changed (or cleared). */
+export interface TakeoverUpdateMessage {
+  type: 'takeover-update'
+  response: TakeoverPollResponse
+}

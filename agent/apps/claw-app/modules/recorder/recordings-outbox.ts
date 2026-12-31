@@ -18,6 +18,8 @@ export type NewRecordingBatch = Omit<StoredRecordingBatch, 'sequence'>
 
 export interface RecordingOutbox {
   add: (batch: NewRecordingBatch) => Promise<void>
+  /** Optional bulk write: persists every batch in one transaction. */
+  addMany?: (batches: readonly NewRecordingBatch[]) => Promise<void>
   list: () => Promise<StoredRecordingBatch[]>
   remove: (batchId: string) => Promise<void>
   markGap: (documentId: string, tabId: number) => Promise<void>
@@ -79,6 +81,14 @@ export function createIndexedDbRecordingOutbox(): RecordingOutbox {
       const db = await database()
       const transaction = db.transaction(BATCHES_STORE, 'readwrite')
       transaction.objectStore(BATCHES_STORE).add(batch)
+      await transactionDone(transaction)
+    },
+    async addMany(batches) {
+      if (batches.length === 0) return
+      const db = await database()
+      const transaction = db.transaction(BATCHES_STORE, 'readwrite')
+      const store = transaction.objectStore(BATCHES_STORE)
+      for (const batch of batches) store.add(batch)
       await transactionDone(transaction)
     },
     async list() {

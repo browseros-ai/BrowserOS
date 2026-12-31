@@ -5,11 +5,17 @@ import { registerDiagnostics } from '@browseros/diagnostics/extension'
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+import type { SessionSummary } from '@browseros/claw-api'
 import { defineBackground } from 'wxt/utils/define-background'
 import { resolveBrowserOSServerBaseUrl } from '@/modules/api/browseros-ports'
 import { type Attention, registerAttention } from '@/modules/attention/register'
 import { createRecordingsRelay } from '@/modules/recorder'
-import type { TakeoverResolveMessage } from '@/modules/takeover/takeover.types'
+import { takeoverContextsByTab } from '@/modules/takeover/live-help'
+import type {
+  TakeoverContext,
+  TakeoverResolveMessage,
+  TakeoverUpdateMessage,
+} from '@/modules/takeover/takeover.types'
 import { createTakeoverBridge } from '@/modules/takeover/takeover-bridge'
 import { registerExtensionUpdates } from '@/modules/updates/register'
 import { watchTab } from '@/modules/watch/worker'
@@ -51,9 +57,52 @@ export default defineBackground(() => {
   // Help alerts ride on every live-sessions read the takeover bar makes, and
   // look on their own when no page is polling.
   let attention: Attention | null = null
+
+  // Push takeover changes to the exact tabs that are blocked (or were), so
+  // ordinary pages need no frequent polling and no mounted UI.
+  const pushedTakeover = new Map<number, TakeoverContext>()
+  const sameContext = (left: TakeoverContext, right: TakeoverContext) =>
+    left.sessionId === right.sessionId &&
+    left.requestedAt === right.requestedAt &&
+    left.agentLabel === right.agentLabel &&
+    left.reason === right.reason &&
+    left.resumeHint === right.resumeHint &&
+    left.site === right.site
+  const sendTakeoverUpdate = (
+    tabId: number,
+    response: TakeoverUpdateMessage['response'],
+  ) => {
+    try {
+      void chrome.tabs
+        .sendMessage(tabId, {
+          type: 'takeover-update',
+          response,
+        } satisfies TakeoverUpdateMessage)
+        .catch(() => {})
+    } catch {}
+  }
+  const pushTakeover = (sessions: readonly SessionSummary[]) => {
+    const next = takeoverContextsByTab([...sessions])
+    const tabIds = new Set([...pushedTakeover.keys(), ...next.keys()])
+    for (const tabId of tabIds) {
+      const previous = pushedTakeover.get(tabId)
+      const current = next.get(tabId)
+      if (current) pushedTakeover.set(tabId, current)
+      else pushedTakeover.delete(tabId)
+      if (current && previous && sameContext(previous, current)) continue
+      sendTakeoverUpdate(
+        tabId,
+        current ? { active: true, context: current } : { active: false },
+      )
+    }
+  }
+
   const takeover = createTakeoverBridge({
     resolveServerBaseUrl: resolveBrowserOSServerBaseUrl,
-    onLiveSessions: (sessions) => attention?.sync(sessions),
+    onLiveSessions: (sessions) => {
+      attention?.sync(sessions)
+      pushTakeover(sessions)
+    },
   })
   attention = registerAttention({
     resolveServerBaseUrl: resolveBrowserOSServerBaseUrl,

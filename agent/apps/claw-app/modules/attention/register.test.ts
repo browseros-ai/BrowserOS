@@ -196,18 +196,18 @@ describe('an agent’s connect ask in the background worker', () => {
     expect(badge).toBe('1')
   })
 
-  it('reads again on the alarm and on a stream tick, announcing nothing twice', async () => {
+  it('reads on a stream tick, not on the idle alarm while the stream stays open, and announces nothing twice', async () => {
     const reads = () =>
       requests.filter((request) => request === 'GET /api/v1/connectors').length
     const atStart = reads()
 
     onAlarm({ name: 'claw-help-watch' })
     await settle()
-    expect(reads()).toBe(atStart + 1)
+    expect(reads()).toBe(atStart)
 
     tickStream()
     await settle()
-    expect(reads()).toBe(atStart + 2)
+    expect(reads()).toBe(atStart + 1)
     expect(announcements).toBe(1)
   })
 

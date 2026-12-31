@@ -1,3 +1,4 @@
+mod cache;
 mod emitter;
 mod io;
 mod manager;

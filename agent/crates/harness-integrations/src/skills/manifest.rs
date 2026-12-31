@@ -61,14 +61,10 @@ impl OwnershipMarker {
     }
 }
 
-pub(crate) fn read_manifest(workspace_dir: &Path) -> Result<SkillManifest, Error> {
-    let path = workspace_dir.join(MANIFEST_FILE);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SkillManifest::default()),
-        Err(error) => return Err(Error::io("read", path, error)),
-    };
-    let value: Value = serde_json::from_str(&raw).map_err(|_| Error::Manifest {
+/// Parses manifest bytes already read by the skill cache, which hashes the
+/// exact bytes it parsed.
+pub(crate) fn parse_manifest(path: &Path, raw: &str) -> Result<SkillManifest, Error> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| Error::Manifest {
         message: format!(
             "Skill manifest at {} is not valid JSON. Inspect and repair or delete it to start fresh.",
             path.display()
@@ -106,14 +102,10 @@ pub(crate) fn write_manifest(workspace_dir: &Path, manifest: &SkillManifest) -> 
     atomic_write_file(&path, content.as_bytes())
 }
 
-pub(crate) fn read_marker(target: &Path) -> Result<Option<OwnershipMarker>, Error> {
-    let path = target.join(MARKER_FILE);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::io("read", path, error)),
-    };
-    Ok(serde_json::from_str(&raw).ok())
+/// Parses marker bytes already read by the skill cache; malformed markers are
+/// treated as absent, matching the historical marker reader.
+pub(crate) fn parse_marker(raw: &str) -> Option<OwnershipMarker> {
+    serde_json::from_str(raw).ok()
 }
 
 pub(crate) fn marker_content(marker: &OwnershipMarker) -> Result<String, Error> {
