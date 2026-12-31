@@ -16,6 +16,20 @@ function hostOf(url: string | undefined): string | undefined {
   }
 }
 
+function contextForHelp(
+  session: SessionSummary,
+  help: NonNullable<NonNullable<SessionSummary['live']>['helpRequest']>,
+): TakeoverContext {
+  return {
+    sessionId: session.sessionId,
+    agentLabel: session.label || session.slug,
+    reason: help.reason,
+    resumeHint: help.resumeHint,
+    site: hostOf(help.url) ?? help.title,
+    requestedAt: help.requestedAt,
+  }
+}
+
 /**
  * The takeover context for a Chrome tab, or null when no live session is parked
  * on that exact tab. Pairs with the tab pinned on the help request at request
@@ -28,15 +42,21 @@ export function takeoverForTab(
   for (const session of sessions) {
     const help = session.live?.helpRequest
     if (help && help.browserTabId === tabId) {
-      return {
-        sessionId: session.sessionId,
-        agentLabel: session.label || session.slug,
-        reason: help.reason,
-        resumeHint: help.resumeHint,
-        site: hostOf(help.url) ?? help.title,
-        requestedAt: help.requestedAt,
-      }
+      return contextForHelp(session, help)
     }
   }
   return null
+}
+
+/** All blocked tabs in one snapshot, so the background can push state to them. */
+export function takeoverContextsByTab(
+  sessions: SessionSummary[],
+): Map<number, TakeoverContext> {
+  const contexts = new Map<number, TakeoverContext>()
+  for (const session of sessions) {
+    const help = session.live?.helpRequest
+    if (!help || contexts.has(help.browserTabId)) continue
+    contexts.set(help.browserTabId, contextForHelp(session, help))
+  }
+  return contexts
 }
