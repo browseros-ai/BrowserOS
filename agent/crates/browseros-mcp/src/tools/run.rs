@@ -29,7 +29,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 const RUN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const RUN_STACK_SIZE_BYTES: usize = 512 * 1024;
@@ -2041,6 +2041,7 @@ mod tests {
     use futures_util::future::BoxFuture;
     use serde_json::json;
     use tokio::sync::{broadcast, mpsc};
+    use tokio::time::sleep;
     use tokio_util::sync::CancellationToken;
 
     /// Script fixture with an immutable transport epoch, including guarded creation readbacks.
