@@ -84,17 +84,25 @@ fn handler<'a>(
             }
         };
         let limit = clamp_limit(args.limit);
-        let matches = haystack
+        let all_matches = haystack
             .split('\n')
             .filter(|line| regex.is_match(line))
-            .take(limit)
             .map(ToString::to_string)
             .collect::<Vec<_>>();
+        let total_count = all_matches.len();
+        let matches = all_matches.iter().take(limit).cloned().collect::<Vec<_>>();
         let over = over_name(&args.over);
-        if matches.is_empty() {
+        if total_count == 0 {
             return Ok(Some(text_result(
                 "no matches",
-                Some(json!({ "page": args.page, "over": over, "count": 0 })),
+                Some(json!({
+                    "page": args.page,
+                    "over": over,
+                    "count": 0,
+                    "totalCount": 0,
+                    "truncated": false,
+                    "contentLength": 0
+                })),
             )));
         }
         let origin = ctx
@@ -107,13 +115,20 @@ fn handler<'a>(
             .iter()
             .map(|line| clamp_text(line, GREP_MATCH_LINE_MAX_CHARS))
             .collect::<Vec<_>>();
-        let full_matches_text = matches.join("\n");
+        // The spilled file keeps every matching line, not just the selected preview.
+        let full_matches_text = all_matches.join("\n");
         if ctx.within_script {
             // A script consumes the selected matches itself; only its outer return is
             // bounded for the model, just like read/evaluate inside the SDK.
             return Ok(Some(text_result(
-                wrap_untrusted(&full_matches_text, &origin),
-                Some(json!({ "page": args.page, "over": over, "count": matches.len() })),
+                wrap_untrusted(&matches.join("\n"), &origin),
+                Some(json!({
+                    "page": args.page,
+                    "over": over,
+                    "count": matches.len(),
+                    "totalCount": total_count,
+                    "truncated": total_count > matches.len()
+                })),
             )));
         }
         let rendered_text = rendered_matches.join("\n");
@@ -122,8 +137,23 @@ fn handler<'a>(
             .zip(matches.iter())
             .any(|(left, right)| left != right);
         let total_truncated = rendered_text.len() > INLINE_PAGE_CONTENT_MAX_CHARS;
+        let count_truncated = total_count > matches.len();
+        let truncated = line_truncated || total_truncated || count_truncated;
         let inline_text = clamp_text(&rendered_text, INLINE_PAGE_CONTENT_MAX_CHARS);
-        if line_truncated || total_truncated {
+        if truncated {
+            let summary = if count_truncated {
+                format!(
+                    "Grep truncated: showing {} of {total_count} match(es). Full matches ({} chars)",
+                    matches.len(),
+                    full_matches_text.len()
+                )
+            } else {
+                format!(
+                    "Grep output truncated for {} match(es). Full matches ({} chars)",
+                    matches.len(),
+                    full_matches_text.len()
+                )
+            };
             match write_temp_tool_output_file(
                 &ctx.output_files,
                 "grep",
@@ -136,19 +166,17 @@ fn handler<'a>(
                     return Ok(Some(text_result(
                         [
                             wrap_untrusted(&inline_text, &origin),
-                            format!(
-                                "Grep output truncated for {} match(es). Full matches ({} chars) saved to: {}",
-                                matches.len(),
-                                full_matches_text.len(),
-                                path.display()
-                            ),
+                            format!("{summary} saved to: {}", path.display()),
                         ]
                         .join("\n\n"),
                         Some(json!({
                             "page": args.page,
                             "over": over,
                             "count": matches.len(),
+                            "totalCount": total_count,
                             "truncated": true,
+                            "contentLength": full_matches_text.len(),
+                            "writtenToFile": true,
                             "path": path.to_string_lossy()
                         })),
                     )));
@@ -159,9 +187,7 @@ fn handler<'a>(
                         [
                             wrap_untrusted(&inline_text, &origin),
                             format!(
-                                "Grep output truncated for {} match(es). Full matches ({} chars) could not be saved to a BrowserOS output file: {save_error}",
-                                matches.len(),
-                                full_matches_text.len()
+                                "{summary} could not be saved to a BrowserOS output file: {save_error}"
                             ),
                         ]
                         .join("\n\n"),
@@ -169,7 +195,9 @@ fn handler<'a>(
                             "page": args.page,
                             "over": over,
                             "count": matches.len(),
+                            "totalCount": total_count,
                             "truncated": true,
+                            "contentLength": full_matches_text.len(),
                             "writtenToFile": false,
                             "outputWriteFailed": true,
                             "error": save_error
@@ -180,7 +208,15 @@ fn handler<'a>(
         }
         Ok(Some(text_result(
             wrap_untrusted(&rendered_text, &origin),
-            Some(json!({ "page": args.page, "over": over, "count": matches.len() })),
+            Some(json!({
+                "page": args.page,
+                "over": over,
+                "count": matches.len(),
+                "totalCount": total_count,
+                "truncated": false,
+                "contentLength": rendered_text.len(),
+                "writtenToFile": false
+            })),
         )))
     })
 }

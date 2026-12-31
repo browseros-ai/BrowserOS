@@ -40,7 +40,10 @@ struct ReadOutputArgs {
 /// the logical session before passing its narrowed store to this reader.
 pub async fn read(raw: Value, store: &OutputStore) -> ToolExecResult<ToolResult> {
     let args: ReadOutputArgs = parse_args(raw)?;
-    let output = store.describe(&args.output_id).await?;
+    // A stateless gateway may not pin the transport session that saved the output, so
+    // resolve the owning session from the unguessable output UUID when necessary.
+    let lookup = store.locate_any_session(&args.output_id).await?;
+    let output = lookup.describe(&args.output_id).await?;
     let Some(name) = args.part else {
         let value = json!({ "output": output });
         return Ok(text_result(
@@ -75,7 +78,7 @@ pub async fn read(raw: Value, store: &OutputStore) -> ToolExecResult<ToolResult>
         let mut bytes = Vec::with_capacity(part.bytes as usize);
         let mut offset = 0;
         loop {
-            let chunk = store
+            let chunk = lookup
                 .read(&output.id, &name, offset, MAX_READ_BYTES)
                 .await?;
             bytes.extend(chunk.bytes);
@@ -97,11 +100,11 @@ pub async fn read(raw: Value, store: &OutputStore) -> ToolExecResult<ToolResult>
     }
     let limit = args.limit.unwrap_or(16 * 1024);
     let chunk = if matches!(encoding, Encoding::Base64) {
-        store
+        lookup
             .read_bytes(&output.id, &name, args.offset, limit)
             .await?
     } else {
-        store.read(&output.id, &name, args.offset, limit).await?
+        lookup.read(&output.id, &name, args.offset, limit).await?
     };
     let mut structured = json!({ "outputId": output.id, "part": name, "mimeType": chunk.part.mime_type, "offset": args.offset, "bytes": chunk.bytes.len(), "totalBytes": chunk.part.bytes, "nextOffset": chunk.next_offset, "eof": chunk.next_offset.is_none() });
     let text = match encoding {

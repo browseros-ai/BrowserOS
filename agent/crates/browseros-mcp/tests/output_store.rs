@@ -495,3 +495,41 @@ async fn output_reader_supports_content_only_clients() -> anyhow::Result<()> {
     assert_eq!(displayed["data"], "aGVsbG8g8J8=");
     Ok(())
 }
+
+#[tokio::test]
+async fn read_output_resolves_an_output_from_another_transport_session_when_called_through_a_gateway()
+-> anyhow::Result<()> {
+    use base64::Engine as _;
+    use browseros_mcp::tools::read_output::read;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("outputs");
+    let writer = OutputStore::new(root.clone(), "task-before-gateway");
+    writer
+        .write_part("document", "txt", b"gateway readable".as_slice())
+        .await?;
+    let output = writer
+        .finish(&json!({"ok": true}))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing output"))?;
+
+    // A fresh transport session has a different logical session key.
+    let reader = OutputStore::new(root, "fresh-connection-session");
+    assert!(reader.describe(&output.id).await.is_err());
+    let result = read(
+        json!({"outputId": output.id, "part": "document.txt", "encoding": "base64"}),
+        &reader,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let metadata = result
+        .structured_content
+        .ok_or_else(|| anyhow::anyhow!("missing metadata"))?;
+    assert_eq!(metadata["totalBytes"], json!(16));
+    let decoded = base64::engine::general_purpose::STANDARD.decode(
+        metadata["data"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing data"))?,
+    )?;
+    assert_eq!(decoded, b"gateway readable");
+    Ok(())
+}

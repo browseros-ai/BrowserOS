@@ -35,11 +35,12 @@ const RUN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const RUN_STACK_SIZE_BYTES: usize = 512 * 1024;
 const MAX_LOG_ENTRIES: usize = 1_000;
 const MAX_LOG_BYTES: usize = 1_000_000;
-const MAX_RETURN_VALUE_BYTES: usize = 2_000_000;
 /// What a run hands back to the model inline: its return value plus its logs, in UTF-8 bytes.
 /// About 10k estimated tokens. The script itself reads pages
 /// whole, so only its answer has to fit; a larger one comes back as a preview plus a file.
 const DEFAULT_INLINE_RESULT_BYTES: usize = 30_000;
+/// Default backoff hint on timeout failures, matching the desktop run gate.
+const DEFAULT_RETRY_AFTER_MS: u64 = 1_000;
 
 const DESCRIPTION: &str = r#"The primary way to drive the browser - prefer run for any task; the granular tools are the fallback. Do multi-step flows, pagination, bulk extraction, and repeated act/read loops - in ONE call: async JavaScript against the `browser` SDK in the server runtime. console.log is captured; return a value to read it back; exceptions come back as a result, not thrown. Every call is `await`-able. Each run shares one wall-clock budget across execution, browser operations and waits. The timeout schema gives this server's default and maximum in milliseconds; callers may shorten it. A timeout above that maximum is rejected before script execution. For longer or open-ended page-driven loops, do one bounded chunk per call, or start the work on the page and poll its result with short follow-up calls.
 
@@ -86,7 +87,7 @@ Reusable helpers (self-healing): saved helpers for a host, hot-loaded as helpers
   page.listHelpers() -> { host, helpers: [{ name, ageDays, candidate }] }; page.readHelper(name) -> source string
 Raw CDP: browser.cdp(method, params?, sessionId?) / page.cdp(method, paramsJson). Methods or parameters that need a newer BrowserOS return native_feature_unavailable without being sent.
 
-What a run returns to you, its return value plus its logs, is kept inline up to 30000 UTF-8 bytes (raise it with maxChars, up to 150000). Past that you get a preview and output.id; use read_output in the same session to retrieve the complete JSON result and logs. The separate maximum return value is 2000000 bytes. Return only what the task needs to keep context small.
+What a run returns to you, its return value plus its logs, is kept inline up to 30000 UTF-8 bytes (raise it with maxChars, up to 150000). Past that you get a preview and output.id; use read_output in the same session to retrieve the complete JSON result and logs. Large return values are saved losslessly instead of failing. Return only what the task needs to keep context small.
 
 Do the whole task in as few run calls as possible: loop over all the items in one call rather than one run per item. Parallelize independent work with Promise.all so N pages cost one wait cycle, not N. Keep steps on the same page sequential. The run budget includes navigation and waiting: batching reads of already-loaded pages is cheap, batching navigations is not, so keep it to about 5 fresh pages per call and split the rest into more calls. Efficient pattern:
   const pages = await Promise.all(urls.map(u => browser.open(u)));
@@ -508,6 +509,9 @@ struct RunOutput {
     content_length: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<crate::output_store::OutputReference>,
+    /// True when the inline preview was capped and the complete result is saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
 }
 
 pub fn definition() -> crate::framework::ToolDef {
@@ -602,6 +606,8 @@ struct RunOutcome {
     return_text: Option<String>,
     logs: Vec<String>,
     error: Option<String>,
+    stage: Option<&'static str>,
+    retry_after_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -615,7 +621,6 @@ type SharedLogs = Arc<Mutex<CapturedLogs>>;
 
 enum JsonValueError<'js> {
     Js(CaughtError<'js>),
-    Limit(String),
 }
 
 impl RunOutcome {
@@ -626,6 +631,8 @@ impl RunOutcome {
             return_text,
             logs,
             error: None,
+            stage: None,
+            retry_after_ms: None,
         }
     }
 
@@ -636,6 +643,17 @@ impl RunOutcome {
             return_text: None,
             logs,
             error: Some(error.into()),
+            stage: None,
+            retry_after_ms: None,
+        }
+    }
+
+    /// A run cut off by its wall-clock budget, with stage and retry metadata (#4029).
+    fn timed_out(error: impl Into<String>, logs: Vec<String>) -> Self {
+        Self {
+            stage: Some("run_timeout"),
+            retry_after_ms: Some(DEFAULT_RETRY_AFTER_MS),
+            ..Self::failure(error, logs)
         }
     }
 
@@ -669,6 +687,7 @@ impl RunOutcome {
         let mut structured = json!({
             "ok": self.ok,
             "logs": [],
+            "truncated": true,
             "writtenToFile": saved.is_ok(),
             "contentLength": text.len(),
         });
@@ -677,6 +696,15 @@ impl RunOutcome {
         }
         if let Some(error) = &self.error {
             structured["error"] = json!(safe_prefix(error, inline_limit));
+        }
+        if !self.ok
+            && let Some(stage) = self.stage
+        {
+            structured["stage"] = json!(stage);
+            structured["retryable"] = json!(true);
+            if let Some(retry_after_ms) = self.retry_after_ms {
+                structured["retryAfterMs"] = json!(retry_after_ms);
+            }
         }
         let mut result = text_result(
             format!("{}\n\n{note}", safe_prefix(&text, inline_limit)),
@@ -704,11 +732,18 @@ impl RunOutcome {
             object.insert("logs".to_string(), json!(self.logs));
             Value::Object(object)
         } else {
-            json!({
-                "ok": false,
-                "logs": self.logs,
-                "error": self.error,
-            })
+            let mut object = Map::new();
+            object.insert("ok".to_string(), json!(false));
+            object.insert("logs".to_string(), json!(self.logs));
+            object.insert("error".to_string(), json!(self.error));
+            if let Some(stage) = self.stage {
+                object.insert("stage".to_string(), json!(stage));
+                object.insert("retryable".to_string(), json!(true));
+                if let Some(retry_after_ms) = self.retry_after_ms {
+                    object.insert("retryAfterMs".to_string(), json!(retry_after_ms));
+                }
+            }
+            Value::Object(object)
         }
     }
 }
@@ -739,7 +774,7 @@ async fn execute_run(args: RunArgs, ctx: &ToolCtx) -> Result<RunOutcome, RunErro
     );
     tokio::select! {
         () = ctx.cancel.cancelled() => Err(RunError::Cancelled),
-        () = sleep_until(deadline) => Ok(RunOutcome::failure(timeout_message.to_string(), logs_snapshot(&logs))),
+        () = sleep_until(deadline) => Ok(RunOutcome::timed_out(timeout_message.to_string(), logs_snapshot(&logs))),
         result = run => result,
     }
 }
@@ -822,7 +857,7 @@ async fn execute_quickjs(
                         return Err(RunError::Cancelled);
                     }
                     if control.timed_out() {
-                        return Ok(RunOutcome::failure(
+                        return Ok(RunOutcome::timed_out(
                             control.timeout_message.to_string(),
                             logs_snapshot(&logs),
                         ));
@@ -841,7 +876,7 @@ async fn execute_quickjs(
                             return Err(RunError::Cancelled);
                         }
                         if control.timed_out() {
-                            return Ok(RunOutcome::failure(
+                            return Ok(RunOutcome::timed_out(
                                 control.timeout_message.to_string(),
                                 logs_snapshot(&logs),
                             ));
@@ -852,9 +887,6 @@ async fn execute_quickjs(
                             logs_snapshot(&logs),
                         ))
                     }
-                    Err(JsonValueError::Limit(message)) => {
-                        Ok(RunOutcome::failure(message, logs_snapshot(&logs)))
-                    }
                     Err(JsonValueError::Js(err)) => {
                         Err(RunError::Engine(js_error_message(&ctx, err)))
                     }
@@ -863,7 +895,7 @@ async fn execute_quickjs(
                     if control.is_cancelled() {
                         Err(RunError::Cancelled)
                     } else if control.timed_out() {
-                        Ok(RunOutcome::failure(
+                        Ok(RunOutcome::timed_out(
                             control.timeout_message.to_string(),
                             logs_snapshot(&logs),
                         ))
@@ -1917,11 +1949,6 @@ fn json_safe_value<'js>(
     let Some(encoded) = encoded else {
         return Ok((None, None));
     };
-    if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Err(JsonValueError::Limit(format!(
-            "run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit"
-        )));
-    }
     let display: Function<'_> = ctx
         .globals()
         .get("__browserosSafeStringify")
@@ -3033,7 +3060,14 @@ throw new Error('boom');
         assert!(result.is_error);
         assert_eq!(
             result.structured_content,
-            Some(json!({ "ok": false, "logs": ["started"], "error": "run exceeded 60000ms" }))
+            Some(json!({
+                "ok": false,
+                "logs": ["started"],
+                "error": "run exceeded 60000ms",
+                "stage": "run_timeout",
+                "retryable": true,
+                "retryAfterMs": 1000
+            }))
         );
         Ok(())
     }
@@ -3074,7 +3108,14 @@ throw new Error('boom');
             .await?;
             assert_eq!(
                 result.structured_content,
-                Some(json!({ "ok": false, "logs": ["started"], "error": expected }))
+                Some(json!({
+                    "ok": false,
+                    "logs": ["started"],
+                    "error": expected,
+                    "stage": "run_timeout",
+                    "retryable": true,
+                    "retryAfterMs": 1000
+                }))
             );
         }
         let result =
@@ -3101,7 +3142,10 @@ while (true) {}
             Some(json!({
                 "ok": false,
                 "logs": ["before"],
-                "error": "run exceeded 10ms"
+                "error": "run exceeded 10ms",
+                "stage": "run_timeout",
+                "retryable": true,
+                "retryAfterMs": 1000
             }))
         );
         Ok(())
@@ -3126,7 +3170,10 @@ try {
             Some(json!({
                 "ok": false,
                 "logs": [],
-                "error": "run exceeded 10ms"
+                "error": "run exceeded 10ms",
+                "stage": "run_timeout",
+                "retryable": true,
+                "retryAfterMs": 1000
             }))
         );
         Ok(())
@@ -3280,21 +3327,49 @@ try {
     }
 
     #[tokio::test]
-    async fn run_rejects_excessive_return_output_as_structured_error() -> anyhow::Result<()> {
-        let result = run_tool(
-            &format!("return 'x'.repeat({});", MAX_RETURN_VALUE_BYTES + 1),
-            None,
+    async fn run_spills_return_value_over_two_megabytes_without_loss() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "task");
+        let size = 2_000_001;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("return 'x'.repeat({size});") }),
+            &ctx,
         )
-        .await?;
-        assert!(result.is_error);
-        assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "ok": false,
-                "logs": [],
-                "error": format!("run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit")
-            }))
-        );
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error, "{:?}", result.structured_content);
+        let structured = result
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing structured content"))?;
+        assert_eq!(structured["truncated"], json!(true));
+        assert_eq!(structured["ok"], json!(true));
+        assert!(structured.get("value").is_none());
+        let id = structured
+            .pointer("/output/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing saved output id"))?;
+        let read = crate::tools::read_output::read(
+            json!({ "outputId": id, "part": "result.json", "limit": 65536 }),
+            &ctx.output_files,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!read.is_error);
+        // The saved payload holds the full value; listing parts confirms result.json is present.
+        let listed = crate::tools::read_output::read(json!({ "outputId": id }), &ctx.output_files)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let parts = listed
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.pointer("/output/parts"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("missing output parts"))?;
+        assert!(parts.iter().any(|part| part["name"] == "result.json"));
         Ok(())
     }
 

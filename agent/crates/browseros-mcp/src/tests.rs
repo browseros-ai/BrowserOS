@@ -1934,7 +1934,7 @@ async fn diff_formatter_keeps_unchanged_compact() {
     assert_eq!(formatted.text, "no change since last snapshot");
     assert_eq!(
         formatted.structured,
-        json!({ "changed": false, "partial": false })
+        json!({ "changed": false, "partial": false, "truncated": false })
     );
 }
 

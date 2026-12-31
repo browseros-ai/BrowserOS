@@ -198,6 +198,7 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
                             "settled": settled,
                             "contentLength": content_length,
                             "writtenToFile": true,
+                            "truncated": true,
                             "path": path.to_string_lossy()
                         })),
                     )));
@@ -222,6 +223,7 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
                             "settled": settled,
                             "contentLength": content_length,
                             "writtenToFile": false,
+                            "truncated": true,
                             "outputWriteFailed": true,
                             "error": save_error
                         })),
@@ -229,7 +231,14 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
             }
         }
     }
-    let mut structured = json!({ "page": args.page, "changed": moved, "settled": settled });
+    let mut structured = json!({
+        "page": args.page,
+        "changed": moved,
+        "settled": settled,
+        "contentLength": text.len(),
+        "writtenToFile": false,
+        "truncated": false
+    });
     if let (Value::Object(object), Some(value)) = (&mut structured, value) {
         object.insert("value".to_string(), value);
     }

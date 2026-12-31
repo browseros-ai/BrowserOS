@@ -515,6 +515,47 @@ impl OutputStore {
         Ok(Some(output))
     }
 
+    /// Finds the store for the session that owns `id` when it is not the current session.
+    /// Saved output IDs are unguessable UUIDs; a stateless gateway can still retrieve an
+    /// output a previous request published even though the transport session changed.
+    /// Direct `describe`/`read` stay strictly session-scoped; this lookup only resolves
+    /// which session directory contains the referenced output for read-only access.
+    pub async fn locate_any_session(&self, id: &str) -> io::Result<Self> {
+        if self.describe(id).await.is_ok() {
+            return Ok(self.clone());
+        }
+        Uuid::parse_str(id).map_err(|_| unavailable())?;
+        real_dir(&self.root).await?;
+        let mut entries = fs::read_dir(&*self.root).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(encoded) = name.strip_prefix("s-") else {
+                continue;
+            };
+            let Ok(bytes) = decode_session_key(encoded) else {
+                continue;
+            };
+            let Ok(session) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let candidate = Self {
+                session: Arc::from(session),
+                ..self.begin_call()
+            };
+            if real_dir(&entry.path()).await.is_err() {
+                continue;
+            }
+            let manifest = entry.path().join(id).join("manifest.json");
+            if regular_file(&manifest).await.is_ok() && candidate.describe(id).await.is_ok() {
+                return Ok(candidate);
+            }
+        }
+        Err(unavailable())
+    }
+
     pub async fn describe(&self, id: &str) -> io::Result<OutputReference> {
         let directory = self.output_dir(id)?;
         real_dir(&self.root).await?;
@@ -647,6 +688,28 @@ impl OutputStore {
             }
         }
         Ok(())
+    }
+}
+
+fn decode_session_key(encoded: &str) -> io::Result<Vec<u8>> {
+    if encoded.len() % 2 != 0 {
+        return Err(unavailable());
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    let raw = encoded.as_bytes();
+    for pair in raw.chunks_exact(2) {
+        let high = hex_digit(pair[0]).ok_or_else(unavailable)?;
+        let low = hex_digit(pair[1]).ok_or_else(unavailable)?;
+        bytes.push((high << 4) | low);
+    }
+    Ok(bytes)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
     }
 }
 
