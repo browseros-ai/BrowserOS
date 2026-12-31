@@ -242,3 +242,86 @@ fn repairs_all_local_aliases_even_beside_a_foreign_canonical_entry()
     }
     Ok(())
 }
+
+#[test]
+fn unchanged_passes_hit_cache_while_external_edits_and_deletions_heal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let manager = McpManager::new(&state);
+    let config = root.path().join("cursor.json");
+    assert!(
+        manager
+            .reconcile(input(AgentId::Cursor, &config, 9001))?
+            .created
+    );
+    // The repeating 60-second pass sees the same input and file metadata.
+    let cached = manager.reconcile(input(AgentId::Cursor, &config, 9001))?;
+    assert!(cached.connected && !cached.created && !cached.updated);
+
+    // Deleting the config misses the metadata cache and regenerates it.
+    fs::remove_file(&config)?;
+    let recreated = manager.reconcile(input(AgentId::Cursor, &config, 9001))?;
+    assert!(recreated.created);
+    assert!(fs::read_to_string(&config)?.contains("http://127.0.0.1:9001/mcp"));
+
+    // A same-input pass after recreation records the new inode.
+    assert!(
+        manager
+            .reconcile(input(AgentId::Cursor, &config, 9001))?
+            .connected
+    );
+
+    // External endpoint edit is preserved on an unrelated pass, then repaired
+    // when the requested port changes; user options survive.
+    let customized = "{\"custom\":1,\"mcpServers\":{\"browseros-neo\":{\"url\":\"http://127.0.0.1:9001/mcp\",\"disabled\":true}}}\n";
+    fs::write(&config, customized)?;
+    let preserved = manager.reconcile(input(AgentId::Cursor, &config, 9001))?;
+    assert!(preserved.connected && !preserved.updated);
+    assert_eq!(fs::read_to_string(&config)?, customized);
+    // Change length as well as content so the metadata miss is deterministic
+    // even on filesystems with coarse timestamps.
+    let foreign_port = customized
+        .replace("\"custom\":1", "\"custom\":1,\"edited\":true")
+        .replace(":9001/", ":9042/");
+    fs::write(&config, &foreign_port)?;
+    let repaired = manager.reconcile(input(AgentId::Cursor, &config, 9001))?;
+    assert!(repaired.updated);
+    assert_eq!(
+        fs::read_to_string(&config)?,
+        customized.replace("\"custom\":1", "\"custom\":1,\"edited\":true")
+    );
+
+    // Deleting the manifest misses and re-adopts the existing config entry.
+    fs::remove_file(state.join("manifest.json"))?;
+    let readopted = manager.reconcile(input(AgentId::Cursor, &config, 9001))?;
+    assert!(readopted.connected);
+    assert!(state.join("manifest.json").exists());
+    assert_eq!(manager.list_links(Default::default())?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn same_size_rewrite_in_the_same_tick_is_content_checked() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    let manager = McpManager::new(root.path().join("state"));
+    let config = root.path().join("cursor.json");
+    let raw = r#"{"mcpServers":{"browseros-neo":{"url":"http://127.0.0.1:9001/mcp","x":1}}}"#;
+    fs::write(&config, raw)?;
+    assert!(
+        manager
+            .reconcile(input(AgentId::Cursor, &config, 9001))?
+            .connected
+    );
+
+    // Same byte length, same inode and possibly the same timestamp tick:
+    // metadata alone cannot see this edit, so the cache verifies content.
+    let edited = raw.replace(":9001/", ":9002/");
+    assert_eq!(raw.len(), edited.len());
+    fs::write(&config, &edited)?;
+    let repaired = manager.reconcile(input(AgentId::Cursor, &config, 9001))?;
+    assert!(repaired.updated);
+    assert_eq!(fs::read_to_string(&config)?, raw);
+    Ok(())
+}

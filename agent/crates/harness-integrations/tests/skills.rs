@@ -167,7 +167,9 @@ fn installs_updates_repairs_and_preserves_true_no_ops() -> Result<(), Box<dyn st
     assert_eq!(fs::read_to_string(target.join("SKILL.md"))?, "second\n");
     assert!(!target.join("stale.txt").exists());
 
-    fs::write(target.join("SKILL.md"), "user edit")?;
+    // Same byte length as the managed content, so this edit also exercises
+    // content verification inside the timestamp racy window.
+    fs::write(target.join("SKILL.md"), "seconX\n")?;
     let repaired = reconciler.reconcile(
         &spec("second\n")?,
         &agents(&[AgentId::Cursor]),

@@ -1,5 +1,6 @@
 mod catalog;
 mod error;
+mod fingerprint;
 mod mcp;
 mod skills;
 

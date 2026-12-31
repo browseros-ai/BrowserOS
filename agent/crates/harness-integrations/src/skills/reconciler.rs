@@ -3,9 +3,9 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use crate::{
@@ -14,9 +14,10 @@ use crate::{
 };
 
 use super::{
+    cache::{SkillCache, content_hash},
     manifest::{
         MARKER_FILE, OwnershipMarker, SkillManifest, SkillManifestEntry, marker_content,
-        read_manifest, read_marker, write_manifest,
+        write_manifest,
     },
     types::{SkillEnvironment, SkillReconcileOutcome, SkillSpec, SkillWarning, TargetPlatform},
 };
@@ -27,6 +28,8 @@ pub struct SkillReconciler {
     workspace_dir: PathBuf,
     provisioned_roots: Vec<PathBuf>,
     owned_name: Option<String>,
+    /// Shared across clones so the server's per-pass clone keeps cache hits.
+    cache: Arc<SkillCache>,
 }
 
 impl SkillReconciler {
@@ -36,6 +39,7 @@ impl SkillReconciler {
             workspace_dir: workspace_dir.into(),
             provisioned_roots: Vec::new(),
             owned_name: None,
+            cache: Arc::new(SkillCache::default()),
         }
     }
 
@@ -115,7 +119,9 @@ impl SkillReconciler {
             }
             // Ownership proof: only remove directories this product planted under the
             // legacy name. An unreadable or foreign marker leaves the directory alone.
-            let controlled = read_marker(&target)
+            let controlled = self
+                .cache
+                .read_marker(&target)
                 .ok()
                 .flatten()
                 .is_some_and(|marker| marker.controls(legacy_name));
@@ -123,11 +129,12 @@ impl SkillReconciler {
                 continue;
             }
             if remove_path(&target).is_ok() {
+                self.cache.invalidate_target(&target);
                 removed.insert(agent);
             }
         }
 
-        let mut manifest = read_manifest(&self.workspace_dir)?;
+        let mut manifest = self.cache.read_manifest(&self.workspace_dir)?;
         let before = manifest.targets.len();
         // Only drop a legacy record once its directory is actually gone. A directory
         // we could not remove (or could not inspect) still exists, so keeping its
@@ -137,6 +144,7 @@ impl SkillReconciler {
             .retain(|entry| entry.skill_name != legacy_name || entry.target_path.exists());
         if manifest.targets.len() != before {
             write_manifest(&self.workspace_dir, &manifest)?;
+            self.cache.invalidate_manifest(&self.workspace_dir);
         }
         Ok(removed)
     }
@@ -166,7 +174,7 @@ impl SkillReconciler {
         mut replace: impl FnMut(&Path, &SkillSpec, &str) -> std::io::Result<()>,
     ) -> Result<SkillReconcileOutcome, Error> {
         let owns_name = self.owned_name.as_deref() == Some(spec.name.as_str());
-        let original = read_manifest(&self.workspace_dir)?;
+        let original = self.cache.read_manifest(&self.workspace_dir)?;
         let plan = plan_reconciliation(
             &original,
             spec,
@@ -198,7 +206,7 @@ impl SkillReconciler {
                 }
             };
             let marker = if metadata.as_ref().is_some_and(|value| value.is_dir()) {
-                match read_marker(target) {
+                match self.cache.read_marker(target) {
                     Ok(marker) => marker,
                     Err(_) if owns_name => None,
                     Err(error) => {
@@ -236,7 +244,7 @@ impl SkillReconciler {
                 consumers: desired_consumers,
             };
             let actual_hash = if metadata.as_ref().is_some_and(|value| value.is_dir()) {
-                match read_content_hash(&target.join("SKILL.md")) {
+                match self.cache.read_content_hash(&target.join("SKILL.md")) {
                     Ok(hash) => hash,
                     Err(error) => {
                         preserve_original_records.insert(target.clone());
@@ -273,6 +281,7 @@ impl SkillReconciler {
                         } else {
                             outcome.installed += 1;
                         }
+                        self.cache.invalidate_target(target);
                         records.insert(target.clone(), entry);
                     }
                     Err(error) => {
@@ -321,7 +330,7 @@ impl SkillReconciler {
             let marker_controls = if record_controls || owns_name {
                 false
             } else if metadata.as_ref().is_some_and(|value| value.is_dir()) {
-                match read_marker(&target) {
+                match self.cache.read_marker(&target) {
                     Ok(marker) => marker
                         .as_ref()
                         .is_some_and(|marker| marker.controls(&spec.name)),
@@ -348,6 +357,7 @@ impl SkillReconciler {
                 } {
                     Ok(removed) => {
                         outcome.removed += usize::from(removed);
+                        self.cache.invalidate_target(&target);
                         records.remove(&target);
                     }
                     Err(error) => {
@@ -385,6 +395,7 @@ impl SkillReconciler {
         };
         if next != original {
             write_manifest(&self.workspace_dir, &next)?;
+            self.cache.invalidate_manifest(&self.workspace_dir);
         }
         Ok(outcome)
     }
@@ -781,24 +792,6 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     } else {
         fs::remove_file(path)
     }
-}
-
-fn read_content_hash(path: &Path) -> Result<Option<String>, Error> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => return Ok(None),
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::io("inspect", path, error)),
-    }
-    match fs::read(path) {
-        Ok(content) => Ok(Some(content_hash(&content))),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::io("read", path, error)),
-    }
-}
-
-fn content_hash(content: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(content))
 }
 
 fn monotonic_nonce() -> u128 {
