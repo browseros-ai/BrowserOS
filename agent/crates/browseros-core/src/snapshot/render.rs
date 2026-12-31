@@ -1,11 +1,7 @@
-use crate::{
-    FrameId,
-    snapshot::{
-        ax_types::{AxNode, AxValue},
-        refs::{DocumentId, MintRef, RefMap},
-        roles::{is_interactive_role, is_root_role, is_skip_role, is_value_role},
-    },
-};
+use crate::FrameId;
+use crate::snapshot::ax_types::{AxNode, AxValue};
+use crate::snapshot::refs::{DocumentId, MintRef, RefMap};
+use crate::snapshot::roles::{is_interactive_role, is_root_role, is_skip_role, is_value_role};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -50,7 +46,7 @@ pub struct RenderOptions<'a> {
 pub fn render_snapshot<'a>(nodes: &'a [AxNode], opts: &mut RenderOptions<'a>) -> RenderResult {
     let by_id = nodes
         .iter()
-        .map(|node| (node.node_id.clone(), node))
+        .map(|node| (node.node_id.as_str(), node))
         .collect::<HashMap<_, _>>();
     let mut ctx = RenderContext {
         by_id,
@@ -62,7 +58,7 @@ pub fn render_snapshot<'a>(nodes: &'a [AxNode], opts: &mut RenderOptions<'a>) ->
     };
 
     for root_id in entry_node_ids(nodes) {
-        ctx.visit(&root_id, 0, false);
+        ctx.visit(root_id, 0, false);
     }
 
     RenderResult {
@@ -87,9 +83,9 @@ pub fn apply_snapshot_options(text: &str, page_url: &str, options: SnapshotOptio
 }
 
 struct RenderContext<'a, 'b> {
-    by_id: HashMap<String, &'a AxNode>,
+    by_id: HashMap<&'a str, &'a AxNode>,
     /// See [`card_form_scopes`].
-    card_forms: HashSet<String>,
+    card_forms: HashSet<&'a str>,
     /// See [`labels_of_rendered_controls`].
     control_labels: HashSet<i64>,
     lines: Vec<String>,
@@ -107,9 +103,9 @@ impl RenderContext<'_, '_> {
         let role = if node.ignored.unwrap_or(false) {
             None
         } else {
-            str_val(node.role.as_ref())
+            str_ref(node.role.as_ref())
         };
-        let name = str_val(node.name.as_ref()).unwrap_or_default();
+        let name = str_ref(node.name.as_ref()).unwrap_or_default();
         let is_cursor_hit = node.backend_dom_node_id.is_some_and(|id| {
             !self.control_labels.contains(&id)
                 && self
@@ -122,14 +118,14 @@ impl RenderContext<'_, '_> {
         // text children, which a snapshot drops. A nameless target needs them to be read. Only
         // the line shows them: the ref keeps the tree's name, which ref recovery matches.
         let label_text = (is_cursor_hit && name.is_empty())
-            .then(|| match role.as_deref() {
+            .then(|| match role {
                 Some("LabelText") => Some(self.text_of(node, false)),
                 Some(role) if !is_interactive_role(role) => Some(self.text_of(node, true)),
                 _ => None,
             })
             .flatten();
 
-        if is_dropped(role.as_deref(), &name, is_cursor_hit) {
+        if is_dropped(role, name, is_cursor_hit) {
             for child_id in node.child_ids.as_deref().unwrap_or(&[]) {
                 self.visit(child_id, depth, in_card_form);
             }
@@ -140,11 +136,15 @@ impl RenderContext<'_, '_> {
             return;
         };
         let absolute_depth = self.opts.base_depth + depth;
-        if IFRAME_ROLES.contains(&role.as_str()) {
-            let mut line = format!("{}- iframe", "  ".repeat(absolute_depth));
+        if IFRAME_ROLES.contains(&role) {
+            let mut line = String::with_capacity(2 * absolute_depth + 10 + name.len());
+            for _ in 0..absolute_depth {
+                line.push_str("  ");
+            }
+            line.push_str("- iframe");
             if !name.is_empty() {
                 line.push(' ');
-                line.push_str(&json_quote(&name));
+                push_json_quoted(&mut line, name);
             }
             self.lines.push(line);
             if let Some(backend_node_id) = node.backend_dom_node_id {
@@ -157,13 +157,13 @@ impl RenderContext<'_, '_> {
             return;
         }
 
-        let value = self.shown_value(node, &role, &name, in_card_form);
+        let value = self.shown_value(node, role, name, in_card_form);
         let line = format_line(
             node,
-            &role,
+            role,
             LineName {
-                tree: &name,
-                shown: label_text.as_deref().unwrap_or(&name),
+                tree: name,
+                shown: label_text.as_deref().unwrap_or(name),
             },
             absolute_depth,
             value.as_deref(),
@@ -218,17 +218,17 @@ impl RenderContext<'_, '_> {
             if chars > MAX_CHARS {
                 break;
             }
-            let Some(child) = self.by_id.get(&id) else {
+            let Some(child) = self.by_id.get(id.as_str()) else {
                 continue;
             };
             if skip_targets && self.is_target(child) {
                 continue;
             }
-            if str_val(child.role.as_ref()).as_deref() == Some("StaticText") {
+            if str_ref(child.role.as_ref()) == Some("StaticText") {
                 if child.ignored.unwrap_or(false) || (skip_clipped && self.is_clipped(child)) {
                     continue;
                 }
-                for word in str_val(child.name.as_ref())
+                for word in str_ref(child.name.as_ref())
                     .unwrap_or_default()
                     .split_whitespace()
                 {
@@ -266,11 +266,11 @@ impl RenderContext<'_, '_> {
         if node.ignored.unwrap_or(false) {
             return false;
         }
-        let role = str_val(node.role.as_ref()).unwrap_or_default();
-        if role.is_empty() || is_skip_role(&role) || is_root_role(&role) {
+        let role = str_ref(node.role.as_ref()).unwrap_or_default();
+        if role.is_empty() || is_skip_role(role) || is_root_role(role) {
             return false;
         }
-        is_interactive_role(&role)
+        is_interactive_role(role)
             || (!self.control_labels.contains(&id)
                 && self
                     .opts
@@ -291,7 +291,7 @@ fn labels_of_rendered_controls(nodes: &[AxNode]) -> HashSet<i64> {
         .filter(|node| {
             !node.ignored.unwrap_or(false)
                 && node.backend_dom_node_id.is_some()
-                && str_val(node.role.as_ref()).is_some_and(|role| is_interactive_role(&role))
+                && str_ref(node.role.as_ref()).is_some_and(is_interactive_role)
         })
         .filter_map(|node| node.name.as_ref()?.sources.as_ref())
         .flatten()
@@ -307,20 +307,16 @@ fn labels_of_rendered_controls(nodes: &[AxNode]) -> HashSet<i64> {
         .collect()
 }
 
-fn entry_node_ids(nodes: &[AxNode]) -> Vec<String> {
+fn entry_node_ids(nodes: &[AxNode]) -> Vec<&str> {
     let roots = nodes
         .iter()
-        .filter(|node| {
-            str_val(node.role.as_ref())
-                .as_deref()
-                .is_some_and(is_root_role)
-        })
-        .map(|node| node.node_id.clone())
+        .filter(|node| str_ref(node.role.as_ref()).is_some_and(is_root_role))
+        .map(|node| node.node_id.as_str())
         .collect::<Vec<_>>();
     if roots.is_empty() {
         nodes
             .first()
-            .map(|node| vec![node.node_id.clone()])
+            .map(|node| vec![node.node_id.as_str()])
             .unwrap_or_default()
     } else {
         roots
@@ -660,17 +656,20 @@ fn format_line(
     cursor_hit: bool,
     opts: &mut RenderOptions<'_>,
 ) -> String {
-    let mut line = format!("{}- {role}", "  ".repeat(depth));
+    let mut line = String::with_capacity(
+        2 * depth + role.len() + name.shown.len() + value.map_or(0, str::len) + 48,
+    );
+    for _ in 0..depth {
+        line.push_str("  ");
+    }
+    line.push_str("- ");
+    line.push_str(role);
     if !name.shown.is_empty() {
         line.push(' ');
-        line.push_str(&json_quote(name.shown));
+        push_json_quoted(&mut line, name.shown);
     }
 
-    for state in format_states(node) {
-        line.push_str(" [");
-        line.push_str(&state);
-        line.push(']');
-    }
+    push_states(&mut line, node);
 
     let actionable =
         node.backend_dom_node_id.is_some() && (is_interactive_role(role) || cursor_hit);
@@ -698,17 +697,17 @@ fn format_line(
             .unwrap_or_default()
             .iter()
             .find(|property| property.name == "url")
-            .and_then(|property| str_val(Some(&property.value)))
+            .and_then(|property| str_ref(Some(&property.value)))
             .filter(|url| !url.is_empty())
     {
         line.push_str(" [url=");
-        line.push_str(&json_quote(&url));
+        push_json_quoted(&mut line, url);
         line.push(']');
     }
 
     if let Some(value) = value {
         line.push_str(": ");
-        line.push_str(&json_quote(value));
+        push_json_quoted(&mut line, value);
     }
 
     line
@@ -763,7 +762,7 @@ fn is_card_number(digits: &[u32]) -> bool {
 
 /// The nodes whose subtrees are card forms: for each value holding a card
 /// number, its nearest `form` ancestor, or its root when it has none.
-fn card_form_scopes(nodes: &[AxNode]) -> HashSet<String> {
+fn card_form_scopes(nodes: &[AxNode]) -> HashSet<&str> {
     let parents: HashMap<&str, &str> = nodes
         .iter()
         .flat_map(|node| {
@@ -773,14 +772,15 @@ fn card_form_scopes(nodes: &[AxNode]) -> HashSet<String> {
                 .map(move |child| (child.as_str(), node.node_id.as_str()))
         })
         .collect();
-    let roles: HashMap<&str, Option<String>> = nodes
+    let forms: HashSet<&str> = nodes
         .iter()
-        .map(|node| (node.node_id.as_str(), str_val(node.role.as_ref())))
+        .filter(|node| str_ref(node.role.as_ref()) == Some("form"))
+        .map(|node| node.node_id.as_str())
         .collect();
     let mut scopes = HashSet::new();
     for node in nodes {
-        let holds_card = str_val(node.value.as_ref())
-            .and_then(|value| digit_run(&value))
+        let holds_card = str_ref(node.value.as_ref())
+            .and_then(digit_run)
             .is_some_and(|digits| is_card_number(&digits));
         if !holds_card {
             continue;
@@ -792,59 +792,56 @@ fn card_form_scopes(nodes: &[AxNode]) -> HashSet<String> {
                 break;
             };
             scope = parent;
-            if roles
-                .get(scope)
-                .is_some_and(|role| role.as_deref() == Some("form"))
-            {
+            if forms.contains(scope) {
                 break;
             }
         }
-        scopes.insert(scope.to_owned());
+        scopes.insert(scope);
     }
     scopes
 }
 
-fn format_states(node: &AxNode) -> Vec<String> {
-    let mut states = Vec::new();
+fn push_states(line: &mut String, node: &AxNode) {
     for prop in node.properties.as_deref().unwrap_or(&[]) {
         let value = prop.value.value.as_ref();
         match prop.name.as_str() {
             "checked" => {
                 if value == Some(&Value::Bool(true)) {
-                    states.push("checked".to_string());
-                } else if value == Some(&Value::String("mixed".to_string())) {
-                    states.push("indeterminate".to_string());
+                    line.push_str(" [checked]");
+                } else if value.is_some_and(|value| value.as_str() == Some("mixed")) {
+                    line.push_str(" [indeterminate]");
                 }
             }
             "disabled" if value == Some(&Value::Bool(true)) => {
-                states.push("disabled".to_string());
+                line.push_str(" [disabled]");
             }
             "expanded" => {
                 if value == Some(&Value::Bool(true)) {
-                    states.push("expanded".to_string());
+                    line.push_str(" [expanded]");
                 } else if value == Some(&Value::Bool(false)) {
-                    states.push("collapsed".to_string());
+                    line.push_str(" [collapsed]");
                 }
             }
             "required" if value == Some(&Value::Bool(true)) => {
-                states.push("required".to_string());
+                line.push_str(" [required]");
             }
             "selected" if value == Some(&Value::Bool(true)) => {
-                states.push("selected".to_string());
+                line.push_str(" [selected]");
             }
             "level" => {
                 if let Some(value) = value {
-                    states.push(format!("level={}", value_display(value)));
+                    line.push_str(" [level=");
+                    line.push_str(&value_display(value));
+                    line.push(']');
                 }
             }
             _ => {}
         }
     }
-    states
 }
 
-fn str_val(value: Option<&AxValue>) -> Option<String> {
-    value.and_then(|value| value.value.as_ref()?.as_str().map(ToString::to_string))
+fn str_ref(value: Option<&AxValue>) -> Option<&str> {
+    value.and_then(|value| value.value.as_ref()?.as_str())
 }
 
 fn value_display(value: &Value) -> String {
@@ -862,9 +859,25 @@ fn value_display(value: &Value) -> String {
 }
 
 fn json_quote(value: &str) -> String {
-    match serde_json::to_string(value) {
-        Ok(quoted) => quoted,
-        Err(_err) => "\"\"".to_string(),
+    let mut quoted = String::with_capacity(value.len() + 2);
+    push_json_quoted(&mut quoted, value);
+    quoted
+}
+
+/// Appends `value` as a JSON string. A string with no control character, quote or backslash
+/// (all of ordinary page text) needs no escaping.
+fn push_json_quoted(out: &mut String, value: &str) {
+    if value
+        .bytes()
+        .all(|byte| byte >= 0x20 && byte != b'"' && byte != b'\\')
+    {
+        out.push('"');
+        out.push_str(value);
+        out.push('"');
+    } else if let Ok(quoted) = serde_json::to_string(value) {
+        out.push_str(&quoted);
+    } else {
+        out.push_str("\"\"");
     }
 }
 
@@ -892,8 +905,9 @@ mod tests {
         RenderOptions, SnapshotMode, SnapshotOptions, apply_snapshot_options, ref_line,
         render_snapshot,
     };
+    use crate::snapshot::refs::RefMap;
     use crate::snapshot::{
-        AxNode, AxProperty, AxRelatedNode, AxRelatedValue, AxValue, AxValueSource, refs::RefMap,
+        AxNode, AxProperty, AxRelatedNode, AxRelatedValue, AxValue, AxValueSource,
     };
     use serde_json::json;
     use std::collections::HashMap;

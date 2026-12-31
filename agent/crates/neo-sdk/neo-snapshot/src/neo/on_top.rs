@@ -100,6 +100,11 @@ impl<'a> OnTop<'a> {
         Self { first, held }
     }
 
+    /// Whether no node is held, so every child of the page is its own.
+    pub(super) fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
     /// `node`'s children without the held nodes, in document order.
     pub(super) fn children(
         &self,
