@@ -9,6 +9,8 @@ const CONTEXT: usize = 3;
 /// `+`, `-` or a space glued in front, [`CONTEXT`] unchanged lines on each side. Changes whose
 /// context would touch or overlap, six unchanged lines apart or closer, share one hunk.
 pub(super) fn hunks(edits: &[Edit], before: &[&str], after: &[&str]) -> Vec<String> {
+    let before_indents = Indents::of(before);
+    let after_indents = Indents::of(after);
     let mut out: Vec<String> = Vec::new();
     let mut index = 0;
     while let Some(edit) = edits.get(index) {
@@ -33,7 +35,13 @@ pub(super) fn hunks(edits: &[Edit], before: &[&str], after: &[&str]) -> Vec<Stri
         }
         let stop = edits.len().min(end + 1 + CONTEXT);
         let lines = edits.get(start..stop).unwrap_or_default();
-        out.push(block_line(lines, before, after));
+        out.push(block_line(
+            lines,
+            before,
+            after,
+            &before_indents,
+            &after_indents,
+        ));
         for edit in lines {
             let mark = match edit.kind {
                 EditKind::Same => ' ',
@@ -52,29 +60,82 @@ pub(super) fn hunks(edits: &[Edit], before: &[&str], after: &[&str]) -> Vec<Stri
 /// (`@@ main [ref=e293]`), so the agent can snapshot that block by its ref. Looked up in the
 /// current text, or in the earlier one for a hunk that only removes lines; `@@` alone at the top
 /// level.
-fn block_line(lines: &[Edit], before: &[&str], after: &[&str]) -> String {
+fn block_line(
+    lines: &[Edit],
+    before: &[&str],
+    after: &[&str],
+    before_indents: &Indents,
+    after_indents: &Indents,
+) -> String {
     // Kept as the TypeScript has it, though no input reaches it: a hunk starts at a change.
     let Some(first) = lines.iter().find(|edit| edit.kind != EditKind::Same) else {
         return "@@".to_owned();
     };
     let removes_only = lines.iter().all(|edit| edit.kind != EditKind::Added);
-    let (text, position) = if removes_only {
-        (before, first.before)
+    let (text, position, indents) = if removes_only {
+        (before, first.before, before_indents)
     } else {
-        (after, first.after)
+        (after, first.after, after_indents)
     };
     let depth = indent_of(edit_text(first, before, after));
-    for line in text.iter().take(position).rev() {
-        if indent_of(line) < depth {
-            // `.trimStart().replace(/^- /, '').replace(/:$/, '')`: `$` without the `m` flag is
-            // the end of the line only.
-            let name = js::trim_start(line);
-            let name = name.strip_prefix("- ").unwrap_or(name);
-            let name = name.strip_suffix(':').unwrap_or(name);
-            return format!("@@ {name}");
+    // The nearest line above with less indentation: precomputed in one pass over each text,
+    // since every hunk of a big changed region asks the same question. When the line's own
+    // indentation is what the lookup is for (always but a mixed hunk whose first removed line
+    // sat at a different depth), the answer is the previous-smaller chain's last step.
+    let found = if indents.values.get(position).copied() == Some(depth) {
+        indents.previous_smaller.get(position).copied().flatten()
+    } else {
+        let mut found = None;
+        for index in (0..position).rev() {
+            if indents.values.get(index).copied().unwrap_or_default() < depth {
+                found = Some(index);
+                break;
+            }
         }
+        found
+    };
+    if let Some(index) = found
+        && let Some(line) = text.get(index)
+    {
+        // `.trimStart().replace(/^- /, '').replace(/:$/, '')`: `$` without the `m` flag is the
+        // end of the line only.
+        let name = js::trim_start(line);
+        let name = name.strip_prefix("- ").unwrap_or(name);
+        let name = name.strip_suffix(':').unwrap_or(name);
+        return format!("@@ {name}");
     }
     "@@".to_owned()
+}
+
+/// Each line's leading whitespace in UTF-16 units, and the nearest line above it with less
+/// indentation.
+struct Indents {
+    values: Vec<usize>,
+    previous_smaller: Vec<Option<usize>>,
+}
+
+impl Indents {
+    fn of(lines: &[&str]) -> Self {
+        let values: Vec<usize> = lines.iter().map(|line| indent_of(line)).collect();
+        let mut previous_smaller = vec![None; values.len()];
+        let mut open: Vec<usize> = Vec::new();
+        for (index, &value) in values.iter().enumerate() {
+            while let Some(&top) = open.last() {
+                if values.get(top).copied().unwrap_or_default() < value {
+                    break;
+                }
+                open.pop();
+            }
+            if let Some(slot) = previous_smaller.get_mut(index) {
+                *slot = open.last().copied();
+            }
+            open.push(index);
+        }
+        Self {
+            values,
+            previous_smaller,
+        }
+    }
 }
 
 /// The line an edit prints: the current text's for an added line, the earlier text's otherwise.
