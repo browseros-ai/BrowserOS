@@ -20,6 +20,11 @@ export default defineContentScript({
     // including the last batch emitted by buffer.close().
     const persistence = createRecorderPersistence()
     const buffer = createRecorderBuffer({
+      // A busy page emits many small DOM-mutation events per frame. Flushing
+      // every 200 events cuts extension-message, background-IDB and ingest POST
+      // frequency about 4x versus the 50-event default, while the 2.5 s timer
+      // still bounds how long an event stays in page memory.
+      flushAtSize: 200,
       send(ndjson, hasGap) {
         if (ctx.isInvalid) return
         try {

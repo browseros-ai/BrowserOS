@@ -440,6 +440,81 @@ describe('createRecordingsRelay', () => {
     ).toBe(true)
   })
 
+  it('loads the outbox queue once and commits multi-line messages in one bulk write', async () => {
+    const outbox = createMemoryOutbox()
+    let listCalls = 0
+    let addCalls = 0
+    let addManyCalls = 0
+    const list = outbox.list.bind(outbox)
+    const add = outbox.add.bind(outbox)
+    outbox.list = async () => {
+      listCalls += 1
+      return list()
+    }
+    outbox.add = async (batch) => {
+      addCalls += 1
+      await add(batch)
+    }
+    outbox.addMany = async (batches) => {
+      addManyCalls += 1
+      for (const batch of batches) await add(batch)
+    }
+    const relay = createRecordingsRelay({
+      outbox,
+      resolveServerBaseUrl: async () => serverBaseUrl,
+      fetch: async (input, init) => {
+        if (asRequest(input, init).url.endsWith('/api/v1/system')) {
+          return systemResponse()
+        }
+        return Response.json({ accepted: 1 })
+      },
+      warn: () => {},
+    })
+
+    await relay.post(1, documentIds.retrying, '{"a":1}\n{"a":2}')
+    await relay.post(1, documentIds.retrying, '{"a":3}')
+
+    expect(listCalls).toBe(1)
+    expect(addManyCalls).toBe(2)
+    expect(addCalls).toBe(0)
+    expect(outbox.batches).toEqual([])
+  })
+
+  it('caches durable gap reads per document until a gap mutation invalidates them', async () => {
+    const outbox = createMemoryOutbox()
+    let getGapCalls = 0
+    const getGap = outbox.getGap.bind(outbox)
+    outbox.getGap = async (documentId) => {
+      getGapCalls += 1
+      return getGap(documentId)
+    }
+    const gapHeaders: string[] = []
+    const relay = createRecordingsRelay({
+      outbox,
+      resolveServerBaseUrl: async () => serverBaseUrl,
+      fetch: async (input, init) => {
+        const request = asRequest(input, init)
+        if (request.url.endsWith('/api/v1/system')) return systemResponse()
+        gapHeaders.push(requestHeader(request, 'X-Recording-Has-Gap'))
+        return Response.json({ accepted: 1 })
+      },
+      warn: () => {},
+    })
+
+    await relay.post(3, documentIds.gap, 'one')
+    await relay.post(3, documentIds.gap, 'two')
+    expect(getGapCalls).toBe(1)
+    expect(gapHeaders).toEqual(['', ''])
+
+    await relay.post(3, documentIds.gap, 'three', true)
+    expect(getGapCalls).toBe(2)
+    await relay.post(3, documentIds.gap, 'four')
+
+    expect(getGapCalls).toBe(2)
+    expect(gapHeaders).toEqual(['', '', 'true', ''])
+    expect(outbox.gaps.size).toBe(0)
+  })
+
   it('drops a server-rejected oversized event but marks the next batch gapped', async () => {
     const outbox = createMemoryOutbox()
     const gapHeaders: string[] = []
