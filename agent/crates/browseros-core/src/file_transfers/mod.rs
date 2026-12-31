@@ -51,6 +51,14 @@ impl FileTransfers {
         let session = self.view.page_session(page).await?.session;
         self.state.lease_interception(&session).await
     }
+    /// Changes whenever chooser or interception state moves (a chooser opens or is consumed,
+    /// interception is armed, released or fails). Subscribe before dispatching input so a
+    /// notification that arrives before the wait still wakes it.
+    #[must_use]
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state.changes()
+    }
+
     /// Observe without changing Chrome's destination or collision handling. Enabling events
     /// is connection/context setup, serialized across callers rather than toggled per click.
     async fn enable_downloads(&self) -> Result<(), CoreError> {

@@ -1115,13 +1115,16 @@ impl BrowserBridge {
         F: Future<Output = Result<T, browseros_core::CoreError>>,
     {
         let signals = self.ctx.browser.signals().clone();
+        let files = self.ctx.browser.files();
         let page = page_id.clone();
+        let mut dialog_changes = signals.dialog_changes();
+        let mut chooser_changes = files.changes();
         let dialog = async move {
-            while signals.pending_dialog(&page).is_none() {
-                if self
-                    .ctx
-                    .browser
-                    .files()
+            loop {
+                if signals.pending_dialog(&page).is_some() {
+                    break;
+                }
+                if files
                     .pending_chooser(page.clone())
                     .await
                     .map_err(|error| error.to_string())?
@@ -1129,7 +1132,18 @@ impl BrowserBridge {
                 {
                     break;
                 }
-                sleep(Duration::from_millis(25)).await;
+                tokio::select! {
+                    result = dialog_changes.changed() => {
+                        if result.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    result = chooser_changes.changed() => {
+                        if result.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
             }
             Ok::<(), String>(())
         };
@@ -2463,6 +2477,36 @@ mod tests {
             .await
             .map_err(|message| anyhow::anyhow!(message))?;
         assert!(outcome.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn race_input_wakes_when_a_dialog_opens_mid_action() -> anyhow::Result<()> {
+        let connection = Arc::new(RunFakeConnection::new());
+        let ctx = test_ctx_for(connection.clone(), BrowserToolDefaults::default());
+        ctx.browser
+            .signals()
+            .attach_page(PageId(1), SessionId::from("session-1"));
+        let emitter = connection.clone();
+        let opening = tokio::spawn(async move {
+            sleep(Duration::from_millis(20)).await;
+            emitter.emit(
+                "Page.javascriptDialogOpening",
+                json!({ "type": "confirm", "message": "sure?" }),
+                Some("session-1"),
+            );
+        });
+        let bridge = test_bridge(ctx);
+        let outcome = bridge
+            .race_input(
+                &PageId(1),
+                false,
+                futures_util::future::pending::<Result<(), browseros_core::CoreError>>(),
+            )
+            .await
+            .map_err(|message| anyhow::anyhow!(message))?;
+        assert!(outcome.is_none());
+        opening.await?;
         Ok(())
     }
 

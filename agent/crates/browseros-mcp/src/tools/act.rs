@@ -13,7 +13,6 @@ use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
 
 const DESCRIPTION: &str = "\
 Act on the page using refs from the last snapshot. \
@@ -243,9 +242,15 @@ fn handler<'a>(
             // (#2780).
             let signals = ctx.browser.signals().clone();
             let watched = page_id.clone();
+            let mut dialog_changes = signals.dialog_changes();
             let dialog = async move {
-                while signals.pending_dialog(&watched).is_none() {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                loop {
+                    if signals.pending_dialog(&watched).is_some() {
+                        break;
+                    }
+                    if dialog_changes.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
                 }
             };
             tokio::select! {

@@ -182,6 +182,9 @@ struct HarnessConnection {
     framed: AtomicBool,
     /// Fail every accessibility read of the framed page's second iframe, `frame-b`.
     fail_frame_b: AtomicBool,
+    /// Reply to the in-page `wait` watcher, and how long the harness takes to deliver it.
+    wait_reply: Mutex<Value>,
+    wait_delay_ms: AtomicU64,
 }
 
 impl HarnessConnection {
@@ -206,6 +209,8 @@ impl HarnessConnection {
             http_status: Mutex::new(Value::Null),
             framed: AtomicBool::new(false),
             fail_frame_b: AtomicBool::new(false),
+            wait_reply: Mutex::new(json!({ "result": { "value": false } })),
+            wait_delay_ms: AtomicU64::new(0),
         })
     }
 
@@ -454,6 +459,18 @@ impl CdpConnection for HarnessConnection {
                         .is_some_and(|expression| expression.contains("responseStatus")) =>
                 {
                     Ok(json!({ "result": { "value": Self::get(&self.http_status) } }))
+                }
+                "Runtime.evaluate"
+                    if params
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .is_some_and(|expression| expression.contains("MutationObserver")) =>
+                {
+                    let delay = self.wait_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    Ok(Self::get(&self.wait_reply))
                 }
                 "Runtime.evaluate" => Ok(json!({ "result": { "value": 0 } })),
                 "Input.dispatchKeyEvent" => {
@@ -1489,6 +1506,166 @@ async fn alert_auto_accept_note_is_prepended_to_next_page_response() {
     let text = result_text(&result);
     assert!(text.starts_with("[page 1 dismissed an alert: \"Saved\"]"));
     assert!(text.contains("waited 0ms"));
+}
+
+#[tokio::test]
+async fn wait_selector_and_text_resolve_from_one_event_driven_evaluation() {
+    for (kind, value, predicate) in [
+        ("selector", ".ready", "document.querySelector(\".ready\")"),
+        ("text", "Done", "document.body.innerText"),
+    ] {
+        let (ctx, connection, page) = harness_ctx().await;
+        *connection
+            .wait_reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            json!({ "result": { "value": true } });
+        let wait = tool_by_name("wait");
+        let result = execute_tool(
+            &wait,
+            json!({ "page": page, "for": kind, "value": value, "timeout": 1500 }),
+            &ctx,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("wait should return a tool result: {err}"));
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|structured| structured.get("matched")),
+            Some(&json!(true))
+        );
+        assert!(result_text(&result).contains(&format!("matched ({kind})")));
+        let evaluations: Vec<_> = connection
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == "Runtime.evaluate")
+            .collect();
+        assert_eq!(
+            evaluations.len(),
+            1,
+            "one watcher evaluation, {evaluations:?}"
+        );
+        let expression = evaluations[0].params["expression"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(expression.contains("MutationObserver"));
+        assert!(expression.contains("setInterval(()=>{if(check())finish(true);},300)"));
+        assert!(expression.contains("finish(check()),1500)"));
+        assert!(expression.contains(predicate));
+        assert!(expression.contains(value));
+    }
+}
+
+#[tokio::test]
+async fn wait_timeout_and_cancellation_race_the_in_page_watcher() {
+    let (ctx, connection, page) = harness_ctx().await;
+    *connection
+        .wait_reply
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        json!({ "result": { "value": false } });
+    connection.wait_delay_ms.store(5_000, Ordering::SeqCst);
+    let wait = tool_by_name("wait");
+    let started = std::time::Instant::now();
+    let result = execute_tool(
+        &wait,
+        json!({ "page": page, "for": "selector", "value": "#never", "timeout": 40 }),
+        &ctx,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("wait should return a tool result: {err}"));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(30) && elapsed < Duration::from_millis(1_000),
+        "timed out after {elapsed:?}"
+    );
+    assert_eq!(
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|structured| structured.get("matched")),
+        Some(&json!(false))
+    );
+    assert!(result_text(&result).contains("timed out after 40ms waiting for selector"));
+
+    // Cancelling while the watcher is pending aborts the wait promptly.
+    let (ctx, connection, page) = harness_ctx().await;
+    connection.wait_delay_ms.store(5_000, Ordering::SeqCst);
+    let cancel = ctx.cancel.clone();
+    let task = tokio::spawn(async move {
+        let wait = tool_by_name("wait");
+        execute_tool(
+            &wait,
+            json!({ "page": page, "for": "text", "value": "never", "timeout": 30000 }),
+            &ctx,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    cancel.cancel();
+    let outcome = task
+        .await
+        .unwrap_or_else(|err| panic!("wait task panicked: {err}"));
+    assert!(matches!(
+        outcome,
+        Err(crate::framework::ToolError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn wait_invalid_selector_counts_as_unmatched_and_zero_timeout_skips_evaluation() {
+    let (ctx, connection, page) = harness_ctx().await;
+    let wait = tool_by_name("wait");
+    let result = execute_tool(
+        &wait,
+        json!({ "page": page, "for": "selector", "value": "[", "timeout": 20 }),
+        &ctx,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("wait should return a tool result: {err}"));
+    assert_eq!(
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|structured| structured.get("matched")),
+        Some(&json!(false))
+    );
+    let expression = connection
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "Runtime.evaluate")
+        .and_then(|call| call.params["expression"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert!(
+        expression.contains(
+            "try { return !!document.querySelector(\"[\"); } catch (_) { return false; }"
+        )
+    );
+    assert!(expression.contains("MutationObserver"));
+
+    let (ctx, connection, page) = harness_ctx().await;
+    let wait = tool_by_name("wait");
+    let result = execute_tool(
+        &wait,
+        json!({ "page": page, "for": "selector", "value": "#ready", "timeout": 0.4 }),
+        &ctx,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("wait should return a tool result: {err}"));
+    assert_eq!(
+        result
+            .structured_content
+            .as_ref()
+            .and_then(|structured| structured.get("matched")),
+        Some(&json!(false))
+    );
+    assert!(!connection.calls().iter().any(|call| {
+        call.method == "Runtime.evaluate"
+            && call.params["expression"]
+                .as_str()
+                .is_some_and(|expression| expression.contains("MutationObserver"))
+    }));
 }
 
 #[tokio::test]

@@ -190,6 +190,8 @@ pub struct PageSignals {
     /// Bumped after every recorded document event, on any page. Waiters re-read their own
     /// page's state when it moves; scoped projections share it with the source.
     document_changes: Arc<watch::Sender<u64>>,
+    /// Bumped whenever a pending JavaScript dialog is recorded or cleared on any page.
+    dialog_changes: Arc<watch::Sender<u64>>,
     /// Who holds `Runtime` on, per session. Lives here because `harvest_console` toggles the
     /// domain itself and must leave it on under a lease; projections share the source's.
     runtime: Arc<RuntimeLeases>,
@@ -203,6 +205,7 @@ impl PageSignals {
             state: Arc::new(Mutex::new(SignalsState::default())),
             scope: None,
             document_changes: Arc::new(watch::channel(0).0),
+            dialog_changes: Arc::new(watch::channel(0).0),
             runtime: RuntimeLeases::new(),
         });
         Self::spawn_event_listener(signals.clone());
@@ -217,6 +220,7 @@ impl PageSignals {
             state: source.state.clone(),
             scope: Some(scope),
             document_changes: source.document_changes.clone(),
+            dialog_changes: source.dialog_changes.clone(),
             runtime: source.runtime.clone(),
         })
     }
@@ -235,25 +239,35 @@ impl PageSignals {
         if self.scope.is_some() {
             return;
         }
-        let mut state = self.state();
-        state
-            .pages
-            .entry(page_id.clone())
-            .or_default()
-            .pending_dialog = None;
-        state.sessions.insert(session_id, page_id);
+        {
+            let mut state = self.state();
+            state
+                .pages
+                .entry(page_id.clone())
+                .or_default()
+                .pending_dialog = None;
+            state.sessions.insert(session_id, page_id);
+        }
+        self.notify_dialog_changed();
     }
 
     pub fn detach_session(&self, session_id: &SessionId) {
         if self.scope.is_some() {
             return;
         }
-        let mut state = self.state();
-        let Some(page_id) = state.sessions.remove(session_id) else {
-            return;
+        let cleared = {
+            let mut state = self.state();
+            let Some(page_id) = state.sessions.remove(session_id) else {
+                return;
+            };
+            state
+                .pages
+                .get_mut(&page_id)
+                .and_then(|page| page.pending_dialog.take())
+                .is_some()
         };
-        if let Some(page) = state.pages.get_mut(&page_id) {
-            page.pending_dialog = None;
+        if cleared {
+            self.notify_dialog_changed();
         }
     }
 
@@ -261,9 +275,17 @@ impl PageSignals {
         if self.scope.is_some() {
             return;
         }
-        let mut state = self.state();
-        state.sessions.retain(|_, existing| existing != page_id);
-        state.pages.remove(page_id);
+        let cleared = {
+            let mut state = self.state();
+            state.sessions.retain(|_, existing| existing != page_id);
+            state
+                .pages
+                .remove(page_id)
+                .is_some_and(|page| page.pending_dialog.is_some())
+        };
+        if cleared {
+            self.notify_dialog_changed();
+        }
     }
 
     #[must_use]
@@ -287,9 +309,28 @@ impl PageSignals {
         if self.scope.is_some() {
             return;
         }
-        if let Some(page) = self.state().pages.get_mut(page_id) {
-            page.pending_dialog = None;
+        let cleared = self
+            .state()
+            .pages
+            .get_mut(page_id)
+            .and_then(|page| page.pending_dialog.take())
+            .is_some();
+        if cleared {
+            self.notify_dialog_changed();
         }
+    }
+
+    /// Changes whenever a pending JavaScript dialog is recorded or cleared on any page.
+    /// Subscribe before reading [`Self::pending_dialog`] so a dialog opening between the
+    /// read and the wait still wakes the waiter.
+    #[must_use]
+    pub fn dialog_changes(&self) -> watch::Receiver<u64> {
+        self.dialog_changes.subscribe()
+    }
+
+    fn notify_dialog_changed(&self) {
+        self.dialog_changes
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
     }
 
     #[must_use]
@@ -600,8 +641,11 @@ impl PageSignals {
             self.accept_alert(session_id).await;
             return;
         }
-        let mut state = self.state();
-        state.pages.entry(page_id).or_default().pending_dialog = Some(dialog);
+        {
+            let mut state = self.state();
+            state.pages.entry(page_id).or_default().pending_dialog = Some(dialog);
+        }
+        self.notify_dialog_changed();
     }
 
     fn handle_dialog_closed(&self, event: &CdpEvent) {
@@ -650,13 +694,19 @@ impl PageSignals {
     }
 
     fn record_alert_note(&self, page_id: &PageId, message: String) {
-        let mut state = self.state();
-        let page = state.pages.entry(page_id.clone()).or_default();
-        page.pending_dialog = None;
-        if page.alert_notes.len() == ALERT_NOTE_CAPACITY {
-            page.alert_notes.pop_front();
+        let cleared = {
+            let mut state = self.state();
+            let page = state.pages.entry(page_id.clone()).or_default();
+            let cleared = page.pending_dialog.take().is_some();
+            if page.alert_notes.len() == ALERT_NOTE_CAPACITY {
+                page.alert_notes.pop_front();
+            }
+            page.alert_notes.push_back(message);
+            cleared
+        };
+        if cleared {
+            self.notify_dialog_changed();
         }
-        page.alert_notes.push_back(message);
     }
 
     fn push_console_entry(&self, page_id: &PageId, mut entry: ConsoleEntry) {
@@ -1213,6 +1263,24 @@ mod tests {
         connection.emit("Page.domContentEventFired", json!({}), Some("session-7"));
         let woke = tokio::time::timeout(Duration::from_secs(1), changes.changed()).await;
         assert!(matches!(woke, Ok(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn dialog_events_wake_a_waiter_before_and_after_the_dialog_closes() {
+        let (signals, connection, page_id) = harness();
+        let mut changes = signals.dialog_changes();
+        connection.emit(
+            "Page.javascriptDialogOpening",
+            json!({ "type": "confirm", "message": "Leave site?" }),
+            Some("session-7"),
+        );
+        let woke = tokio::time::timeout(Duration::from_secs(1), changes.changed()).await;
+        assert!(matches!(woke, Ok(Ok(()))));
+        assert!(signals.pending_dialog(&page_id).is_some());
+        connection.emit("Page.javascriptDialogClosed", json!({}), Some("session-7"));
+        let woke = tokio::time::timeout(Duration::from_secs(1), changes.changed()).await;
+        assert!(matches!(woke, Ok(Ok(()))));
+        assert!(signals.pending_dialog(&page_id).is_none());
     }
 
     #[tokio::test]
