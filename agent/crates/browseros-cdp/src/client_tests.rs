@@ -14,6 +14,25 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
+#[test]
+fn connect_options_full_struct_literal_stays_source_compatible() {
+    let options = ConnectOptions {
+        port: 9222,
+        host: Some("127.0.0.1".to_string()),
+        connect_timeout: Duration::from_secs(1),
+        connect_retry_delay: Duration::from_secs(2),
+        reconnect_delay: Duration::from_secs(3),
+        keepalive_interval: Duration::from_secs(4),
+        keepalive_timeout: Duration::from_secs(5),
+        link_check_interval: Duration::from_secs(6),
+        request_timeout: Duration::from_secs(7),
+        connect_max_retries: 1,
+        reconnect_max_retries: 2,
+        reconnect_policy: ReconnectPolicy::KeepTrying,
+    };
+    assert_eq!(options.port, 9222);
+}
+
 /// Each accepted socket represents a fresh browser with the same window ID.
 /// Servers belong to the test runtime and are aborted together on fixture drop.
 struct LoopbackBrowser {
@@ -94,19 +113,21 @@ impl LoopbackBrowser {
     }
 
     async fn connect_with_limits(&self, limits: CdpLimits) -> CdpClient {
-        CdpClient::connect(ConnectOptions {
-            host: Some("127.0.0.1".to_string()),
-            connect_timeout: Duration::from_secs(2),
-            request_timeout: Duration::from_secs(2),
-            // The test drives the production reopen path explicitly, so neither
-            // keepalive traffic nor a supervisor retry can alter its schedule.
-            keepalive_interval: Duration::from_secs(3600),
-            reconnect_delay: Duration::from_secs(3600),
-            link_check_interval: Duration::from_secs(3600),
-            reconnect_policy: ReconnectPolicy::KeepTrying,
+        CdpClient::connect_with_limits(
+            ConnectOptions {
+                host: Some("127.0.0.1".to_string()),
+                connect_timeout: Duration::from_secs(2),
+                request_timeout: Duration::from_secs(2),
+                // The test drives the production reopen path explicitly, so neither
+                // keepalive traffic nor a supervisor retry can alter its schedule.
+                keepalive_interval: Duration::from_secs(3600),
+                reconnect_delay: Duration::from_secs(3600),
+                link_check_interval: Duration::from_secs(3600),
+                reconnect_policy: ReconnectPolicy::KeepTrying,
+                ..ConnectOptions::new(self.discovery_port)
+            },
             limits,
-            ..ConnectOptions::new(self.discovery_port)
-        })
+        )
         .await
         .unwrap_or_else(|err| panic!("connect loopback browser: {err}"))
     }

@@ -101,8 +101,6 @@ pub struct ConnectOptions {
     pub connect_max_retries: usize,
     pub reconnect_max_retries: usize,
     pub reconnect_policy: ReconnectPolicy,
-    /// Frame, reply, broadcast, targeted-channel and pending-request bounds for this connection.
-    pub limits: CdpLimits,
 }
 
 impl ConnectOptions {
@@ -130,7 +128,6 @@ impl Default for ConnectOptions {
             connect_max_retries: 3,
             reconnect_max_retries: 3,
             reconnect_policy: ReconnectPolicy::Exit(1),
-            limits: CdpLimits::from_env(),
         }
     }
 }
@@ -142,6 +139,8 @@ pub struct CdpClient {
 
 struct Inner {
     opts: ConnectOptions,
+    /// Frame, reply, broadcast, targeted-channel and pending-request bounds for this connection.
+    limits: CdpLimits,
     next_id: AtomicU64,
     /// Never held across an await: insertion and removal are synchronous map operations, so
     /// the reader loop and concurrent senders do not queue on a timer-driven lock.
@@ -212,12 +211,24 @@ struct BroadcastState {
 }
 
 impl CdpClient {
+    /// Connects with the protocol bounds from [`CdpLimits::from_env`]. [`ConnectOptions`] stays
+    /// byte-for-byte source-compatible with struct literals that list only its original fields;
+    /// callers that need explicit per-connection limits use [`Self::connect_with_limits`].
     pub async fn connect(opts: ConnectOptions) -> Result<Self, CdpError> {
-        let capacity = opts.limits.broadcast_capacity();
-        let targeted = TargetedEvents::new(opts.limits.clone());
+        Self::connect_with_limits(opts, CdpLimits::from_env()).await
+    }
+
+    /// Connects with explicit [`CdpLimits`] instead of reading the `NEO_CDP_*` environment.
+    pub async fn connect_with_limits(
+        opts: ConnectOptions,
+        limits: CdpLimits,
+    ) -> Result<Self, CdpError> {
+        let capacity = limits.broadcast_capacity();
+        let targeted = TargetedEvents::new(limits.clone());
         let (events_tx, _) = broadcast::channel(capacity);
         let inner = Arc::new(Inner {
             opts,
+            limits,
             next_id: AtomicU64::new(1),
             pending: std::sync::Mutex::new(HashMap::new()),
             sink: Mutex::new(None),
@@ -597,7 +608,7 @@ impl CdpClient {
     /// The limits this client was configured with.
     #[must_use]
     pub fn limits(&self) -> &CdpLimits {
-        &self.inner.opts.limits
+        &self.inner.limits
     }
 
     /// In-flight requests waiting for a reply on the current connection.
@@ -633,16 +644,16 @@ impl CdpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         CdpStats {
             pending,
-            pending_limit: self.inner.opts.limits.max_pending,
+            pending_limit: self.inner.limits.max_pending,
             pending_rejected_total: self.inner.pending_rejected.load(Ordering::Relaxed),
             broadcast_retained_events: broadcast.ring.len(),
             broadcast_retained_bytes: broadcast.retained_bytes,
-            broadcast_capacity: self.inner.opts.limits.broadcast_capacity(),
-            broadcast_bytes_limit: self.inner.opts.limits.broadcast_bytes,
+            broadcast_capacity: self.inner.limits.broadcast_capacity(),
+            broadcast_bytes_limit: self.inner.limits.broadcast_bytes,
             broadcast_suppressed_total: broadcast.suppressed_total,
             broadcast_suppressed_bytes_total: broadcast.suppressed_bytes_total,
-            max_control_frame_bytes: self.inner.opts.limits.max_control_frame_bytes,
-            max_reply_message_bytes: self.inner.opts.limits.max_reply_message_bytes,
+            max_control_frame_bytes: self.inner.limits.max_control_frame_bytes,
+            max_reply_message_bytes: self.inner.limits.max_reply_message_bytes,
             frames_rejected_total: self.inner.frames_rejected.load(Ordering::Relaxed),
             messages_received_total: self.inner.messages_received.load(Ordering::Relaxed),
             replies_received_bytes_total: self.inner.replies_received_bytes.load(Ordering::Relaxed),
@@ -662,7 +673,7 @@ impl CdpClient {
         message: Message,
         deadline: ReplyDeadline,
     ) -> Result<RawReply, CdpError> {
-        let control_limit = self.inner.opts.limits.max_control_frame_bytes;
+        let control_limit = self.inner.limits.max_control_frame_bytes;
         if control_limit > 0 {
             let bytes = message_bytes(&message);
             if bytes > control_limit {
@@ -686,7 +697,7 @@ impl CdpClient {
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let limit = self.inner.opts.limits.max_pending;
+            let limit = self.inner.limits.max_pending;
             if limit > 0 && map.len() >= limit {
                 self.inner.pending_rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(CdpError::TooManyPending);
@@ -768,7 +779,7 @@ fn open_socket(inner: Arc<Inner>) -> BoxFuture<'static, Result<(), CdpError>> {
     Box::pin(async move {
         let last_host = inner.last_host.lock().await.clone();
         let (url, host) = discover_websocket_url(&inner.opts, last_host).await?;
-        let ws = connect_websocket(&url, inner.opts.connect_timeout, &inner.opts.limits).await?;
+        let ws = connect_websocket(&url, inner.opts.connect_timeout, &inner.limits).await?;
         *inner.last_host.lock().await = Some(host);
 
         if let Some(handle) = inner.reader_task.lock().await.take() {
@@ -989,8 +1000,8 @@ fn closed(frame: Option<CloseFrame>) -> ConnectionLoss {
 async fn handle_text_message(inner: &Arc<Inner>, text: &Utf8Bytes) {
     let message_bytes = text.len();
     inner.messages_received.fetch_add(1, Ordering::Relaxed);
-    let control_limit = inner.opts.limits.max_control_frame_bytes;
-    let reply_limit = inner.opts.limits.max_reply_message_bytes;
+    let control_limit = inner.limits.max_control_frame_bytes;
+    let reply_limit = inner.limits.max_reply_message_bytes;
     let exceeds_control = control_limit > 0 && message_bytes > control_limit;
     let exceeds_reply = reply_limit > 0 && message_bytes > reply_limit;
     if exceeds_control || exceeds_reply {
@@ -1081,7 +1092,7 @@ async fn handle_text_message(inner: &Arc<Inner>, text: &Utf8Bytes) {
 /// event admitted to the broadcast under the count's lock so `events_counted` still subscribes
 /// between two broadcasts.
 fn broadcast_event(inner: &Arc<Inner>, event: CdpEvent, bytes: usize) {
-    let limits = &inner.opts.limits;
+    let limits = &inner.limits;
     let mut count = inner
         .events_broadcast
         .lock()
