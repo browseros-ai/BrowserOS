@@ -143,12 +143,16 @@ pub struct Swept {
     pub screenshots: u64,
 }
 
+/// The default SQLite connection pool size for the reader/writer pool.
+pub const DEFAULT_SQLITE_POOL_MAX: u32 = 4;
+
 /// Reads the trace file and the screenshots beside it. Cheap to clone.
 #[derive(Clone)]
 pub struct TraceStore {
     db: DatabaseConnection,
     files: ShotFiles,
     outputs: RunOutputs,
+    pool_max: u32,
 }
 
 impl TraceStore {
@@ -168,6 +172,16 @@ impl TraceStore {
     /// When the file cannot be opened, its log is damaged ([`TraceError::DamagedLog`]), or it
     /// holds a newer schema than this build knows.
     pub async fn open(path: &Path) -> Result<Self, TraceError> {
+        Self::open_with_pool_max(path, DEFAULT_SQLITE_POOL_MAX).await
+    }
+
+    /// Opens the trace file with an explicit maximum SQLite pool connection count
+    /// (`NEO_TRACE_SQLITE_POOL_MAX`); `0` is treated as `1`.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub async fn open_with_pool_max(path: &Path, pool_max: u32) -> Result<Self, TraceError> {
+        let pool_max = pool_max.max(1);
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -209,14 +223,21 @@ impl TraceStore {
         // first use, after the failure/replacement boundary has been passed.
         let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(
             SqlitePoolOptions::new()
-                .max_connections(4)
+                .max_connections(pool_max)
                 .connect_lazy_with(options.synchronous(SqliteSynchronous::Normal)),
         );
         Ok(Self {
             db,
             files: ShotFiles::beside(path),
             outputs: RunOutputs::beside(path),
+            pool_max,
         })
+    }
+
+    /// The configured maximum SQLite pool connections.
+    #[must_use]
+    pub fn pool_max(&self) -> u32 {
+        self.pool_max
     }
 
     pub(crate) fn db(&self) -> &DatabaseConnection {
@@ -775,7 +796,7 @@ mod tests {
     use browseros_core::TabId;
     use sea_orm::{DbBackend, QueryTrait};
 
-    use super::{TraceStore, open_writes_select, summary_select};
+    use super::{DEFAULT_SQLITE_POOL_MAX, TraceStore, open_writes_select, summary_select};
     use crate::storage::test_faults;
 
     #[test]
@@ -812,6 +833,27 @@ mod tests {
         assert!(
             plan.contains("operations_open_by_tab"),
             "lock settling must not scan tab history: {plan}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trace_store_pool_size_is_configurable_and_clamped_to_one() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let default = TraceStore::open(&dir.path().join("default.db")).await?;
+        assert_eq!(
+            default.pool_max(),
+            DEFAULT_SQLITE_POOL_MAX,
+            "the default keeps the bounded four-connection pool"
+        );
+        let two = TraceStore::open_with_pool_max(&dir.path().join("two.db"), 2).await?;
+        assert_eq!(two.pool_max(), 2);
+        let zero = TraceStore::open_with_pool_max(&dir.path().join("zero.db"), 0).await?;
+        assert_eq!(
+            zero.pool_max(),
+            1,
+            "a zero pool setting is clamped to one connection"
         );
         Ok(())
     }

@@ -1,8 +1,9 @@
 //! `requestId` admission: a repeat never runs again.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 use super::{RunHandle, RunMeta, RunReply, Waiter};
-use crate::config::Defaults;
+use crate::config::{Defaults, ReplayBudgetConfig, ReplayBudgetMode};
 use crate::dispatch::{ErrorCode, OperationError};
 
 /// Decides whether a `run` call runs, so a host's repeat of a `requestId` never runs twice
@@ -41,10 +42,18 @@ pub(crate) struct RequestLedger {
     store: TraceStore,
     trace: TraceSink,
     limits: LedgerLimits,
+    /// Replay retention and confirmation queue bounds (`P1-1`).
+    replay: ReplayBudgetConfig,
     /// One std lock, never held across an await.
-    entries: Mutex<HashMap<RequestId, Vec<Entry>>>,
+    entries: Mutex<LedgerState>,
     /// Ended runs whose store confirmation is queued for the one background drainer.
     confirms: Mutex<ConfirmQueue>,
+    /// Replies dropped by the replay budget (`enforce`), and would-be evictions counted in
+    /// `observe`/`off` without changing state.
+    evicted: AtomicU64,
+    would_evict: AtomicU64,
+    confirm_dropped: AtomicU64,
+    confirm_coalesced: AtomicU64,
     /// Holds the next call between its memory miss and its store lookup, so tests can land
     /// another call's run in that gap.
     #[cfg(test)]
@@ -66,7 +75,34 @@ pub(crate) struct RequestLedger {
 #[derive(Default)]
 struct ConfirmQueue {
     pending: VecDeque<(RequestId, RunId)>,
+    /// Pairs already waiting; a second end for the same run coalesces onto the queued entry.
+    queued: HashSet<(RequestId, RunId)>,
     running: bool,
+}
+
+/// The request-id map plus the size accounting of the replies it retains in memory.
+#[derive(Default)]
+struct LedgerState {
+    entries: HashMap<RequestId, Vec<Entry>>,
+    /// `Finished` entries that still carry their reply (the store-backed `Stored` markers and
+    /// `Unrecorded` markers retain no reply and count nothing).
+    finished_replies: usize,
+    replay_bytes: u64,
+    /// Monotonic order of run ends, so replay eviction drops the oldest reply first.
+    next_seq: u64,
+}
+
+/// A snapshot of the ledger's retained state, for the memory gauges and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LedgerStats {
+    pub(crate) entries: usize,
+    pub(crate) replay_replies: usize,
+    pub(crate) replay_bytes: u64,
+    pub(crate) evicted: u64,
+    pub(crate) would_evict: u64,
+    pub(crate) confirm_pending: usize,
+    pub(crate) confirm_dropped: u64,
+    pub(crate) confirm_coalesced: u64,
 }
 
 /// The pause [`RequestLedger::pause_next_store_lookup`] sets: `reached` fires when a call is
@@ -102,6 +138,10 @@ struct Entry {
     state: EntryState,
     /// When a run that ended stops answering from memory; `None` while it runs.
     until: Option<Instant>,
+    /// End order, set when the run finishes (`0` while running).
+    seq: u64,
+    /// Approximate serialized size of the retained reply; `0` without a retained reply.
+    reply_bytes: u64,
 }
 
 enum EntryState {
@@ -205,14 +245,31 @@ impl Drop for DrainGuard {
 
 impl RequestLedger {
     /// The ledger over the process's one trace store and writer.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(store: TraceStore, trace: TraceSink, limits: LedgerLimits) -> Arc<Self> {
+        Self::new_with_budget(store, trace, limits, ReplayBudgetConfig::default())
+    }
+
+    /// The ledger with explicit replay/confirmation bounds.
+    #[must_use]
+    pub(crate) fn new_with_budget(
+        store: TraceStore,
+        trace: TraceSink,
+        limits: LedgerLimits,
+        replay: ReplayBudgetConfig,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             trace,
             limits,
+            replay,
             entries: Mutex::default(),
             confirms: Mutex::default(),
+            evicted: AtomicU64::new(0),
+            would_evict: AtomicU64::new(0),
+            confirm_dropped: AtomicU64::new(0),
+            confirm_coalesced: AtomicU64::new(0),
             #[cfg(test)]
             store_lookup_pause: Mutex::default(),
             #[cfg(test)]
@@ -331,9 +388,10 @@ impl RequestLedger {
     }
 
     fn find(&self, request: &RequestId, matched: TaskMatch<'_>) -> Option<Found> {
-        let mut entries = self.lock();
-        prune(&mut entries, Instant::now());
-        find_in(&entries, request, matched)
+        let mut state = self.lock();
+        prune(&mut state, Instant::now());
+        self.enforce_replay_budget(&mut state);
+        find_in(&state.entries, request, matched)
     }
 
     /// Records `handle` as running `request`, unless a match got there first.
@@ -344,9 +402,14 @@ impl RequestLedger {
         matched: TaskMatch<'_>,
         handle: &Arc<RunHandle>,
     ) -> Result<RunTicket, Found> {
-        let mut entries = self.lock();
-        let unrecorded = prune(&mut entries, Instant::now());
-        if let Some(found) = find_in(&entries, request, matched) {
+        // Backpressure: when the confirmation queue is full in enforce mode, refuse a fresh
+        // request before it claims its id, so retries still work once confirmations catch up.
+        if let Some(error) = self.confirm_backpressure() {
+            return Err(Found::Answer(Admission::Unavailable(error)));
+        }
+        let mut state = self.lock();
+        let unrecorded = prune(&mut state, Instant::now());
+        if let Some(found) = find_in(&state.entries, request, matched) {
             return Err(found);
         }
         if unrecorded >= self.limits.max_unrecorded {
@@ -354,12 +417,19 @@ impl RequestLedger {
                 unrecorded,
             ))));
         }
-        entries.entry(request.clone()).or_default().push(Entry {
-            task: task.cloned(),
-            run: handle.id(),
-            state: EntryState::Running(Arc::clone(handle)),
-            until: None,
-        });
+        self.enforce_replay_budget(&mut state);
+        state
+            .entries
+            .entry(request.clone())
+            .or_default()
+            .push(Entry {
+                task: task.cloned(),
+                run: handle.id(),
+                state: EntryState::Running(Arc::clone(handle)),
+                until: None,
+                seq: 0,
+                reply_bytes: 0,
+            });
         Ok(RunTicket {
             handle: Arc::clone(handle),
             place: Some(Place {
@@ -367,6 +437,24 @@ impl RequestLedger {
                 request: request.clone(),
             }),
             published: false,
+        })
+    }
+
+    /// Whether the confirmation queue is full in enforce mode, and the typed refusal for a
+    /// fresh request while it is.
+    fn confirm_backpressure(&self) -> Option<OperationError> {
+        if !self.replay.enforces() || self.replay.confirm_queue_max == 0 {
+            return None;
+        }
+        let full = {
+            let confirms = self.confirm_lock();
+            confirms.pending.len() >= self.replay.confirm_queue_max
+        };
+        full.then(|| {
+            OperationError::neo(
+                ErrorCode::BUSY,
+                "Neo's trace confirmation queue is full; it did not run the call; retry after retryAfterMs once earlier runs' confirmations catch up",
+            )
         })
     }
 
@@ -398,25 +486,70 @@ impl RequestLedger {
     /// does.
     fn ended(self: &Arc<Self>, request: &RequestId, run: RunId, reply: Arc<RunReply>) {
         {
-            let mut entries = self.lock();
-            if let Some(entry) = entry_of(&mut entries, request, run) {
+            let mut state = self.lock();
+            let bytes = serde_json::to_vec(&*reply).map_or(0, |bytes| bytes.len() as u64);
+            let seq = state.next_seq.saturating_add(1);
+            let until = Instant::now() + self.limits.replay_window;
+            let mut update: Option<(bool, u64)> = None;
+            if let Some(entry) = entry_of(&mut state.entries, request, run) {
+                let was_finished = matches!(entry.state, EntryState::Finished { .. });
+                let old_bytes = entry.reply_bytes;
                 entry.state = EntryState::Finished {
                     reply,
                     recorded: false,
                 };
-                entry.until = Some(Instant::now() + self.limits.replay_window);
+                entry.until = Some(until);
+                entry.seq = seq;
+                entry.reply_bytes = bytes;
+                update = Some((was_finished, old_bytes));
             }
+            if let Some((was_finished, old_bytes)) = update {
+                state.next_seq = seq;
+                if was_finished {
+                    state.replay_bytes = state.replay_bytes.saturating_sub(old_bytes);
+                } else {
+                    state.finished_replies += 1;
+                }
+                state.replay_bytes = state.replay_bytes.saturating_add(bytes);
+            }
+            self.enforce_replay_budget(&mut state);
         }
         // A ticket dropped while the runtime itself shuts down has no runtime to spawn on, and
         // `tokio::spawn` would panic inside that unwind. The process is ending; nothing to keep.
         let Ok(runtime) = Handle::try_current() else {
             return;
         };
+        let enqueued = {
+            let mut confirms = self.confirm_lock();
+            let pair = (request.clone(), run);
+            if confirms.queued.contains(&pair) {
+                self.confirm_coalesced.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(%run, "a duplicate confirmation coalesced onto the queued one");
+                false
+            } else if self.replay.enforces()
+                && self.replay.confirm_queue_max > 0
+                && confirms.pending.len() >= self.replay.confirm_queue_max
+            {
+                self.confirm_dropped.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    %run,
+                    queued = confirms.pending.len(),
+                    "confirmation queue is full; memory keeps this request's marker without store confirmation"
+                );
+                false
+            } else {
+                confirms.queued.insert(pair.clone());
+                confirms.pending.push_back(pair);
+                true
+            }
+        };
+        if !enqueued {
+            return;
+        }
         #[cfg(test)]
         self.pending_confirms.fetch_add(1, Ordering::SeqCst);
         let start = {
             let mut confirms = self.confirm_lock();
-            confirms.pending.push_back((request.clone(), run));
             if confirms.running {
                 false
             } else {
@@ -429,6 +562,119 @@ impl RequestLedger {
         }
         let ledger = Arc::clone(self);
         runtime.spawn(async move { ledger.drain_confirmations().await });
+    }
+
+    /// Applies the replay reply/byte bounds. `Off` and `Observe` only count and log what would
+    /// be evicted; `Enforce` folds the oldest `Finished` replies into store-backed markers
+    /// (`Stored` once recorded, `Unrecorded` while the store has not confirmed the run) and
+    /// never touches a `Running` entry.
+    fn enforce_replay_budget(&self, state: &mut LedgerState) {
+        let mode = self.replay.mode;
+        let over_replies = self.replay.max_replay_replies > 0
+            && state.finished_replies > self.replay.max_replay_replies;
+        let over_bytes =
+            self.replay.max_replay_bytes > 0 && state.replay_bytes > self.replay.max_replay_bytes;
+        if !over_replies && !over_bytes {
+            return;
+        }
+        if mode != ReplayBudgetMode::Enforce {
+            let mut victims = 0u64;
+            let mut count = state.finished_replies;
+            let mut bytes = state.replay_bytes;
+            let mut candidates: Vec<(u64, u64)> = Vec::new();
+            for runs in state.entries.values() {
+                for entry in runs {
+                    if let EntryState::Finished { .. } = entry.state {
+                        candidates.push((entry.seq, entry.reply_bytes));
+                    }
+                }
+            }
+            candidates.sort_unstable_by_key(|(seq, _)| *seq);
+            for (_, size) in candidates {
+                if (self.replay.max_replay_replies == 0 || count <= self.replay.max_replay_replies)
+                    && (self.replay.max_replay_bytes == 0 || bytes <= self.replay.max_replay_bytes)
+                {
+                    break;
+                }
+                count -= 1;
+                bytes = bytes.saturating_sub(size);
+                victims += 1;
+            }
+            if victims > 0 {
+                self.would_evict.fetch_add(victims, Ordering::Relaxed);
+                tracing::debug!(
+                    victims,
+                    replies = state.finished_replies,
+                    bytes = state.replay_bytes,
+                    "replay budget would evict replies (mode does not enforce)"
+                );
+            }
+            return;
+        }
+        let mut evicted_here = 0u64;
+        loop {
+            let over = (self.replay.max_replay_replies > 0
+                && state.finished_replies > self.replay.max_replay_replies)
+                || (self.replay.max_replay_bytes > 0
+                    && state.replay_bytes > self.replay.max_replay_bytes);
+            if !over {
+                break;
+            }
+            let Some((request, index)) = oldest_finished(state) else {
+                break;
+            };
+            let entry = state
+                .entries
+                .get_mut(&request)
+                .expect("request id from the same map")
+                .get_mut(index)
+                .expect("index from the same run list");
+            let recorded = matches!(&entry.state, EntryState::Finished { recorded: true, .. });
+            entry.state = if recorded {
+                EntryState::Stored
+            } else {
+                EntryState::Unrecorded
+            };
+            state.finished_replies -= 1;
+            state.replay_bytes = state.replay_bytes.saturating_sub(entry.reply_bytes);
+            entry.reply_bytes = 0;
+            evicted_here += 1;
+        }
+        if evicted_here > 0 {
+            self.evicted.fetch_add(evicted_here, Ordering::Relaxed);
+            tracing::debug!(
+                evicted = evicted_here,
+                replies = state.finished_replies,
+                bytes = state.replay_bytes,
+                "replay budget evicted retained replies to markers"
+            );
+        }
+    }
+
+    /// A snapshot of the ledger's retained state for the memory gauges.
+    pub(crate) fn stats(&self) -> LedgerStats {
+        let state = self.lock();
+        let confirm_pending = self.confirm_lock().pending.len();
+        LedgerStats {
+            entries: state.entries.values().map(Vec::len).sum(),
+            replay_replies: state.finished_replies,
+            replay_bytes: state.replay_bytes,
+            evicted: self.evicted.load(Ordering::Relaxed),
+            would_evict: self.would_evict.load(Ordering::Relaxed),
+            confirm_pending,
+            confirm_dropped: self.confirm_dropped.load(Ordering::Relaxed),
+            confirm_coalesced: self.confirm_coalesced.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Housekeeping prune: drops expired entries and reapplies the replay bounds without
+    /// waiting for another call.
+    pub(crate) fn prune_idle(&self) -> LedgerStats {
+        let mut state = self.lock();
+        prune(&mut state, Instant::now());
+        self.enforce_replay_budget(&mut state);
+        drop(state);
+        self.stats()
     }
 
     fn confirm_lock(&self) -> MutexGuard<'_, ConfirmQueue> {
@@ -453,7 +699,9 @@ impl RequestLedger {
                     guard.armed = false;
                     return;
                 }
-                confirms.pending.drain(..).collect()
+                let batch: Vec<(RequestId, RunId)> = confirms.pending.drain(..).collect();
+                confirms.queued.clear();
+                batch
             };
             if let Ok(runtime) = Handle::try_current() {
                 let ledger = Arc::clone(self);
@@ -504,16 +752,28 @@ impl RequestLedger {
 
     /// Lets memory rely on what the store showed of an ended run.
     fn apply_kept(&self, request: &RequestId, run: RunId, kept: Kept) {
-        let mut entries = self.lock();
-        let Some(entry) = entry_of(&mut entries, request, run) else {
-            return;
-        };
-        match (kept, &mut entry.state) {
-            (Kept::Replay, _) | (Kept::Row, EntryState::Unrecorded) => {
-                entry.state = EntryState::Stored;
+        let mut state = self.lock();
+        let mut removed_reply: Option<u64> = None;
+        {
+            let Some(entry) = entry_of(&mut state.entries, request, run) else {
+                return;
+            };
+            let was_finished = matches!(entry.state, EntryState::Finished { .. });
+            match (kept, &mut entry.state) {
+                (Kept::Replay, _) | (Kept::Row, EntryState::Unrecorded) => {
+                    entry.state = EntryState::Stored;
+                }
+                (Kept::Row, EntryState::Finished { recorded, .. }) => *recorded = true,
+                (Kept::Row, EntryState::Running(_) | EntryState::Stored) => {}
             }
-            (Kept::Row, EntryState::Finished { recorded, .. }) => *recorded = true,
-            (Kept::Row, EntryState::Running(_) | EntryState::Stored) => {}
+            if was_finished && matches!(entry.state, EntryState::Stored) {
+                removed_reply = Some(entry.reply_bytes);
+                entry.reply_bytes = 0;
+            }
+        }
+        if let Some(bytes) = removed_reply {
+            state.finished_replies = state.finished_replies.saturating_sub(1);
+            state.replay_bytes = state.replay_bytes.saturating_sub(bytes);
         }
     }
 
@@ -552,16 +812,30 @@ impl RequestLedger {
 
     /// A call refused before it ran: its id is free for the retry that should run.
     fn forget(&self, request: &RequestId, run: RunId) {
-        let mut entries = self.lock();
-        if let Some(runs) = entries.get_mut(request) {
-            runs.retain(|entry| entry.run != run);
+        let mut state = self.lock();
+        let mut removed_reply = 0u64;
+        let mut removed_count = 0usize;
+        if let Some(runs) = state.entries.get_mut(request) {
+            runs.retain(|entry| {
+                if entry.run == run {
+                    if matches!(entry.state, EntryState::Finished { .. }) {
+                        removed_count += 1;
+                        removed_reply += entry.reply_bytes;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             if runs.is_empty() {
-                entries.remove(request);
+                state.entries.remove(request);
             }
         }
+        state.finished_replies = state.finished_replies.saturating_sub(removed_count);
+        state.replay_bytes = state.replay_bytes.saturating_sub(removed_reply);
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<RequestId, Vec<Entry>>> {
+    fn lock(&self) -> MutexGuard<'_, LedgerState> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -674,20 +948,37 @@ fn entry_of<'a>(
 
 /// Lets go of the runs whose reply expired and that the store has, keeps an expired run the
 /// store never showed as a marker without its reply, and counts those markers.
-fn prune(entries: &mut HashMap<RequestId, Vec<Entry>>, now: Instant) -> usize {
+fn prune(state: &mut LedgerState, now: Instant) -> usize {
     let mut unrecorded = 0;
-    entries.retain(|_, runs| {
+    let mut removed_replies = 0usize;
+    let mut removed_bytes = 0u64;
+    state.entries.retain(|_, runs| {
         runs.retain_mut(|entry| {
+            let was_finished = matches!(entry.state, EntryState::Finished { .. });
             if entry.until.is_some_and(|until| until <= now) {
                 match entry.state {
                     EntryState::Finished {
                         recorded: false, ..
-                    } => entry.state = EntryState::Unrecorded,
+                    } => {
+                        entry.state = EntryState::Unrecorded;
+                    }
                     EntryState::Unrecorded => {}
                     EntryState::Running(_)
                     | EntryState::Finished { recorded: true, .. }
-                    | EntryState::Stored => return false,
+                    | EntryState::Stored => {
+                        if was_finished {
+                            removed_replies += 1;
+                            removed_bytes += entry.reply_bytes;
+                        }
+                        return false;
+                    }
                 }
+            }
+            if was_finished && !matches!(entry.state, EntryState::Finished { .. }) {
+                // Transitioned to Unrecorded: its reply is no longer retained.
+                removed_replies += 1;
+                removed_bytes += entry.reply_bytes;
+                entry.reply_bytes = 0;
             }
             if matches!(entry.state, EntryState::Unrecorded) {
                 unrecorded += 1;
@@ -696,7 +987,25 @@ fn prune(entries: &mut HashMap<RequestId, Vec<Entry>>, now: Instant) -> usize {
         });
         !runs.is_empty()
     });
+    state.finished_replies = state.finished_replies.saturating_sub(removed_replies);
+    state.replay_bytes = state.replay_bytes.saturating_sub(removed_bytes);
     unrecorded
+}
+
+/// The oldest retained `Finished` reply: request id, index in its run list, and end order.
+fn oldest_finished(state: &LedgerState) -> Option<(RequestId, usize)> {
+    let mut oldest: Option<(RequestId, usize, u64)> = None;
+    for (request, runs) in &state.entries {
+        for (index, entry) in runs.iter().enumerate() {
+            if !matches!(entry.state, EntryState::Finished { .. }) {
+                continue;
+            }
+            if oldest.as_ref().is_none_or(|(_, _, seq)| entry.seq < *seq) {
+                oldest = Some((request.clone(), index, entry.seq));
+            }
+        }
+    }
+    oldest.map(|(request, index, _)| (request, index))
 }
 
 fn too_many_unrecorded(unrecorded: usize) -> OperationError {
@@ -716,4 +1025,191 @@ fn unreadable(error: &TraceError) -> OperationError {
             "Neo cannot read its trace to check this requestId, so it did not run the call: {error}"
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use neo_trace::{RequestId, RunId, RunTabsScope};
+    use serde_json::json;
+    use tokio::time;
+
+    use super::{Admission, LedgerLimits, RequestLedger};
+    use crate::browser::TabsScope;
+    use crate::config::{ReplayBudgetConfig, ReplayBudgetMode};
+    use crate::run::run_reply::{ReplyEffects, ReplyStatus};
+    use crate::run::{RunHandle, RunMeta, RunReply};
+    use crate::test_rig::{TestError, TestRig, on_neo_runtime, within};
+
+    fn reply(run: RunId) -> Arc<RunReply> {
+        Arc::new(RunReply {
+            id: run,
+            status: ReplyStatus::Ok,
+            effects: ReplyEffects::None,
+            blobs: Arc::default(),
+            page_states: Arc::default(),
+            value: json!(1),
+            error: None,
+            logs: Vec::new(),
+            logs_dropped: 0,
+            unknown: Vec::new(),
+            not_awaited: Vec::new(),
+            tasks: Vec::new(),
+            tips: Vec::new(),
+            tabs_scope: RunTabsScope::Browser,
+            access: None,
+        })
+    }
+
+    /// Admits a fresh request as a running entry and finishes it, leaving its reply in memory
+    /// while the confirmation drainer is paused.
+    async fn finish_one(
+        ledger: &Arc<RequestLedger>,
+        id: &str,
+    ) -> Result<(RequestId, RunId), TestError> {
+        let request = RequestId::parse(id)?;
+        let meta = RunMeta {
+            request_id: Some(request.clone()),
+            ..RunMeta::default()
+        };
+        let handle = RunHandle::new(RunId::new(), Duration::from_secs(30), None);
+        let Admission::Fresh(ticket) = ledger.admit(&meta, &handle, TabsScope::Task).await else {
+            return Err(format!("{id} must be fresh").into());
+        };
+        let run = handle.id();
+        ticket.finish(reply(run));
+        Ok((request, run))
+    }
+
+    /// A second end for the same (request, run) coalesces onto the queued confirmation, the
+    /// queue cap drops further confirmations, and a full queue refuses fresh calls with BUSY.
+    #[test]
+    fn duplicate_confirmations_coalesce_and_the_queue_cap_counts_and_backpressures()
+    -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let rig = TestRig::new().await?;
+            let mut cfg = ReplayBudgetConfig::default();
+            cfg.confirm_queue_max = 2;
+            let ledger = RequestLedger::new_with_budget(
+                rig.store.clone(),
+                rig.sink.clone(),
+                LedgerLimits::default(),
+                cfg,
+            );
+            let (reached, resume) = ledger.pause_next_confirmation();
+            let request_a = RequestId::parse("coalesce-a")?;
+            let run_a = RunId::new();
+            ledger.ended(&request_a, run_a, reply(run_a));
+            within(Duration::from_secs(5), reached)
+                .await?
+                .map_err(|_| "confirmation drainer reached its pause")?;
+            assert_eq!(ledger.stats().confirm_pending, 1);
+
+            // Same pair again: coalesces, no extra pending entry.
+            ledger.ended(&request_a, run_a, reply(run_a));
+            let stats = ledger.stats();
+            assert_eq!(stats.confirm_coalesced, 1);
+            assert_eq!(stats.confirm_pending, 1);
+
+            // A second distinct pair fits; a third is dropped beyond the cap.
+            let request_b = RequestId::parse("coalesce-b")?;
+            let run_b = RunId::new();
+            ledger.ended(&request_b, run_b, reply(run_b));
+            let request_c = RequestId::parse("coalesce-c")?;
+            let run_c = RunId::new();
+            ledger.ended(&request_c, run_c, reply(run_c));
+            let stats = ledger.stats();
+            assert_eq!(stats.confirm_pending, 2);
+            assert_eq!(stats.confirm_dropped, 1);
+
+            let error = ledger
+                .confirm_backpressure()
+                .ok_or("a full confirmation queue refuses fresh calls")?;
+            assert_eq!(error.code(), crate::dispatch::ErrorCode::BUSY);
+            assert!(error.message().contains("confirmation queue is full"));
+
+            resume
+                .send(())
+                .map_err(|()| "resume confirmation drainer")?;
+            within(Duration::from_secs(5), ledger.wait_confirmations()).await?;
+            assert_eq!(ledger.stats().confirm_pending, 0);
+            assert_eq!(ledger.stats().confirm_dropped, 1);
+            Ok(())
+        })
+    }
+
+    /// Housekeeping prune turns an expired unconfirmed reply into an unrecorded marker, and
+    /// reapplies the replay budget without waiting for another call.
+    #[test]
+    fn prune_idle_expires_replies_and_reapplies_the_replay_budget() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let rig = TestRig::new().await?;
+            let limits = LedgerLimits {
+                replay_window: Duration::from_millis(10),
+                ..LedgerLimits::default()
+            };
+            let ledger = RequestLedger::new_with_budget(
+                rig.store.clone(),
+                rig.sink.clone(),
+                limits,
+                ReplayBudgetConfig::default(),
+            );
+            let (reached, resume) = ledger.pause_next_confirmation();
+            let (request, run) = finish_one(&ledger, "prune-expired").await?;
+            within(Duration::from_secs(5), reached)
+                .await?
+                .map_err(|_| "confirmation drainer reached its pause")?;
+            assert_eq!(ledger.stats().replay_replies, 1);
+            time::sleep(Duration::from_millis(30)).await;
+            let stats = ledger.prune_idle();
+            assert_eq!(stats.entries, 1, "the unrecorded marker remains");
+            assert_eq!(stats.replay_replies, 0, "its reply left the budget");
+            assert_eq!(stats.replay_bytes, 0, "its bytes left the budget");
+            let repeat_meta = RunMeta {
+                request_id: Some(request.clone()),
+                ..RunMeta::default()
+            };
+            let repeat_handle = RunHandle::new(RunId::new(), Duration::from_secs(30), None);
+            let repeat = ledger.admit(&repeat_meta, &repeat_handle, TabsScope::Task);
+            assert!(
+                matches!(repeat.await, Admission::Duplicate(first) if first == run),
+                "an expired unrecorded request is a duplicate, never a rerun"
+            );
+            resume
+                .send(())
+                .map_err(|()| "resume confirmation drainer")?;
+            within(Duration::from_secs(5), ledger.wait_confirmations()).await?;
+
+            // A budget overrun is applied by prune_idle too.
+            let mut cfg = ReplayBudgetConfig::default();
+            cfg.mode = ReplayBudgetMode::Enforce;
+            cfg.max_replay_replies = 1;
+            let budgeted = RequestLedger::new_with_budget(
+                rig.store.clone(),
+                rig.sink.clone(),
+                LedgerLimits::default(),
+                cfg,
+            );
+            let (reached, resume) = budgeted.pause_next_confirmation();
+            finish_one(&budgeted, "prune-budget-1").await?;
+            within(Duration::from_secs(5), reached)
+                .await?
+                .map_err(|_| "confirmation drainer reached its pause")?;
+            finish_one(&budgeted, "prune-budget-2").await?;
+            let before = budgeted.stats();
+            assert_eq!(before.replay_replies, 1);
+            assert_eq!(before.evicted, 1, "the second finish applied the budget");
+            finish_one(&budgeted, "prune-budget-3").await?;
+            let stats = budgeted.prune_idle();
+            assert_eq!(stats.replay_replies, 1);
+            assert!(stats.evicted >= 2);
+            resume
+                .send(())
+                .map_err(|()| "resume confirmation drainer")?;
+            within(Duration::from_secs(5), budgeted.wait_confirmations()).await?;
+            Ok(())
+        })
+    }
 }

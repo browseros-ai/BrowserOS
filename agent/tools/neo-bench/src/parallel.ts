@@ -14,6 +14,11 @@
  */
 
 import { now } from './clock'
+import {
+  collectMemoryWindow,
+  type MemorySummary,
+  resetMemoryWindow,
+} from './memory'
 import { McpTransportError, NeoMcpClient, type Protocol, type RunReply } from './mcp'
 import {
   type ScriptStep,
@@ -202,6 +207,8 @@ export interface ParallelLevelResult {
   errorSamples?: string[]
   vsSequential?: ParallelLevelComparison
   serverOps?: ServerRunBreakdown
+  /** Server-side memory window sampled around this level's measured iterations. */
+  memory?: MemorySummary
 }
 
 export interface ParallelScenarioResult {
@@ -240,6 +247,8 @@ export interface ParallelOptions {
   noBrowser?: boolean
   vars?: ScenarioVars
   hostApi?: { url: string; token: string }
+  /** Loopback endpoint of neo-bench-server's memory observer. */
+  memoryUrl?: string
   log?: (line: string) => void
 }
 
@@ -435,6 +444,7 @@ async function measureLevel(
     concurrency,
     options.timeoutMs,
   )
+  if (options.memoryUrl) await resetMemoryWindow(options.memoryUrl)
   let nextIndex = 0
   const wallStart = now()
   const perWorker = await Promise.all(
@@ -461,6 +471,9 @@ async function measureLevel(
   )
   const wall = now() - wallStart
   const wallMs = round(wall > 0 ? wall : 0)
+  const memory = options.memoryUrl
+    ? await collectMemoryWindow(options.memoryUrl)
+    : undefined
   const iterationsDetail = perWorker.flatMap((entry) => entry.runs)
   // Restore deterministic index order for reports/samples.
   iterationsDetail.sort((a, b) => a.index - b.index)
@@ -507,6 +520,7 @@ async function measureLevel(
     failedCalls,
     expectedErrors,
     ...(errorSamples.length > 0 ? { errorSamples } : {}),
+    ...(memory ? { memory } : {}),
   }
 
   if (options.hostApi) {

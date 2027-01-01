@@ -26,6 +26,7 @@
 //! internal_error`, and the `RunTicket` hands every waiter a crashed reply and keeps the
 //! request id from running again. An MCP request always gets an answer.
 
+mod memory_governor;
 mod request_ledger;
 mod run_handle;
 mod run_meta;
@@ -36,6 +37,11 @@ mod snapshot_tips;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
+pub(crate) use memory_governor::{
+    CGROUP_UNLIMITED_FLOOR, MemoryGovernor, MemoryReading, PressureTransition,
+    discover_cgroup_memory as cgroup_memory,
+};
 pub(crate) use request_ledger::RequestLedger;
 pub(crate) use run_handle::{RunHandle, Waiter};
 pub(crate) use run_meta::{HostData, RUN_META_KEY, RunMeta};

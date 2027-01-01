@@ -31,6 +31,7 @@ pub mod hosted;
 mod http;
 mod logging;
 mod mcp;
+mod memory_sampler;
 mod navigation_scheme;
 #[cfg(test)]
 mod read_only_live;

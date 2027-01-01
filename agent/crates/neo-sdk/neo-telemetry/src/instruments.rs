@@ -32,6 +32,9 @@ use opentelemetry::{Key, KeyValue};
 use crate::label::{
     CloseReason, ErrorCode, ErrorLabel, ErrorOwner, HttpStatus, OpOutcome, RunStatus, TabOrigin,
 };
+use crate::memory_metrics::{
+    AdmissionResult, MemorySnapshot, MemorySnapshotSource, PressureState, TabRegistryKind,
+};
 use crate::{CaptchaSolve, Navigated, OpenTabCounts, OpenTabsSource, Vocabulary};
 
 /// How a family is typed in Prometheus text.
@@ -87,6 +90,11 @@ const OP_BUCKETS: &[f64] = &[
 /// Tabs: from a popup gone in a second to a tab kept open for a day.
 const TAB_BUCKETS: &[f64] = &[
     1.0, 10.0, 30.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 7200.0, 14400.0, 43200.0, 86400.0,
+];
+/// Admission queue waits: an admitted run normally waits nothing; pressure waits up to the
+/// configured queue timeout (15 s by default).
+const QUEUE_WAIT_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0,
 ];
 
 const RUNS_TOTAL: MetricSpec = MetricSpec {
@@ -206,8 +214,184 @@ const CAPTCHA_SPEND_USD_TOTAL: MetricSpec = MetricSpec {
     buckets: &[],
 };
 
+const PROCESS_RSS: MetricSpec = MetricSpec {
+    otel: "neo.process.rss",
+    help: "Resident memory of the Neo server process now.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const PROCESS_VM_HWM: MetricSpec = MetricSpec {
+    otel: "neo.process.vm_hwm",
+    help: "Peak resident memory of the Neo server process since start.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const PROCESS_ANON: MetricSpec = MetricSpec {
+    otel: "neo.process.anon",
+    help: "Anonymous resident memory of the Neo server process now.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const PROCESS_FILE: MetricSpec = MetricSpec {
+    otel: "neo.process.file",
+    help: "File-backed resident memory of the Neo server process now.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const PROCESS_THREADS: MetricSpec = MetricSpec {
+    otel: "neo.process.threads",
+    help: "Threads in the Neo server process.",
+    kind: Kind::Gauge,
+    unit: "{thread}",
+    buckets: &[],
+};
+const PROCESS_FDS: MetricSpec = MetricSpec {
+    otel: "neo.process.fds",
+    help: "Open file descriptors in the Neo server process.",
+    kind: Kind::Gauge,
+    unit: "{fd}",
+    buckets: &[],
+};
+const CGROUP_MEMORY_CURRENT: MetricSpec = MetricSpec {
+    otel: "neo.cgroup.memory.current",
+    help: "Memory charged to the process's cgroup now, when a cgroup limit applies.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const CGROUP_MEMORY_MAX: MetricSpec = MetricSpec {
+    otel: "neo.cgroup.memory.max",
+    help: "The finite cgroup memory ceiling of the process, when one is set.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const MEMORY_LIMIT: MetricSpec = MetricSpec {
+    otel: "neo.memory.limit",
+    help: "Effective memory limit the governor derived, when one is known.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const MEMORY_LIMIT_SOURCE: MetricSpec = MetricSpec {
+    otel: "neo.memory.limit.source",
+    help: "Where the effective memory limit came from, one series with value 1.",
+    kind: Kind::Gauge,
+    unit: "{source}",
+    buckets: &[],
+};
+const JS_REALMS_READY: MetricSpec = MetricSpec {
+    otel: "neo.js.realms.ready",
+    help: "Fresh JavaScript realms ready in the realm pool.",
+    kind: Kind::Gauge,
+    unit: "{realm}",
+    buckets: &[],
+};
+const JS_REALMS_ACTIVE: MetricSpec = MetricSpec {
+    otel: "neo.js.realms.active",
+    help: "Runs holding a JavaScript realm from the realm pool.",
+    kind: Kind::Gauge,
+    unit: "{realm}",
+    buckets: &[],
+};
+const JS_POOL_TARGET: MetricSpec = MetricSpec {
+    otel: "neo.js.pool.target",
+    help: "How many fresh JavaScript realms the pool is trying to keep ready.",
+    kind: Kind::Gauge,
+    unit: "{realm}",
+    buckets: &[],
+};
+const JS_REALM_HEAP: MetricSpec = MetricSpec {
+    otel: "neo.js.realm.heap",
+    help: "QuickJS heap bytes across realms, by whether the realm is ready or active.",
+    kind: Kind::Gauge,
+    unit: "By",
+    buckets: &[],
+};
+const JS_RUNS_ACTIVE: MetricSpec = MetricSpec {
+    otel: "neo.js.runs.active",
+    help: "Runs currently executing in QuickJS.",
+    kind: Kind::Gauge,
+    unit: "{run}",
+    buckets: &[],
+};
+const JS_RUNS_QUEUED: MetricSpec = MetricSpec {
+    otel: "neo.js.runs.queued",
+    help: "Fresh runs waiting for a memory governor admission permit.",
+    kind: Kind::Gauge,
+    unit: "{run}",
+    buckets: &[],
+};
+const RUN_QUEUE_WAIT: MetricSpec = MetricSpec {
+    otel: "neo.run.queue.wait",
+    help: "How long fresh runs waited for a memory governor admission permit.",
+    kind: Kind::Histogram,
+    unit: "s",
+    buckets: QUEUE_WAIT_BUCKETS,
+};
+const RUNS_ADMITTED_TOTAL: MetricSpec = MetricSpec {
+    otel: "neo.runs.admitted",
+    help: "Fresh run admission attempts by their result: admitted, queued, or refused.",
+    kind: Kind::Counter,
+    unit: "{run}",
+    buckets: &[],
+};
+const MEMORY_PRESSURE_STATE: MetricSpec = MetricSpec {
+    otel: "neo.memory.pressure.state",
+    help: "Current memory pressure state: 0 normal, 1 watch, 2 pressure, 3 critical.",
+    kind: Kind::Gauge,
+    unit: "{state}",
+    buckets: &[],
+};
+const MEMORY_PRESSURE_TRANSITIONS: MetricSpec = MetricSpec {
+    otel: "neo.memory.pressure.transitions",
+    help: "Memory pressure state transitions, by the state left and the state entered.",
+    kind: Kind::Counter,
+    unit: "{transition}",
+    buckets: &[],
+};
+const TRACE_SQLITE_POOL_CONNECTIONS: MetricSpec = MetricSpec {
+    otel: "neo.trace.sqlite.pool.connections",
+    help: "SQLite connections configured for the trace store's reader and writer pool.",
+    kind: Kind::Gauge,
+    unit: "{connection}",
+    buckets: &[],
+};
+const TAB_REGISTRY_ENTRIES: MetricSpec = MetricSpec {
+    otel: "neo.tab.registry.entries",
+    help: "Entries retained by the tab registry, by kind.",
+    kind: Kind::Gauge,
+    unit: "{entry}",
+    buckets: &[],
+};
+const HOLDER_FEED_DEPTH: MetricSpec = MetricSpec {
+    otel: "neo.holder.feed.depth",
+    help: "Notes queued in the bounded holder feed waiting for the holders task.",
+    kind: Kind::Gauge,
+    unit: "{note}",
+    buckets: &[],
+};
+const REQUEST_LEDGER_ENTRIES: MetricSpec = MetricSpec {
+    otel: "neo.request.ledger.entries",
+    help: "Request identifiers retained in the request ledger.",
+    kind: Kind::Gauge,
+    unit: "{entry}",
+    buckets: &[],
+};
+const CONFIRM_QUEUE_DEPTH: MetricSpec = MetricSpec {
+    otel: "neo.confirm.queue.depth",
+    help: "Ended runs waiting in the request ledger's confirmation queue.",
+    kind: Kind::Gauge,
+    unit: "{request}",
+    buckets: &[],
+};
+
 /// Every family, in wire-contract order: the order of the Prometheus text.
-pub(crate) const CATALOG: [&MetricSpec; 16] = [
+pub(crate) const CATALOG: [&MetricSpec; 41] = [
     &RUNS_TOTAL,
     &RUNS_IN_FLIGHT,
     &RUN_DURATION,
@@ -224,6 +408,31 @@ pub(crate) const CATALOG: [&MetricSpec; 16] = [
     &CAPTCHA_SOLVES_TOTAL,
     &CAPTCHA_REASONS_TOTAL,
     &CAPTCHA_SPEND_USD_TOTAL,
+    &PROCESS_RSS,
+    &PROCESS_VM_HWM,
+    &PROCESS_ANON,
+    &PROCESS_FILE,
+    &PROCESS_THREADS,
+    &PROCESS_FDS,
+    &CGROUP_MEMORY_CURRENT,
+    &CGROUP_MEMORY_MAX,
+    &MEMORY_LIMIT,
+    &MEMORY_LIMIT_SOURCE,
+    &JS_REALMS_READY,
+    &JS_REALMS_ACTIVE,
+    &JS_POOL_TARGET,
+    &JS_REALM_HEAP,
+    &JS_RUNS_ACTIVE,
+    &JS_RUNS_QUEUED,
+    &RUN_QUEUE_WAIT,
+    &RUNS_ADMITTED_TOTAL,
+    &MEMORY_PRESSURE_STATE,
+    &MEMORY_PRESSURE_TRANSITIONS,
+    &TRACE_SQLITE_POOL_CONNECTIONS,
+    &TAB_REGISTRY_ENTRIES,
+    &HOLDER_FEED_DEPTH,
+    &REQUEST_LEDGER_ENTRIES,
+    &CONFIRM_QUEUE_DEPTH,
 ];
 
 /// One attribute the instruments set, by its OpenTelemetry key. The scrape renders it under the
@@ -278,9 +487,28 @@ const CAPTCHA_PROVIDER: Label = Label {
     otel: "neo.captcha.provider",
 };
 
+const MEMORY_LIMIT_SOURCE_LABEL: Label = Label {
+    otel: "neo.memory.limit.source",
+};
+const REALM_STATE: Label = Label {
+    otel: "neo.js.realm.state",
+};
+const ADMITTED_RESULT: Label = Label {
+    otel: "neo.runs.admitted.result",
+};
+const PRESSURE_FROM: Label = Label {
+    otel: "neo.memory.pressure.from",
+};
+const PRESSURE_TO: Label = Label {
+    otel: "neo.memory.pressure.to",
+};
+const REGISTRY_KIND: Label = Label {
+    otel: "neo.tab.registry.kind",
+};
+
 /// Every attribute the instruments set.
 #[cfg(test)]
-pub(crate) const LABELS: [&Label; 12] = [
+pub(crate) const LABELS: [&Label; 18] = [
     &RUN_STATUS,
     &OP_OUTCOME,
     &OP_NAME,
@@ -293,6 +521,12 @@ pub(crate) const LABELS: [&Label; 12] = [
     &CAPTCHA_VERDICT,
     &CAPTCHA_REASON,
     &CAPTCHA_PROVIDER,
+    &MEMORY_LIMIT_SOURCE_LABEL,
+    &REALM_STATE,
+    &ADMITTED_RESULT,
+    &PRESSURE_FROM,
+    &PRESSURE_TO,
+    &REGISTRY_KIND,
 ];
 
 /// Every origin the open-tabs gauge reports, so each one shows a value, `0` included.
@@ -372,6 +606,40 @@ impl fmt::Debug for OpenTabs {
     }
 }
 
+/// Where the memory gauges read the sampled snapshot: the source the server set, once set.
+#[derive(Default)]
+pub(crate) struct MemorySource(RwLock<Option<MemorySnapshotSource>>);
+
+impl MemorySource {
+    pub(crate) fn set(&self, source: MemorySnapshotSource) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    pub(crate) fn read(&self) -> Option<MemorySnapshot> {
+        let source = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone);
+        source.map(|source| source())
+    }
+}
+
+impl fmt::Debug for MemorySource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        formatter
+            .debug_struct("MemorySource")
+            .field("set", &set)
+            .finish()
+    }
+}
+
 /// The instruments one process records into, built from [`CATALOG`]. The pipeline holds one and
 /// calls a record method per event; each method names its family's labels in its signature.
 #[derive(Debug)]
@@ -391,13 +659,16 @@ pub(crate) struct Instruments {
     captcha_solves_total: Counter<u64>,
     captcha_reasons_total: Counter<u64>,
     captcha_spend_usd_total: Counter<f64>,
+    run_queue_wait: Histogram<f64>,
+    runs_admitted_total: Counter<u64>,
+    pressure_transitions_total: Counter<u64>,
 }
 
 impl Instruments {
     /// Builds every instrument on `meter`, and registers `neo.tab.count`'s callback over
     /// `open_tabs`. The two unlabelled series start at zero, so a scrape shows them from the
     /// start instead of after the first run or crash.
-    pub(crate) fn new(meter: &Meter, open_tabs: Arc<OpenTabs>) -> Self {
+    pub(crate) fn new(meter: &Meter, open_tabs: Arc<OpenTabs>, memory: Arc<MemorySource>) -> Self {
         let instruments = Self {
             runs_total: counter(meter, &RUNS_TOTAL),
             runs_in_flight: meter
@@ -422,6 +693,9 @@ impl Instruments {
                 .with_description(CAPTCHA_SPEND_USD_TOTAL.help)
                 .with_unit(CAPTCHA_SPEND_USD_TOTAL.unit)
                 .build(),
+            run_queue_wait: histogram(meter, &RUN_QUEUE_WAIT),
+            runs_admitted_total: counter(meter, &RUNS_ADMITTED_TOTAL),
+            pressure_transitions_total: counter(meter, &MEMORY_PRESSURE_TRANSITIONS),
         };
         instruments.runs_in_flight.add(0, &[]);
         instruments.renderer_crashes_total.add(0, &[]);
@@ -445,6 +719,7 @@ impl Instruments {
                 }
             })
             .build();
+        register_memory_gauges(meter, &memory);
         instruments
     }
 
@@ -575,6 +850,236 @@ impl Instruments {
             );
         }
     }
+
+    /// `neo.run.queue.wait`.
+    pub(crate) fn run_queue_wait(&self, waited: Duration) {
+        self.run_queue_wait.record(waited.as_secs_f64(), &[]);
+    }
+
+    /// `neo.runs.admitted`.
+    pub(crate) fn run_admitted(&self, result: AdmissionResult) {
+        self.runs_admitted_total
+            .add(1, &[KeyValue::new(ADMITTED_RESULT.key(), result.as_str())]);
+    }
+
+    /// `neo.memory.pressure.transitions`.
+    pub(crate) fn pressure_transition(&self, from: PressureState, to: PressureState) {
+        self.pressure_transitions_total.add(
+            1,
+            &[
+                KeyValue::new(PRESSURE_FROM.key(), from.as_str()),
+                KeyValue::new(PRESSURE_TO.key(), to.as_str()),
+            ],
+        );
+    }
+}
+
+fn gauge_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn observe_i64(
+    meter: &Meter,
+    spec: &MetricSpec,
+    read: impl Fn(&MemorySnapshot) -> i64 + Send + Sync + 'static,
+    memory: &Arc<MemorySource>,
+) {
+    let memory = Arc::clone(memory);
+    let read = Arc::new(read);
+    meter
+        .i64_observable_up_down_counter(spec.otel)
+        .with_description(spec.help)
+        .with_unit(spec.unit)
+        .with_callback(move |observer| {
+            let Some(snapshot) = memory.read() else {
+                return;
+            };
+            observer.observe(read(&snapshot), &[]);
+        })
+        .build();
+}
+
+fn register_memory_gauges(meter: &Meter, memory: &Arc<MemorySource>) {
+    observe_i64(meter, &PROCESS_RSS, |s| gauge_i64(s.rss_bytes), memory);
+    observe_i64(
+        meter,
+        &PROCESS_VM_HWM,
+        |s| gauge_i64(s.vm_hwm_bytes),
+        memory,
+    );
+    observe_i64(meter, &PROCESS_ANON, |s| gauge_i64(s.anon_bytes), memory);
+    observe_i64(meter, &PROCESS_FILE, |s| gauge_i64(s.file_bytes), memory);
+    observe_i64(meter, &PROCESS_THREADS, |s| gauge_i64(s.threads), memory);
+    observe_i64(meter, &PROCESS_FDS, |s| gauge_i64(s.fds), memory);
+    // An unset cgroup/limit value reports no series rather than a misleading zero.
+    {
+        let memory = Arc::clone(memory);
+        let instrument = meter
+            .i64_observable_up_down_counter(CGROUP_MEMORY_CURRENT.otel)
+            .with_description(CGROUP_MEMORY_CURRENT.help)
+            .with_unit(CGROUP_MEMORY_CURRENT.unit)
+            .with_callback(move |observer| {
+                if let Some(value) = memory.read().and_then(|s| s.cgroup_current_bytes) {
+                    observer.observe(gauge_i64(value), &[]);
+                }
+            })
+            .build();
+        drop(instrument);
+    }
+    {
+        let memory = Arc::clone(memory);
+        let instrument = meter
+            .i64_observable_up_down_counter(CGROUP_MEMORY_MAX.otel)
+            .with_description(CGROUP_MEMORY_MAX.help)
+            .with_unit(CGROUP_MEMORY_MAX.unit)
+            .with_callback(move |observer| {
+                if let Some(value) = memory.read().and_then(|s| s.cgroup_max_bytes) {
+                    observer.observe(gauge_i64(value), &[]);
+                }
+            })
+            .build();
+        drop(instrument);
+    }
+    {
+        let memory = Arc::clone(memory);
+        let instrument = meter
+            .i64_observable_up_down_counter(MEMORY_LIMIT.otel)
+            .with_description(MEMORY_LIMIT.help)
+            .with_unit(MEMORY_LIMIT.unit)
+            .with_callback(move |observer| {
+                if let Some(value) = memory.read().and_then(|s| s.memory_limit_bytes) {
+                    observer.observe(gauge_i64(value), &[]);
+                }
+            })
+            .build();
+        drop(instrument);
+    }
+    {
+        let memory = Arc::clone(memory);
+        let instrument = meter
+            .i64_observable_up_down_counter(MEMORY_LIMIT_SOURCE.otel)
+            .with_description(MEMORY_LIMIT_SOURCE.help)
+            .with_unit(MEMORY_LIMIT_SOURCE.unit)
+            .with_callback(move |observer| {
+                if let Some(snapshot) = memory.read() {
+                    observer.observe(
+                        1,
+                        &[KeyValue::new(
+                            MEMORY_LIMIT_SOURCE_LABEL.key(),
+                            snapshot.limit_source.as_str(),
+                        )],
+                    );
+                }
+            })
+            .build();
+        drop(instrument);
+    }
+    observe_i64(
+        meter,
+        &JS_REALMS_READY,
+        |s| gauge_i64(s.js_realms_ready),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &JS_REALMS_ACTIVE,
+        |s| gauge_i64(s.js_realms_active),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &JS_POOL_TARGET,
+        |s| gauge_i64(s.js_pool_target),
+        memory,
+    );
+    {
+        let memory = Arc::clone(memory);
+        let instrument = meter
+            .i64_observable_up_down_counter(JS_REALM_HEAP.otel)
+            .with_description(JS_REALM_HEAP.help)
+            .with_unit(JS_REALM_HEAP.unit)
+            .with_callback(move |observer| {
+                if let Some(snapshot) = memory.read() {
+                    observer.observe(
+                        gauge_i64(snapshot.js_ready_heap_bytes),
+                        &[KeyValue::new(REALM_STATE.key(), "ready")],
+                    );
+                    observer.observe(
+                        gauge_i64(snapshot.js_active_heap_bytes),
+                        &[KeyValue::new(REALM_STATE.key(), "active")],
+                    );
+                }
+            })
+            .build();
+        drop(instrument);
+    }
+    observe_i64(
+        meter,
+        &JS_RUNS_ACTIVE,
+        |s| gauge_i64(s.js_runs_active),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &JS_RUNS_QUEUED,
+        |s| gauge_i64(s.js_runs_queued),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &MEMORY_PRESSURE_STATE,
+        |s| s.pressure_state.code(),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &TRACE_SQLITE_POOL_CONNECTIONS,
+        |s| gauge_i64(s.trace_sqlite_pool_connections),
+        memory,
+    );
+    {
+        let memory = Arc::clone(memory);
+        let instrument = meter
+            .i64_observable_up_down_counter(TAB_REGISTRY_ENTRIES.otel)
+            .with_description(TAB_REGISTRY_ENTRIES.help)
+            .with_unit(TAB_REGISTRY_ENTRIES.unit)
+            .with_callback(move |observer| {
+                if let Some(snapshot) = memory.read() {
+                    let values = [
+                        (TabRegistryKind::Tabs, snapshot.tab_registry_tabs),
+                        (TabRegistryKind::Gones, snapshot.tab_registry_gones),
+                        (TabRegistryKind::Slots, snapshot.tab_registry_slots),
+                        (TabRegistryKind::Urls, snapshot.tab_registry_urls),
+                    ];
+                    for (kind, value) in values {
+                        observer.observe(
+                            gauge_i64(value),
+                            &[KeyValue::new(REGISTRY_KIND.key(), kind.as_str())],
+                        );
+                    }
+                }
+            })
+            .build();
+        drop(instrument);
+    }
+    observe_i64(
+        meter,
+        &HOLDER_FEED_DEPTH,
+        |s| gauge_i64(s.holder_feed_depth),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &REQUEST_LEDGER_ENTRIES,
+        |s| gauge_i64(s.request_ledger_entries),
+        memory,
+    );
+    observe_i64(
+        meter,
+        &CONFIRM_QUEUE_DEPTH,
+        |s| gauge_i64(s.confirm_queue_depth),
+        memory,
+    );
 }
 
 /// The registry types `http.response.status_code` as an int.
@@ -609,7 +1114,7 @@ mod tests {
     use crate::prometheus::{family_name, label_name};
 
     /// wire-contract.md's table, row by row: scrape name, OTLP name, kind, unit.
-    const WIRE_CONTRACT: [(&str, &str, Kind, &str); 16] = [
+    const WIRE_CONTRACT: [(&str, &str, Kind, &str); 41] = [
         ("neo_runs_total", "neo.runs", Kind::Counter, "{run}"),
         ("neo_run_active", "neo.run.active", Kind::Gauge, "{run}"),
         (
@@ -686,6 +1191,151 @@ mod tests {
             Kind::Counter,
             "{USD}",
         ),
+        (
+            "neo_process_rss_bytes",
+            "neo.process.rss",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_process_vm_hwm_bytes",
+            "neo.process.vm_hwm",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_process_anon_bytes",
+            "neo.process.anon",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_process_file_bytes",
+            "neo.process.file",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_process_threads",
+            "neo.process.threads",
+            Kind::Gauge,
+            "{thread}",
+        ),
+        ("neo_process_fds", "neo.process.fds", Kind::Gauge, "{fd}"),
+        (
+            "neo_cgroup_memory_current_bytes",
+            "neo.cgroup.memory.current",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_cgroup_memory_max_bytes",
+            "neo.cgroup.memory.max",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_memory_limit_bytes",
+            "neo.memory.limit",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_memory_limit_source",
+            "neo.memory.limit.source",
+            Kind::Gauge,
+            "{source}",
+        ),
+        (
+            "neo_js_realms_ready",
+            "neo.js.realms.ready",
+            Kind::Gauge,
+            "{realm}",
+        ),
+        (
+            "neo_js_realms_active",
+            "neo.js.realms.active",
+            Kind::Gauge,
+            "{realm}",
+        ),
+        (
+            "neo_js_pool_target",
+            "neo.js.pool.target",
+            Kind::Gauge,
+            "{realm}",
+        ),
+        (
+            "neo_js_realm_heap_bytes",
+            "neo.js.realm.heap",
+            Kind::Gauge,
+            "By",
+        ),
+        (
+            "neo_js_runs_active",
+            "neo.js.runs.active",
+            Kind::Gauge,
+            "{run}",
+        ),
+        (
+            "neo_js_runs_queued",
+            "neo.js.runs.queued",
+            Kind::Gauge,
+            "{run}",
+        ),
+        (
+            "neo_run_queue_wait_seconds",
+            "neo.run.queue.wait",
+            Kind::Histogram,
+            "s",
+        ),
+        (
+            "neo_runs_admitted_total",
+            "neo.runs.admitted",
+            Kind::Counter,
+            "{run}",
+        ),
+        (
+            "neo_memory_pressure_state",
+            "neo.memory.pressure.state",
+            Kind::Gauge,
+            "{state}",
+        ),
+        (
+            "neo_memory_pressure_transitions_total",
+            "neo.memory.pressure.transitions",
+            Kind::Counter,
+            "{transition}",
+        ),
+        (
+            "neo_trace_sqlite_pool_connections",
+            "neo.trace.sqlite.pool.connections",
+            Kind::Gauge,
+            "{connection}",
+        ),
+        (
+            "neo_tab_registry_entries",
+            "neo.tab.registry.entries",
+            Kind::Gauge,
+            "{entry}",
+        ),
+        (
+            "neo_holder_feed_depth",
+            "neo.holder.feed.depth",
+            Kind::Gauge,
+            "{note}",
+        ),
+        (
+            "neo_request_ledger_entries",
+            "neo.request.ledger.entries",
+            Kind::Gauge,
+            "{entry}",
+        ),
+        (
+            "neo_confirm_queue_depth",
+            "neo.confirm.queue.depth",
+            Kind::Gauge,
+            "{request}",
+        ),
     ];
 
     #[test]
@@ -738,13 +1388,17 @@ mod tests {
             );
             let leaf = name.rsplit('.').next().unwrap_or(name);
             match spec.kind {
-                // An up-down counter is never pluralized: `.count` for the things the namespace
-                // names, `.active` for the ones in progress.
+                // Gauges name their quantity (`rss`, `heap`, `state`, `ready`): an up-down
+                // counter is never pluralized and gets no `_total`.
                 Kind::Gauge => assert!(
-                    matches!(leaf, "count" | "active"),
-                    "{name}: an up-down counter ends in `.count` or `.active`"
+                    !leaf.contains("total"),
+                    "{name}: a gauge has no `.total` in its name"
                 ),
-                Kind::Histogram => assert_eq!(leaf, "duration", "{name}: a time is a `.duration`"),
+                // Durations and waits carry their unit `s`; the scrape adds `_seconds`.
+                Kind::Histogram => assert!(
+                    matches!(leaf, "duration" | "wait"),
+                    "{name}: a time is a `.duration` or `.wait`"
+                ),
                 Kind::Counter => {}
             }
         }
@@ -822,9 +1476,11 @@ mod tests {
                         "{}: only a histogram has buckets",
                         spec.otel
                     );
+                    let annotation = spec.unit.starts_with('{') && spec.unit.ends_with('}');
+                    let bytes_ok = spec.kind == Kind::Gauge && spec.unit == "By";
                     assert!(
-                        spec.unit.starts_with('{') && spec.unit.ends_with('}'),
-                        "{}: a count of things has a UCUM annotation as its unit",
+                        annotation || bytes_ok,
+                        "{}: a counted value has a UCUM annotation, a byte gauge uses `By`",
                         spec.otel
                     );
                 }
@@ -891,5 +1547,20 @@ mod tests {
             }),
             "a later source replaces the earlier one, and is read at each collection"
         );
+    }
+
+    #[test]
+    fn the_memory_slot_reads_nothing_until_set_then_the_latest_source() {
+        let slot = MemorySource::default();
+        assert_eq!(slot.read(), None, "no source: gauges report nothing");
+        slot.set(Arc::new(MemorySnapshot::default));
+        slot.set(Arc::new(|| MemorySnapshot {
+            rss_bytes: 123,
+            pressure_state: PressureState::Pressure,
+            ..MemorySnapshot::default()
+        }));
+        let snapshot = slot.read().expect("the latest source is read");
+        assert_eq!(snapshot.rss_bytes, 123);
+        assert_eq!(snapshot.pressure_state, PressureState::Pressure);
     }
 }

@@ -28,6 +28,11 @@ const ANNOUNCED: usize = 1024;
 /// which refuses rather than grants, and the bound also ends a loop a bad announcement could make.
 const OPENER_HOPS: usize = 16;
 
+/// Feature slots a single tab may hold. The SDK facade registers a small fixed set of feature
+/// types per tab; this is a defensive cap so a programming mistake cannot grow per-tab maps
+/// without bound, and [`TabRegistry::slot`] refuses a new type beyond it.
+const MAX_SLOTS_PER_TAB: usize = 32;
+
 /// What Neo keeps in memory per tab: who opened it, when it was last in use (its idle clock),
 /// which runs in flight used it, its feature state, and which task holds it ([`TaskBook`], whose
 /// record of each task's last acted-on tab is the task's built-in `page`). From the holders and
@@ -54,6 +59,30 @@ pub(crate) struct TabRegistry {
     /// Listings and event settle points wait until this reaches zero so a newly created blank
     /// consent tab is never visible to scripts in the window before reservation lands.
     reserving: watch::Sender<usize>,
+}
+
+/// Counts of the registry's retained maps, read by the memory sampler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabRegistryStats {
+    pub(crate) tabs: usize,
+    pub(crate) gones: usize,
+    pub(crate) slots: usize,
+    pub(crate) urls: usize,
+    pub(crate) host_reserved: usize,
+    pub(crate) host_reserved_urls: usize,
+    pub(crate) popups: usize,
+    pub(crate) announced: usize,
+    pub(crate) runs: usize,
+    pub(crate) closed_history: usize,
+    pub(crate) task_holders: usize,
+}
+
+/// Entries removed by one [`TabRegistry::reconcile`] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabRegistryReconcile {
+    pub(crate) tab_urls: usize,
+    pub(crate) host_reserved_urls: usize,
+    pub(crate) popups: usize,
 }
 
 /// Keeps concurrent script listings waiting while the host creates and reserves a blank tab.
@@ -473,6 +502,63 @@ impl TabRegistry {
             .collect()
     }
 
+    /// A point-in-time count of the registry's retained maps, for the memory gauges and tests.
+    #[must_use]
+    pub(crate) fn stats(&self) -> TabRegistryStats {
+        let state = self.lock();
+        TabRegistryStats {
+            tabs: state.open.len(),
+            gones: state.gone.len(),
+            slots: state.open.values().map(|entry| entry.slots.len()).sum(),
+            urls: state.tab_urls.len()
+                + state
+                    .host_reserved_urls
+                    .values()
+                    .map(HashSet::len)
+                    .sum::<usize>(),
+            host_reserved: state.host_reserved.len(),
+            host_reserved_urls: state.host_reserved_urls.len(),
+            popups: state.popups.len(),
+            announced: state.announced.openers.len(),
+            runs: state.runs.len(),
+            closed_history: state.closed_at.len(),
+            task_holders: state.tasks.holder_count(),
+        }
+    }
+
+    /// Periodic reconciliation for the housekeeping tick: trims maps whose keys cannot belong
+    /// to a live tab or a still-cached gone tab. Only provably non-live entries leave:
+    /// host-reserved tabs and their remembered URLs stay while reserved (a reserved tab on a
+    /// core-excluded page is deliberately not in `open`, and the tab watch removes the
+    /// reservation on confirmed close or socket reset).
+    pub(crate) fn reconcile(&self) -> TabRegistryReconcile {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let before_urls = state.tab_urls.len();
+        let before_host_urls = state.host_reserved_urls.len();
+        let before_popups = state.popups.len();
+        let TabState {
+            open,
+            gone,
+            host_reserved,
+            host_reserved_urls,
+            tab_urls,
+            popups,
+            ..
+        } = state;
+        tab_urls.retain(|tab, url| {
+            !url.is_empty()
+                && (open.contains_key(tab) || gone.contains_key(tab) || host_reserved.contains(tab))
+        });
+        host_reserved_urls.retain(|tab, urls| host_reserved.contains(tab) && !urls.is_empty());
+        popups.retain(|popup, opener| open.contains_key(popup) && open.contains_key(opener));
+        TabRegistryReconcile {
+            tab_urls: before_urls.saturating_sub(tab_urls.len()),
+            host_reserved_urls: before_host_urls.saturating_sub(host_reserved_urls.len()),
+            popups: before_popups.saturating_sub(popups.len()),
+        }
+    }
+
     /// Records the latest URL reported for `tab`. If `tab` is host-reserved (or a popup of one),
     /// remembers every non-blank URL it visits while reserved so `neo.recentHistory` omits them.
     pub(crate) fn note_url(&self, tab: TabId, url: &str) {
@@ -517,8 +603,9 @@ impl TabRegistry {
     }
 
     /// Per-tab feature state (sdk-playwright's facade), created on first
-    /// use. `None` once the tab closed. `T::default` runs under the registry's lock, so it must
-    /// not call back into the registry.
+    /// use. `None` once the tab closed or when the tab already holds
+    /// [`MAX_SLOTS_PER_TAB`] different feature types. `T::default` runs under the registry's
+    /// lock, so it must not call back into the registry.
     #[must_use]
     pub(crate) fn slot<T: Default + Send + Sync + 'static>(
         &self,
@@ -526,9 +613,13 @@ impl TabRegistry {
     ) -> Option<Arc<T>> {
         let mut state = self.lock();
         let entry = state.open.get_mut(&page.tab)?;
+        let key = TypeId::of::<T>();
+        if !entry.slots.contains_key(&key) && entry.slots.len() >= MAX_SLOTS_PER_TAB {
+            return None;
+        }
         let slot = entry
             .slots
-            .entry(TypeId::of::<T>())
+            .entry(key)
             .or_insert_with(|| Arc::new(T::default()));
         // Keyed by `TypeId::of::<T>()`, so the downcast always succeeds.
         Arc::clone(slot).downcast::<T>().ok()
@@ -1099,6 +1190,7 @@ mod tests {
     use std::error::Error;
     use std::sync::Arc;
 
+    use std::any::TypeId;
     use std::collections::{HashMap, HashSet};
 
     use browseros_core::{TabId, TargetId};
@@ -1333,13 +1425,27 @@ mod tests {
             "a tab touched just now is not idle"
         );
         tabs.touched(&agent, tabs.seen());
+        // Read the touch time the registry recorded so the idle boundary is exact rather than
+        // depending on how many nanoseconds pass between statements.
+        let touched = {
+            let state = tabs.lock();
+            state
+                .open
+                .get(&agent.tab)
+                .expect("the touched tab is open")
+                .touched
+        };
         assert!(
-            tabs.idle_agent_tabs(idle, later, &HashMap::new())
-                .is_empty(),
+            tabs.idle_agent_tabs(
+                idle,
+                touched + idle - Duration::from_nanos(1),
+                &HashMap::new()
+            )
+            .is_empty(),
             "a touch restarts the idle clock"
         );
         assert_eq!(
-            tabs.idle_agent_tabs(idle, Instant::now() + idle, &HashMap::new()),
+            tabs.idle_agent_tabs(idle, touched + idle, &HashMap::new()),
             vec![agent],
             "a touch keeps an agent tab the janitor's"
         );
@@ -1938,5 +2044,71 @@ mod tests {
             "a restore emits nothing: the saved record already holds it"
         );
         Ok(())
+    }
+    #[test]
+    fn reconciliation_cleans_closed_tab_maps_and_stats_count_them() {
+        let tabs = TabRegistry::new();
+        let opener = page(1, 101);
+        let popup = page(2, 102);
+        let reserved = TabId(103);
+        tabs.touched(&opener, tabs.seen());
+        tabs.touched(&popup, tabs.seen());
+        tabs.popup(&popup, opener.tab, tabs.seen());
+        tabs.note_url(opener.tab, "https://closed.example/");
+        tabs.reserve_for_host(reserved);
+        tabs.note_url(reserved, "https://person.example/");
+        assert!(tabs.slot::<u64>(&opener).is_some());
+        let stats = tabs.stats();
+        // Two touched tabs plus the host-reserved tab (host reservation puts it in `open` so the
+        // door can see its origin, and keeps it in `host_reserved` until the watch confirms).
+        assert_eq!((stats.tabs, stats.slots, stats.popups), (3, 1, 1));
+        assert_eq!(
+            (stats.urls, stats.host_reserved_urls),
+            (3, 1),
+            "two latest URLs plus the reserved tab's remembered URL set"
+        );
+
+        tabs.removing(opener.tab)();
+        // The closed tab's URL and slot stay until reconciliation (the watch may still show a
+        // tab for a moment after its close answered).
+        tabs.reconcile();
+        let after = tabs.stats();
+        assert_eq!(after.tabs, 2, "popup and reserved tab remain");
+        assert_eq!(after.slots, 0);
+        assert_eq!(after.popups, 0);
+        assert_eq!(
+            after.urls, 2,
+            "the reserved tab's latest URL and remembered URL set stay while reserved"
+        );
+        assert_eq!(after.host_reserved_urls, 1);
+        assert_eq!(after.host_reserved, 1);
+        tabs.host_reserved_closed(reserved);
+        tabs.reconcile();
+        assert_eq!(tabs.stats().urls, 0);
+        assert_eq!(tabs.stats().host_reserved_urls, 0);
+    }
+
+    #[test]
+    fn five_thousand_tab_churn_returns_to_steady_state_after_one_reconcile() {
+        let tabs = TabRegistry::new();
+        for index in 0..5_000_i64 {
+            let tab = page(1, 10_000 + index);
+            let seen = tabs.seen();
+            tabs.touched(&tab, seen);
+            tabs.note_url(tab.tab, "https://churn.example/");
+            let id = TypeId::of::<u64>();
+            let mut state = tabs.lock();
+            if let Some(entry) = state.open.get_mut(&tab.tab) {
+                entry.slots.insert(id, Arc::new(1_u64));
+            }
+            drop(state);
+            tabs.removing(tab.tab)();
+        }
+        tabs.reconcile();
+        let stats = tabs.stats();
+        assert_eq!(
+            (stats.tabs, stats.slots, stats.urls, stats.popups),
+            (0, 0, 0, 0)
+        );
     }
 }

@@ -283,6 +283,10 @@ error_codes! {
     HOST_ERROR = "host_error";
     /// An operation drives the page outside the dispatcher and holds it busy.
     PAGE_BUSY = "page_busy";
+    /// The run admission queue stayed full past its timeout; repeat after `retryAfterMs`.
+    BUSY = "busy";
+    /// The run admission queue refused because memory was critical; repeat after `retryAfterMs`.
+    RESOURCE_EXHAUSTED = "resource_exhausted";
     /// This Neo has no CAPTCHA provider key, so `neo.solveCaptcha` is off. The deployment adds
     /// one; the script cannot.
     CAPTCHA_UNAVAILABLE = "captcha_unavailable";

@@ -87,6 +87,16 @@ pub(super) struct PrimedRealm {
     /// The agent function's parameter list, read once after the preludes loaded so a run does
     /// not have to call back into the realm to compile its wrapper.
     parameters: String,
+    /// QuickJS's measured heap allocation after priming (`malloc_size`), for pool gauges and
+    /// the JS committed budget.
+    heap_bytes: u64,
+}
+
+impl PrimedRealm {
+    /// Measured QuickJS heap bytes held by this fresh realm.
+    pub(super) fn heap_bytes(&self) -> u64 {
+        self.heap_bytes
+    }
 }
 
 /// One script to run. A plain data bag.
@@ -458,19 +468,31 @@ pub(crate) fn run_script_with_pool<'a>(
     Box::pin(async move {
         let mut lease = pool.lease();
         let primed = lease.as_mut().and_then(RealmLease::take_realm);
+        let js_memory_bytes = pool.js_memory_bytes();
         let end = match primed {
-            Some(primed) => run_script_with_realm(run, dispatcher, script, Some(primed)).await,
+            Some(primed) => {
+                run_script_with_realm_at(run, dispatcher, script, Some(primed), js_memory_bytes)
+                    .await
+            }
             None => {
                 // No ready realm: build one off the async worker, then run it in that fresh
                 // realm. If setup itself fails, fall back to the inline path so the run reports
                 // the engine error the way it always has.
                 match pool.build_for_run().await {
                     Ok(primed) => {
-                        run_script_with_realm(run, dispatcher, script, Some(primed)).await
+                        run_script_with_realm_at(
+                            run,
+                            dispatcher,
+                            script,
+                            Some(primed),
+                            js_memory_bytes,
+                        )
+                        .await
                     }
                     Err(error) => {
                         tracing::debug!(%error, "could not build a realm for a run; building inline");
-                        run_script_with_realm(run, dispatcher, script, None).await
+                        run_script_with_realm_at(run, dispatcher, script, None, js_memory_bytes)
+                            .await
                     }
                 }
             }
@@ -480,21 +502,32 @@ pub(crate) fn run_script_with_pool<'a>(
     })
 }
 
+#[cfg(test)]
 pub(super) async fn run_script_with_realm(
     run: &Arc<RunCtx>,
     dispatcher: &Arc<Dispatcher>,
     script: Script,
     primed: Option<PrimedRealm>,
 ) -> ScriptEnd {
+    run_script_with_realm_at(run, dispatcher, script, primed, Defaults::JS_MEMORY_BYTES).await
+}
+
+pub(super) async fn run_script_with_realm_at(
+    run: &Arc<RunCtx>,
+    dispatcher: &Arc<Dispatcher>,
+    script: Script,
+    primed: Option<PrimedRealm>,
+    js_memory_bytes: usize,
+) -> ScriptEnd {
     let bridge = Arc::new(Bridge::new(Arc::clone(run), Arc::clone(dispatcher)));
     let cause = Arc::new(HaltCause::default());
     let mut blobs = Vec::new();
-    let outcome = match evaluate(run, &bridge, &cause, script, primed).await {
-        Evaluated::Settled(json) => settle(&json, &bridge, &mut blobs),
+    let outcome = match evaluate(run, &bridge, &cause, script, primed, js_memory_bytes).await {
+        Evaluated::Settled(json) => settle(&json, &bridge, &mut blobs, js_memory_bytes),
         Evaluated::Uncompiled(message) => {
             ScriptOutcome::Failed(OperationError::script(ErrorCode::SYNTAX_ERROR, message))
         }
-        Evaluated::Halted(message) => halted(run, cause.get(), &message),
+        Evaluated::Halted(message) => halted(run, cause.get(), &message, js_memory_bytes),
         Evaluated::Engine(message) => ScriptOutcome::Failed(OperationError::neo(
             ErrorCode::INTERNAL_ERROR,
             format_args!("the JavaScript runtime failed: {message}"),
@@ -510,24 +543,38 @@ pub(super) async fn run_script_with_realm(
 
 /// Evaluates the realm setup (web globals, bootstrap, preludes) with natives that resolve the
 /// run's bridge only when called, so the result is a fresh realm a later run can bind to itself.
+#[cfg(test)]
 pub(super) async fn build_primed_realm() -> Result<PrimedRealm, String> {
+    build_primed_realm_with_heap(Defaults::JS_MEMORY_BYTES).await
+}
+
+pub(super) async fn build_primed_realm_with_heap(
+    js_memory_bytes: usize,
+) -> Result<PrimedRealm, String> {
     let runtime = AsyncRuntime::new().map_err(|error| error.to_string())?;
-    runtime.set_memory_limit(Defaults::JS_MEMORY_BYTES).await;
+    runtime.set_memory_limit(js_memory_bytes).await;
     runtime.set_max_stack_size(Defaults::JS_STACK_BYTES).await;
     let context = AsyncContext::full(&runtime)
         .await
         .map_err(|error| error.to_string())?;
     let slot = Arc::new(OnceLock::new());
     let primed = context
-        .async_with(async |ctx| prime_realm(&ctx, NativeHost::Slot(Arc::clone(&slot))))
+        .async_with(async |ctx| {
+            prime_realm(&ctx, NativeHost::Slot(Arc::clone(&slot)), js_memory_bytes)
+        })
         .await;
     match primed {
-        Ok(parameters) => Ok(PrimedRealm {
-            context,
-            runtime,
-            slot,
-            parameters,
-        }),
+        Ok(parameters) => {
+            let usage = runtime.memory_usage().await;
+            let heap_bytes = u64::try_from(usage.malloc_size).unwrap_or(0);
+            Ok(PrimedRealm {
+                context,
+                runtime,
+                slot,
+                parameters,
+                heap_bytes,
+            })
+        }
         Err(message) => {
             drop(context);
             drop(runtime);
@@ -539,7 +586,7 @@ pub(super) async fn build_primed_realm() -> Result<PrimedRealm, String> {
 /// Builds a primed realm on the calling thread, driving rquickjs's setup futures itself. Realm
 /// setup evaluates synchronous JavaScript, so callers run this on a blocking thread and never
 /// occupy a Tokio worker during it.
-pub(super) fn build_primed_realm_blocking() -> Result<PrimedRealm, String> {
+pub(super) fn build_primed_realm_blocking(js_memory_bytes: usize) -> Result<PrimedRealm, String> {
     struct NoopWake;
     impl std::task::Wake for NoopWake {
         fn wake(self: Arc<Self>) {}
@@ -548,7 +595,7 @@ pub(super) fn build_primed_realm_blocking() -> Result<PrimedRealm, String> {
 
     let waker = std::task::Waker::from(Arc::new(NoopWake));
     let mut cx = Context::from_waker(&waker);
-    let mut build = Box::pin(build_primed_realm());
+    let mut build = Box::pin(build_primed_realm_with_heap(js_memory_bytes));
     loop {
         match build.as_mut().poll(&mut cx) {
             Poll::Ready(result) => return result,
@@ -567,6 +614,7 @@ async fn evaluate(
     cause: &Arc<HaltCause>,
     script: Script,
     primed: Option<PrimedRealm>,
+    js_memory_bytes: usize,
 ) -> Evaluated {
     let clock = Arc::new(SliceClock::new());
     let (context, runtime, parameters) = match primed {
@@ -575,6 +623,7 @@ async fn evaluate(
             runtime,
             slot,
             parameters,
+            heap_bytes: _,
         }) => {
             if slot.set(Arc::clone(bridge)).is_err() {
                 drop(context);
@@ -593,7 +642,7 @@ async fn evaluate(
                 Ok(runtime) => runtime,
                 Err(error) => return Evaluated::Engine(error.to_string()),
             };
-            runtime.set_memory_limit(Defaults::JS_MEMORY_BYTES).await;
+            runtime.set_memory_limit(js_memory_bytes).await;
             runtime.set_max_stack_size(Defaults::JS_STACK_BYTES).await;
             runtime
                 .set_interrupt_handler(Some(interrupt_handler(run, &clock, cause)))
@@ -624,7 +673,7 @@ async fn evaluate(
         clock,
         context.async_with(async move |ctx| match parameters {
             Some(parameters) => evaluate_primed_in(&ctx, &code, &init, &parameters).await,
-            None => evaluate_in(&ctx, &natives, &code, &init).await,
+            None => evaluate_in(&ctx, &natives, &code, &init, js_memory_bytes).await,
         }),
     );
     let evaluated = tokio::select! {
@@ -645,8 +694,9 @@ async fn evaluate_in<'js>(
     bridge: &Arc<Bridge>,
     code: &str,
     init: &str,
+    js_memory_bytes: usize,
 ) -> Evaluated {
-    let (neo_run, main) = match prepare(ctx, bridge, code) {
+    let (neo_run, main) = match prepare(ctx, bridge, code, js_memory_bytes) {
         Ok(prepared) => prepared,
         Err(evaluated) => return evaluated,
     };
@@ -691,20 +741,21 @@ fn prepare<'js>(
     ctx: &Ctx<'js>,
     bridge: &Arc<Bridge>,
     code: &str,
+    js_memory_bytes: usize,
 ) -> Result<(Function<'js>, Function<'js>), Evaluated> {
-    let parameters =
-        prime_realm(ctx, NativeHost::Bound(Arc::clone(bridge))).map_err(Evaluated::Engine)?;
+    let parameters = prime_realm(ctx, NativeHost::Bound(Arc::clone(bridge)), js_memory_bytes)
+        .map_err(Evaluated::Engine)?;
     prepare_agent(ctx, code, &parameters)
 }
 
 /// Evaluates the web globals, bootstrap and preludes with a realm whose natives can be bound to
 /// a bridge either now (a fresh realm) or when a pre-warmed realm is handed to its run. Returns
 /// the parameter list the agent function will declare.
-fn prime_realm(ctx: &Ctx<'_>, host: NativeHost) -> Result<String, String> {
+fn prime_realm(ctx: &Ctx<'_>, host: NativeHost, js_memory_bytes: usize) -> Result<String, String> {
     install(ctx, host)
         .catch(ctx)
         .map_err(|caught| caught.to_string())?;
-    install_web_globals(ctx, Defaults::JS_MEMORY_BYTES)
+    install_web_globals(ctx, js_memory_bytes)
         .catch(ctx)
         .map_err(|caught| format!("web_globals.js: {caught}"))?;
     for file in iter::once(&BOOTSTRAP).chain(PRELUDES) {
@@ -889,7 +940,12 @@ fn interrupt_handler(
 /// The script's settled JSON as its outcome. A returned value over the limit keeps its largest
 /// bytes in `blobs` and returns markers for them; a thrown error's text is not held to the limit,
 /// since it parses into three strings, clipped below. The realm's heap bounds `json`.
-fn settle(json: &str, bridge: &Bridge, blobs: &mut Vec<ResultBlob>) -> ScriptOutcome {
+fn settle(
+    json: &str,
+    bridge: &Bridge,
+    blobs: &mut Vec<ResultBlob>,
+    js_memory_bytes: usize,
+) -> ScriptOutcome {
     if json.starts_with(SETTLED_OK) {
         let levels = neo_trace::json_value_depth(json).saturating_sub(1);
         if levels > MAX_RETURN_DEPTH {
@@ -946,7 +1002,13 @@ fn settle(json: &str, bridge: &Bridge, blobs: &mut Vec<ResultBlob>) -> ScriptOut
             message,
             stack,
             thrown_null,
-        })) => ScriptOutcome::Failed(thrown_error(name, message, &stack, thrown_null)),
+        })) => ScriptOutcome::Failed(thrown_error(
+            name,
+            message,
+            &stack,
+            thrown_null,
+            js_memory_bytes,
+        )),
         Err(error) => ScriptOutcome::Failed(OperationError::neo(
             ErrorCode::INTERNAL_ERROR,
             format_args!("the bootstrap settled the run with JSON Neo cannot read: {error}"),
@@ -956,9 +1018,15 @@ fn settle(json: &str, bridge: &Bridge, blobs: &mut Vec<ResultBlob>) -> ScriptOut
 
 /// What the script threw, as the run's error, its name and message each cut to [`TEXT_CHARS`],
 /// unless it is QuickJS's report of a full heap ([`is_out_of_memory`]).
-fn thrown_error(name: String, message: String, stack: &str, thrown_null: bool) -> OperationError {
+fn thrown_error(
+    name: String,
+    message: String,
+    stack: &str,
+    thrown_null: bool,
+    js_memory_bytes: usize,
+) -> OperationError {
     if is_out_of_memory(&name, &message, thrown_null) {
-        return out_of_memory();
+        return out_of_memory(js_memory_bytes);
     }
     let (name, message) = (
         dispatch::clip(name, TEXT_CHARS),
@@ -973,7 +1041,12 @@ fn thrown_error(name: String, message: String, stack: &str, thrown_null: bool) -
     OperationError::script(ErrorCode::SCRIPT_ERROR, located(&text, site.as_deref()))
 }
 
-fn halted(run: &RunCtx, cause: Option<Halt>, message: &str) -> ScriptOutcome {
+fn halted(
+    run: &RunCtx,
+    cause: Option<Halt>,
+    message: &str,
+    js_memory_bytes: usize,
+) -> ScriptOutcome {
     match cause {
         Some(Halt::LongTask) => ScriptOutcome::Failed(OperationError::script(
             ErrorCode::LONG_TASK,
@@ -985,7 +1058,9 @@ fn halted(run: &RunCtx, cause: Option<Halt>, message: &str) -> ScriptOutcome {
         )),
         Some(Halt::RunStopped) => ScriptOutcome::Stopped,
         None if run.stop_reason().is_some() => ScriptOutcome::Stopped,
-        None if message.contains("out of memory") => ScriptOutcome::Failed(out_of_memory()),
+        None if message.contains("out of memory") => {
+            ScriptOutcome::Failed(out_of_memory(js_memory_bytes))
+        }
         None => ScriptOutcome::Failed(OperationError::neo(
             ErrorCode::INTERNAL_ERROR,
             format_args!("the script stopped unexpectedly: {message}"),
@@ -1012,12 +1087,12 @@ fn is_out_of_memory(name: &str, message: &str, thrown_null: bool) -> bool {
 /// Neo's error for a run whose heap reached its limit (lead's decision, 2026-11-12): the limit is
 /// Neo's, and what fills it is most often what a page hands the script (a snapshot's tree, a
 /// page's text), not the script's own code.
-fn out_of_memory() -> OperationError {
+fn out_of_memory(js_memory_bytes: usize) -> OperationError {
     OperationError::neo(
         ErrorCode::OUT_OF_MEMORY,
         format_args!(
             "the script ran out of its {} MiB memory limit",
-            Defaults::JS_MEMORY_BYTES / (1024 * 1024)
+            js_memory_bytes / (1024 * 1024)
         ),
     )
 }

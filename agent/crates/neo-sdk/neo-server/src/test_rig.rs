@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
-use tokio::sync::{Barrier, mpsc};
+use tokio::sync::Barrier;
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
@@ -36,7 +36,7 @@ use crate::dispatch::{
     OperationError, PageChange, PageTarget, RegistryBuilder, RegistryError, RunCtx, RunGuard,
     RunStart,
 };
-use crate::host::{HolderFeed, Note, TabHolders};
+use crate::host::{HolderFeed, TabHolders};
 use crate::run::{RunService, RunServiceParts};
 use crate::test_support::FakeCdp;
 
@@ -224,6 +224,24 @@ impl TestRig {
         )
     }
 
+    /// The run service over this rig with explicit memory and replay configuration.
+    pub(crate) fn run_service_with_config(
+        &self,
+        orphan_grace: Duration,
+        memory: crate::config::MemoryConfig,
+        replay: crate::config::ReplayBudgetConfig,
+    ) -> Arc<RunService> {
+        RunService::new_with_config(
+            self.service_parts(
+                Arc::clone(&self.dispatcher),
+                Arc::clone(&self.tabs),
+                orphan_grace,
+            ),
+            memory,
+            replay,
+        )
+    }
+
     /// The run service over this rig, reporting its runs and their ops to `telemetry` (a test's
     /// in-memory pipeline) instead of the no-op.
     pub(crate) fn run_service_reporting(
@@ -378,7 +396,7 @@ pub(crate) struct PendingRestore {
     holders: Arc<TabHolders>,
     link: Arc<BrowserLink>,
     tabs: Arc<TabRegistry>,
-    notes: mpsc::UnboundedReceiver<Note>,
+    notes: crate::host::HolderNotes,
     writer: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 

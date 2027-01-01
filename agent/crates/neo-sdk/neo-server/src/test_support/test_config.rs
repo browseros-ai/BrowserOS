@@ -50,6 +50,8 @@ pub fn test_config(state_dir: &Path) -> AppConfig {
         xvnc: CLOSED_XVNC,
         ignored_trace_value_bytes: false,
         telemetry: TelemetryConfig::default(),
+        memory: crate::config::MemoryConfig::default(),
+        replay: crate::config::ReplayBudgetConfig::default(),
     };
     AppConfig {
         launch,

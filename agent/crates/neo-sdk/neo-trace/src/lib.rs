@@ -74,7 +74,7 @@ pub use record_policy::{RecordPolicy, Screenshots, Values};
 pub use redactor::{Bounded, RedactionLimits, Redactor, Truncation};
 pub use replay_pictures::{ReplayPictures, ReplayRun, ReplayWriter};
 pub use run_download::{DownloadStatus, RunDownload};
-pub use run_outputs::{KeptFile, RunOutputs};
+pub use run_outputs::{KeptFile, OutputBudgetMode, OutputBudgetStats, RunOutputs};
 pub use run_record::{RunAccess, RunEffects, RunEnded, RunStarted, RunStatus, RunTabsScope};
 pub use salvage::{Loss, Recovery, Salvage};
 pub use screenshot_queue::{Shot, ShotAnswer, ShotJob, ShotJobs, ShotQueue, screenshot_queue};

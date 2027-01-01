@@ -1292,8 +1292,28 @@ paths:
         `http_response_status_code`, `neo_navigation_errors_total` (`neo.navigation.errors`) by
         `error_type`, `neo_captcha_solves_total` (`neo.captcha.solves`) by `neo_captcha_family`
         and `neo_captcha_verdict`, `neo_captcha_reasons_total` (`neo.captcha.reasons`) by
-        `neo_captcha_reason`, and `neo_captcha_spend_total` (`neo.captcha.spend`) by
-        `neo_captcha_provider`. Every one has its `# HELP` and `# TYPE` lines from the first
+        `neo_captcha_reason`, `neo_captcha_spend_total` (`neo.captcha.spend`) by
+        `neo_captcha_provider`, `neo_process_rss_bytes` (`neo.process.rss`),
+        `neo_process_vm_hwm_bytes` (`neo.process.vm_hwm`), `neo_process_anon_bytes`
+        (`neo.process.anon`), `neo_process_file_bytes` (`neo.process.file`),
+        `neo_process_threads` (`neo.process.threads`), `neo_process_fds` (`neo.process.fds`),
+        `neo_cgroup_memory_current_bytes` (`neo.cgroup.memory.current`),
+        `neo_cgroup_memory_max_bytes` (`neo.cgroup.memory.max`), `neo_memory_limit_bytes`
+        (`neo.memory.limit`), `neo_memory_limit_source` (`neo.memory.limit.source`) by
+        `neo_memory_limit_source`, `neo_js_realms_ready` (`neo.js.realms.ready`),
+        `neo_js_realms_active` (`neo.js.realms.active`), `neo_js_pool_target`
+        (`neo.js.pool.target`), `neo_js_realm_heap_bytes` (`neo.js.realm.heap`) by
+        `neo_js_realm_state`, `neo_js_runs_active` (`neo.js.runs.active`), `neo_js_runs_queued`
+        (`neo.js.runs.queued`), `neo_run_queue_wait_seconds` (`neo.run.queue.wait`),
+        `neo_runs_admitted_total` (`neo.runs.admitted`) by `neo_runs_admitted_result`,
+        `neo_memory_pressure_state` (`neo.memory.pressure.state`),
+        `neo_memory_pressure_transitions_total` (`neo.memory.pressure.transitions`) by
+        `neo_memory_pressure_from` and `neo_memory_pressure_to`,
+        `neo_trace_sqlite_pool_connections` (`neo.trace.sqlite.pool.connections`),
+        `neo_tab_registry_entries` (`neo.tab.registry.entries`) by `neo_tab_registry_kind`,
+        `neo_holder_feed_depth` (`neo.holder.feed.depth`), `neo_request_ledger_entries`
+        (`neo.request.ledger.entries`), and `neo_confirm_queue_depth`
+        (`neo.confirm.queue.depth`). Every one has its `# HELP` and `# TYPE` lines from the first
         scrape, in this order, even before it has a sample, so the body is never empty:
         `neo_run_active` and `neo_renderer_crashes_total` start at `0`, `neo_tab_count` has a
         series for each `neo_tab_origin`, and any other family gains a series the first time Neo
@@ -1340,8 +1360,17 @@ paths:
         `unsupported`, `failed`, `cancelled`, `needs_human`), `neo_captcha_reason`
         (`neo.captcha.reason`) the solve's `reason`, and `neo_captcha_provider`
         (`neo.captcha.provider`) `capsolver`, `2captcha`, or `unknown` for a cost reported
-        without one. The attribute keys are the ones Neo's spans use for the same values where a
-        span carries them. No URL, title, tab, run or task id is ever a label. Neo chooses the
+        without one, `neo_memory_limit_source` (`neo.memory.limit.source`) where the effective
+        memory limit came from (`config`, `cgroup_v2`, `cgroup_v1` or `none`),
+        `neo_js_realm_state` (`neo.js.realm.state`) whether a realm is `ready` or `active`,
+        `neo_runs_admitted_result` (`neo.runs.admitted.result`) `admitted`, `queued`,
+        `refused_busy` or `refused_oom`, `neo_memory_pressure_from` (`neo.memory.pressure.from`)
+        and `neo_memory_pressure_to` (`neo.memory.pressure.to`) `normal`, `watch`, `pressure` or
+        `critical`, and `neo_tab_registry_kind` (`neo.tab.registry.kind`) `tabs`, `gones`, `slots`
+        or `urls`. The memory gauges read a cached snapshot sampled at
+        `NEO_MEMORY_SAMPLE_INTERVAL_MS`; until the sampler is installed they report no series,
+        and the cgroup/limit gauges also report none when no finite value exists. The attribute
+        keys are the ones Neo's spans use for the same values where a span carries them. No URL, title, tab, run or task id is ever a label. Neo chooses the
         bucket boundaries: read them from the data. Parse the text with a parser that also
         accepts OpenMetrics extras (`# EOF`, `# UNIT`, exemplars).
 

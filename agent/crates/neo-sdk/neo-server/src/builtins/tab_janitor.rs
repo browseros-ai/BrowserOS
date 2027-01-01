@@ -91,6 +91,24 @@ impl TabJanitor {
         }
     }
 
+    /// Housekeeping reconciliation: trims the tab registry's orphaned maps and the tab ledger's
+    /// lapsed intents, orphan crashes and old claims. Cheap and never fails.
+    pub(crate) fn reconcile(&self, now: Instant) {
+        let registry = self.tabs.reconcile();
+        let life = self.tabs.life().reconcile(now);
+        if registry != Default::default() || life != Default::default() {
+            tracing::debug!(
+                tab_urls = registry.tab_urls,
+                host_reserved_urls = registry.host_reserved_urls,
+                popups = registry.popups,
+                lapsed_closes = life.lapsed_closes,
+                orphan_crashes = life.orphan_crashes,
+                expired_claims = life.expired_claims,
+                "tab registries reconciled"
+            );
+        }
+    }
+
     /// One pass, for the app's housekeeping to call every minute with `Instant::now()`. Returns
     /// the sweep's run, or `None` when nothing idle is free to close or the browser is not
     /// linked (no run is recorded then; the next pass tries again).

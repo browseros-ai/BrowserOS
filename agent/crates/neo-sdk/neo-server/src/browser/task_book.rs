@@ -375,6 +375,11 @@ impl TaskBook {
         }
     }
 
+    /// Number of live tab holders (for registry gauges).
+    pub(super) fn holder_count(&self) -> usize {
+        self.holders.len()
+    }
+
     /// Builds the change only when a sink takes it, so a book with none clones nothing.
     fn emit(&self, change: impl FnOnce() -> BookChange) {
         if let Some(sink) = &self.sink {

@@ -472,6 +472,16 @@ impl Watch {
                 .insert(page.target_id.as_str().to_owned(), page.tab_id);
             self.tabs.note_url(page.tab_id, &page.url);
         }
+        // A listed tab's current page target supersedes any older target the watch still held
+        // for that tab (a destroy event lost without a broadcast lag). Targets of unlisted tabs
+        // (excluded pages) stay: the ledger needs them to keep those tabs open.
+        let listed_targets: std::collections::HashSet<&str> =
+            pages.iter().map(|page| page.target_id.as_str()).collect();
+        let listed_tabs: std::collections::HashSet<TabId> =
+            pages.iter().map(|page| page.tab_id).collect();
+        self.targets.retain(|target, tab| {
+            listed_targets.contains(target.as_str()) || !listed_tabs.contains(tab)
+        });
         for page in &pages {
             if let Some(opener) = self
                 .openers

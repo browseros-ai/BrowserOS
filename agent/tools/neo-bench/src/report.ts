@@ -1,10 +1,21 @@
 /** Markdown rendering of a RunReport. JSON is written unchanged beside it. */
 
+import type { MemorySummary } from './memory'
 import type { RunReport, ScenarioResult } from './runner'
 
 function fmt(value: number, digits = 1): string {
   if (!Number.isFinite(value)) return 'n/a'
   return value.toFixed(digits)
+}
+
+function fmtMiB(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'n/a'
+  return (value / (1024 * 1024)).toFixed(1)
+}
+
+function fmtCount(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'n/a'
+  return String(Math.round(value))
 }
 
 function groupResults(results: ScenarioResult[]): Map<string, ScenarioResult[]> {
@@ -168,6 +179,60 @@ export function renderMarkdown(report: RunReport, options: MarkdownOptions = {})
         }
         push()
       }
+    }
+  }
+
+  const scenarioMemory = report.scenarios.filter(
+    (result): result is ScenarioResult & { memory: MemorySummary } => result.memory !== undefined,
+  )
+  const parallelMemory = (report.parallel?.scenarios ?? []).flatMap((scenario) =>
+    scenario.levels
+      .filter((level) => level.memory !== undefined)
+      .map((level) => ({ scenarioId: scenario.id, level, memory: level.memory as MemorySummary })),
+  )
+  if (report.memory || scenarioMemory.length > 0 || parallelMemory.length > 0) {
+    push('## Memory')
+    push()
+    if (report.memory) {
+      const m = report.memory
+      push(
+        `- Memory windows: ${m.sampled} sampled; max peak RSS ${fmtMiB(m.maxPeakRssBytes)} MiB (max delta ${fmtMiB(m.maxDeltaRssBytes)} MiB); max peak cgroup ${fmtMiB(m.maxPeakCgroupBytes)} MiB; max JS heap active/ready ${fmtMiB(m.maxJsHeapActiveBytes)}/${fmtMiB(m.maxJsHeapReadyBytes)} MiB; max queue peak runs queued/confirm/holder ${fmtCount(m.maxJsRunsQueuedPeak)}/${fmtCount(m.maxConfirmQueuePeak)}/${fmtCount(m.maxHolderFeedPeak)}; max pressure state ${fmtCount(m.maxPressureStatePeak)}; refused busy/oom ${m.totalRunsRefusedBusy}/${m.totalRunsRefusedOom}; pressure transitions ${m.totalPressureTransitions}; errors ${m.totalErrors}.`,
+      )
+      push()
+    }
+    push(
+      'Sampled by neo-bench-server off the request path and collected at scenario / level boundaries, so latency numbers above are unchanged. Byte columns are MiB (1 MiB = 1,048,576 bytes); pressure state is 0 normal, 1 watch, 2 pressure, 3 critical.',
+    )
+    push()
+    if (scenarioMemory.length > 0) {
+      push('### Memory by scenario')
+      push()
+      push(
+        '| Scenario | samples | baseline RSS | peak RSS | delta RSS | peak cgroup | JS active peak | JS ready peak | queued peak | confirm peak | holder peak | pressure peak | refused busy/oom | transitions/errors |',
+      )
+      push('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+      for (const result of scenarioMemory) {
+        const m = result.memory
+        push(
+          `| \`${result.id}\` | ${m.samples} | ${fmtMiB(m.baselineRssBytes)} | ${fmtMiB(m.peakRssBytes)} | ${fmtMiB(m.deltaRssBytes)} | ${fmtMiB(m.peakCgroupBytes)} | ${fmtMiB(m.jsHeapActivePeakBytes)} | ${fmtMiB(m.jsHeapReadyPeakBytes)} | ${fmtCount(m.queuePeaks.jsRunsQueued)} | ${fmtCount(m.queuePeaks.confirmQueue)} | ${fmtCount(m.queuePeaks.holderFeed)} | ${fmtCount(m.pressureStatePeak)} | ${m.drops.runsRefusedBusy}/${m.drops.runsRefusedOom} | ${m.drops.pressureTransitions}/${m.drops.errorsTotal} |`,
+        )
+      }
+      push()
+    }
+    if (parallelMemory.length > 0) {
+      push('### Memory by parallel level')
+      push()
+      push(
+        '| Scenario | N | samples | baseline RSS | peak RSS | delta RSS | peak cgroup | JS active peak | JS ready peak | queued peak | confirm peak | holder peak | pressure peak | refused busy/oom | transitions/errors |',
+      )
+      push('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+      for (const entry of parallelMemory) {
+        const m = entry.memory
+        push(
+          `| \`${entry.scenarioId}\` | ${entry.level.concurrency} | ${m.samples} | ${fmtMiB(m.baselineRssBytes)} | ${fmtMiB(m.peakRssBytes)} | ${fmtMiB(m.deltaRssBytes)} | ${fmtMiB(m.peakCgroupBytes)} | ${fmtMiB(m.jsHeapActivePeakBytes)} | ${fmtMiB(m.jsHeapReadyPeakBytes)} | ${fmtCount(m.queuePeaks.jsRunsQueued)} | ${fmtCount(m.queuePeaks.confirmQueue)} | ${fmtCount(m.queuePeaks.holderFeed)} | ${fmtCount(m.pressureStatePeak)} | ${m.drops.runsRefusedBusy}/${m.drops.runsRefusedOom} | ${m.drops.pressureTransitions}/${m.drops.errorsTotal} |`,
+        )
+      }
+      push()
     }
   }
 

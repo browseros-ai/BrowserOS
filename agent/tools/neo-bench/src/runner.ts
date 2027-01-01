@@ -6,6 +6,13 @@
 
 import { now } from './clock'
 import {
+  collectMemoryWindow,
+  type MemoryRollup,
+  type MemorySummary,
+  resetMemoryWindow,
+  rollupMemorySummary,
+} from './memory'
+import {
   type HandshakeTiming,
   McpTransportError,
   NeoMcpClient,
@@ -97,6 +104,10 @@ export interface ScenarioResult {
   serverOps?: ServerRunBreakdown
   concurrency?: { workers: number; wallMs: number; callsPerSec: number }
   iterationsDetail?: IterationRecord[]
+  /** Memory stress scenario, excluded from the default latency catalogue. */
+  memoryOnly?: boolean
+  /** Server-side memory window sampled around this scenario's measured iterations. */
+  memory?: MemorySummary
 }
 
 export interface RunReport {
@@ -118,6 +129,8 @@ export interface RunReport {
   scenarios: ScenarioResult[]
   /** Present when `--parallel` ran: fixed-iteration concurrency levels per parallel scenario. */
   parallel?: ParallelReport
+  /** Rollup of the memory windows sampled across scenarios or parallel levels. */
+  memory?: MemoryRollup
   totals: {
     scenarios: number
     ok: number
@@ -139,6 +152,12 @@ export interface RunOptions {
   noBrowser?: boolean
   vars?: ScenarioVars
   hostApi?: { url: string; token: string }
+  /** Loopback endpoint of neo-bench-server's memory observer (`memoryUrl` in its ready line). */
+  memoryUrl?: string
+  /** Run only memory stress scenarios (`--memory-only`). */
+  memoryOnly?: boolean
+  /** Include memory stress scenarios alongside the normal catalogue (`--include-memory-only`). */
+  includeMemoryOnly?: boolean
   concurrency?: number
   /** Run the parallel concurrency suite instead of the single-scenario catalogue. */
   parallel?: boolean
@@ -443,6 +462,7 @@ async function runScenarioOnce(
       tokens: { meanTextChars: 0, meanValueChars: 0, meanBytes: 0 },
       errors: 0,
       expectedErrors: 0,
+      ...(scenario.memoryOnly ? { memoryOnly: true } : {}),
       clientInitMs,
     },
     iterations: [],
@@ -477,6 +497,9 @@ async function runScenarioOnce(
     setupMs = round(now() - setupStart)
     if (!setup.ok) return fail(`setup failed: ${setup.error ?? 'unknown'}`)
   }
+
+  const measureMemory = Boolean(options.memoryUrl) && (options.concurrency ?? 1) <= 1
+  if (measureMemory && options.memoryUrl) await resetMemoryWindow(options.memoryUrl)
 
   const runIteration = async (index: number, record: boolean): Promise<IterationRecord> => {
     const iterationVars: ScenarioVars = { ...vars }
@@ -526,6 +549,10 @@ async function runScenarioOnce(
   for (let i = 0; i < options.runs; i++) {
     measured.push(await runIteration(i, true))
   }
+  const memory =
+    measureMemory && options.memoryUrl
+      ? await collectMemoryWindow(options.memoryUrl)
+      : undefined
   if (!cold) await runTeardown(vars)
 
   const calls = measured.flatMap((iteration) => iteration.calls)
@@ -585,6 +612,8 @@ async function runScenarioOnce(
     errors,
     expectedErrors,
     ...(sample ? { sample } : {}),
+    ...(scenario.memoryOnly ? { memoryOnly: true } : {}),
+    ...(memory ? { memory } : {}),
     ...(options.keepSamples ? { iterationsDetail: measured } : {}),
   }
 
@@ -621,6 +650,7 @@ async function runScenarioConcurrent(
   log: (line: string) => void,
 ): Promise<RawScenarioRun> {
   const workers = options.concurrency ?? 1
+  if (options.memoryUrl) await resetMemoryWindow(options.memoryUrl)
   const wallStart = now()
   const perWorker = await Promise.all(
     Array.from({ length: workers }, () =>
@@ -628,6 +658,9 @@ async function runScenarioConcurrent(
     ),
   )
   const wallMs = round(now() - wallStart)
+  const memory = options.memoryUrl
+    ? await collectMemoryWindow(options.memoryUrl)
+    : undefined
   const results = perWorker.map((entry) => entry.result)
   const iterations = perWorker.flatMap((entry) => entry.iterations)
   const calls = iterations.flatMap((iteration) => iteration.calls)
@@ -642,6 +675,8 @@ async function runScenarioConcurrent(
     callLatency: roundSummary(summarize(calls.map((call) => call.ms))),
     errors: iterations.filter((iteration) => !iteration.ok).length,
     ...(base.reason && !ok ? { reason: base.reason } : {}),
+    ...(scenario.memoryOnly ? { memoryOnly: true } : {}),
+    ...(memory ? { memory } : {}),
     concurrency: {
       workers,
       wallMs,
@@ -709,8 +744,12 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
       noBrowser,
       vars: options.vars,
       hostApi: options.hostApi,
+      memoryUrl: options.memoryUrl,
       log,
     })
+    const memory = rollupMemorySummary(
+      parallel.scenarios.flatMap((scenario) => scenario.levels.map((level) => level.memory)),
+    )
     return {
       tool: 'neo-bench',
       version: VERSION,
@@ -728,6 +767,7 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
       handshake,
       scenarios: [],
       parallel,
+      ...(memory ? { memory } : {}),
       totals: {
         scenarios: parallel.totals.scenarios,
         ok: parallel.totals.ok,
@@ -739,7 +779,21 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
     }
   }
 
-  const selected = SCENARIOS.filter((scenario) => scenarioMatches(scenario, options.only))
+  const selected = SCENARIOS.filter((scenario) => {
+    if (options.memoryOnly) {
+      if (!scenario.memoryOnly) return false
+    } else if (scenario.memoryOnly && !options.includeMemoryOnly) {
+      const explicit = options.only?.some(
+        (pattern) =>
+          scenario.id === pattern ||
+          scenario.group === pattern ||
+          scenario.id.startsWith(`${pattern}.`) ||
+          scenario.id.includes(pattern),
+      )
+      if (!explicit) return false
+    }
+    return scenarioMatches(scenario, options.only)
+  })
   const results: ScenarioResult[] = []
   for (const scenario of selected) {
     if (noBrowser && scenario.needsBrowser) {
@@ -761,6 +815,7 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
         tokens: { meanTextChars: 0, meanValueChars: 0, meanBytes: 0 },
         errors: 0,
         expectedErrors: 0,
+        ...(scenario.memoryOnly ? { memoryOnly: true } : {}),
       })
       continue
     }
@@ -777,6 +832,7 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
     }
   }
   applyBaseline(results)
+  const memory = rollupMemorySummary(results.map((result) => result.memory))
   const totals = {
     scenarios: results.length,
     ok: results.filter((result) => result.status === 'ok').length,
@@ -796,6 +852,7 @@ export async function runBench(options: RunOptions): Promise<RunReport> {
     mode: { runs, warmup, cold: options.cold === true, noBrowser, concurrency },
     handshake,
     scenarios: results,
+    ...(memory ? { memory } : {}),
     totals,
     environment: { bun: Bun.version, platform: process.platform },
   }

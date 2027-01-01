@@ -21,19 +21,60 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
+use neo_telemetry::PressureState;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::run_script::{PrimedRealm, build_primed_realm_blocking};
+use crate::config::MemoryConfig;
 
-/// Hard cap on fresh realms kept ready (about 4.1 MB of QuickJS heap each, so at most ~33 MB
-/// idle), however many CPUs or concurrent callers the pool sees.
-const MAX_READY: usize = 8;
+/// Hard cap on fresh realms kept ready when not configured otherwise (about 4.1 MB of QuickJS
+/// heap each, so at most ~33 MB idle), however many CPUs or concurrent callers the pool sees.
+const DEFAULT_MAX_READY: usize = 8;
 
+/// The pool's configured bounds and realm heap ceiling.
+#[derive(Clone, Copy, Debug)]
+struct PoolConfig {
+    max_ready: usize,
+    min_ready: usize,
+    js_memory_bytes: usize,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_ready: DEFAULT_MAX_READY,
+            min_ready: 1,
+            js_memory_bytes: crate::config::Defaults::JS_MEMORY_BYTES,
+        }
+    }
+}
+
+/// A point-in-time view of the pool for telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolStats {
+    /// Fresh realms ready in the pool.
+    pub(crate) ready: usize,
+    /// Runs holding a lease.
+    pub(crate) active: usize,
+    /// The effective warm target under the current pressure state.
+    pub(crate) target: usize,
+    /// Background builders currently running.
+    pub(crate) building: usize,
+    /// Sum of measured QuickJS heap bytes of ready realms.
+    pub(crate) ready_heap_bytes: u64,
+    /// Configured hard cap.
+    pub(crate) max_ready: usize,
+    /// Configured minimum under pressure.
+    pub(crate) min_ready: usize,
+}
+
+#[derive(Clone)]
 pub(crate) struct RealmPool {
     inner: Arc<PoolInner>,
 }
 
 struct PoolInner {
+    config: PoolConfig,
     state: StdMutex<PoolState>,
     /// Most background builder tasks allowed to build at once. Kept below the total build
     /// capacity when there is more than one CPU, leaving a build permit for pool-miss runs.
@@ -51,11 +92,16 @@ struct PoolState {
     /// Whether the host asked for background builds. An un-warmed pool never starts builders on
     /// its own, so an inline run is not slowed by setup competing for its CPU.
     warmed: bool,
-    /// How many fresh realms the pool tries to keep ready (or being built). Starts CPU-scaled and
-    /// grows when concurrent runs ask for more than it holds, up to `MAX_READY`.
+    /// How many fresh realms the pool tries to keep ready in Normal pressure. Starts CPU-scaled
+    /// and grows when concurrent runs ask for more than it holds, up to `max_ready`.
+    base_target: usize,
+    /// The effective target under the current pressure state (never above `base_target`, except
+    /// that `min_ready` may keep a floor under Pressure).
     target: usize,
     /// Runs currently holding a realm from this pool (or waiting on its pool-miss build).
     active: usize,
+    /// The last pressure state applied by the governor.
+    pressure: PressureState,
 }
 
 /// One run's claim on a pooled realm. Dropping it releases the active count that lets the pool
@@ -81,29 +127,63 @@ impl Drop for RealmLease {
 }
 
 impl RealmPool {
-    /// A pool with nothing built yet; `warm` starts the first builds.
+    /// A pool with nothing built yet; `warm` starts the first builds. Uses the default bounds
+    /// (8 ready, minimum 1, 128 MiB per realm).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
+        Self::new_with_config(&MemoryConfig::default())
+    }
+
+    /// A pool configured by the process's memory knobs: hard ready cap, pressure floor, and the
+    /// QuickJS heap ceiling each realm is built with.
+    #[must_use]
+    pub(crate) fn new_with_config(config: &MemoryConfig) -> Self {
+        let pool_config = PoolConfig {
+            max_ready: config.realm_pool_max_ready.clamp(1, 64),
+            min_ready: config.realm_pool_min_ready(),
+            js_memory_bytes: config.js_memory_bytes,
+        };
         let cpus = available_cpus();
-        let build_capacity = cpus.clamp(1, MAX_READY);
-        Self::with_targets(
-            cpus.saturating_mul(2).clamp(2, MAX_READY),
+        let build_capacity = cpus.clamp(1, pool_config.max_ready);
+        let target = cpus
+            .saturating_mul(2)
+            .clamp(pool_config.min_ready.max(1), pool_config.max_ready);
+        Self::with_targets_for_config(
+            target,
             build_capacity.saturating_sub(1).max(1),
             build_capacity,
+            pool_config,
         )
     }
 
-    fn with_targets(target: usize, max_builders: usize, build_capacity: usize) -> Self {
-        let max_builders = max_builders.clamp(1, MAX_READY);
-        let build_capacity = build_capacity.clamp(1, MAX_READY);
+    fn with_targets_for_config(
+        target: usize,
+        max_builders: usize,
+        build_capacity: usize,
+        config: PoolConfig,
+    ) -> Self {
+        let max_ready = config.max_ready.clamp(1, 64);
+        let min_ready = config.min_ready.min(max_ready);
+        let config = PoolConfig {
+            max_ready,
+            min_ready,
+            js_memory_bytes: config.js_memory_bytes,
+        };
+        let max_builders = max_builders.clamp(1, max_ready);
+        let build_capacity = build_capacity.clamp(1, max_ready);
+        let base_target = target.clamp(min_ready.max(1), max_ready);
         Self {
             inner: Arc::new(PoolInner {
+                config,
                 state: StdMutex::new(PoolState {
                     ready: VecDeque::new(),
                     building: 0,
                     warmed: false,
-                    target: target.clamp(2, MAX_READY),
+                    base_target,
+                    target: base_target,
                     active: 0,
+                    pressure: PressureState::Normal,
                 }),
                 max_builders,
                 build_permits: Arc::new(Semaphore::new(build_capacity)),
@@ -148,10 +228,11 @@ impl RealmPool {
             return None;
         }
         let demand = state.active.saturating_add(1);
-        if demand > state.target {
-            state.target = demand.min(MAX_READY);
+        if demand > state.base_target {
+            state.base_target = demand.min(self.inner.config.max_ready);
         }
         state.active = demand;
+        retarget(&self.inner.config, &mut state);
         let realm = state.ready.pop_front();
         ensure_builders(&self.inner, &mut state);
         Some(RealmLease {
@@ -177,7 +258,7 @@ impl RealmPool {
             drop(permit);
             return Ok(realm);
         }
-        build_under_permit(permit).await
+        build_under_permit(permit, self.inner.config.js_memory_bytes).await
     }
 
     /// Pops a ready realm for a run that already holds an active lease, replenishing the pool
@@ -193,7 +274,59 @@ impl RealmPool {
 
     #[cfg(test)]
     pub(super) fn with_target_for_test(target: usize, max_builders: usize) -> Self {
-        Self::with_targets(target, max_builders, max_builders)
+        Self::with_targets_for_config(target, max_builders, max_builders, PoolConfig::default())
+    }
+
+    /// Applies the governor's pressure state: trims ready realms immediately (dropping their
+    /// QuickJS runtimes outside the lock), suspends background builders above Normal, and
+    /// restores the warm target when pressure clears.
+    pub(crate) fn set_pressure(&self, pressure: PressureState) {
+        let dropped = {
+            let mut state = lock(&self.inner.state);
+            if state.pressure == pressure {
+                return;
+            }
+            state.pressure = pressure;
+            retarget(&self.inner.config, &mut state);
+            let target = state.target;
+            let mut dropped = Vec::new();
+            while state.ready.len() > target {
+                if let Some(realm) = state.ready.pop_back() {
+                    dropped.push(realm);
+                }
+            }
+            dropped
+        };
+        // Free QuickJS runtimes outside the lock.
+        drop(dropped);
+        if pressure == PressureState::Normal {
+            let mut state = lock(&self.inner.state);
+            ensure_builders(&self.inner, &mut state);
+        }
+    }
+
+    /// Current pool gauges for telemetry.
+    pub(crate) fn stats(&self) -> PoolStats {
+        let state = lock(&self.inner.state);
+        let ready_heap_bytes = state
+            .ready
+            .iter()
+            .map(|realm| realm.heap_bytes())
+            .fold(0u64, u64::saturating_add);
+        PoolStats {
+            ready: state.ready.len(),
+            active: state.active,
+            target: state.target,
+            building: state.building,
+            ready_heap_bytes,
+            max_ready: self.inner.config.max_ready,
+            min_ready: self.inner.config.min_ready,
+        }
+    }
+
+    /// The heap ceiling each realm is built with.
+    pub(crate) fn js_memory_bytes(&self) -> usize {
+        self.inner.config.js_memory_bytes
     }
 
     /// `(background builder limit, available build permits)`, for capacity tests.
@@ -222,15 +355,33 @@ fn available_cpus() -> usize {
     std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get)
 }
 
+/// Recomputes the effective warm target from the base target and pressure state: Normal keeps
+/// the base target, Watch caps it at two (or `min_ready` if higher), Pressure drops to
+/// `min_ready`, and Critical drops to zero.
+fn retarget(config: &PoolConfig, state: &mut PoolState) {
+    let max_ready = config.max_ready;
+    let target = match state.pressure {
+        PressureState::Normal => state.base_target,
+        PressureState::Watch => state.base_target.min(2.max(config.min_ready)),
+        PressureState::Pressure => config.min_ready,
+        PressureState::Critical => 0,
+    };
+    state.target = target.min(max_ready);
+}
+
 /// Spawns builders until `target` realms exist or will (`ready + building` counts realms that
 /// exist or are being made), bounded by `max_builders`. Each builder evaluates its realm on a
 /// blocking thread and reports back to the async task that owns the pool state transition. The
 /// lock is only ever held around state transitions, never across an await.
 fn ensure_builders(inner: &Arc<PoolInner>, state: &mut PoolState) {
-    if !state.warmed || tokio::runtime::Handle::try_current().is_err() {
+    if !state.warmed
+        || state.pressure != PressureState::Normal
+        || tokio::runtime::Handle::try_current().is_err()
+    {
         return;
     }
-    let target = state.target.min(MAX_READY);
+    let max_ready = inner.config.max_ready;
+    let target = state.target.min(max_ready);
     while state.ready.len().saturating_add(state.building) < target
         && state.building < inner.max_builders
     {
@@ -247,11 +398,13 @@ fn ensure_builders(inner: &Arc<PoolInner>, state: &mut PoolState) {
                     return;
                 }
             };
-            let result = tokio::task::spawn_blocking(build_primed_realm_blocking)
-                .await
-                .unwrap_or_else(|error| {
-                    Err(format!("the realm builder task could not finish: {error}"))
-                });
+            let js_memory_bytes = inner.config.js_memory_bytes;
+            let result =
+                tokio::task::spawn_blocking(move || build_primed_realm_blocking(js_memory_bytes))
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(format!("the realm builder task could not finish: {error}"))
+                    });
             finish_build(&inner, result);
             drop(permit);
         });
@@ -261,8 +414,11 @@ fn ensure_builders(inner: &Arc<PoolInner>, state: &mut PoolState) {
 /// Builds one realm on a blocking thread while holding a borrow of a build permit. The permit
 /// is released when this returns; a background builder holds its owned permit until after
 /// `finish_build`, so a run waiting for a permit is served before the next refill starts.
-async fn build_under_permit(permit: SemaphorePermit<'_>) -> Result<PrimedRealm, String> {
-    let result = tokio::task::spawn_blocking(build_primed_realm_blocking)
+async fn build_under_permit(
+    permit: SemaphorePermit<'_>,
+    js_memory_bytes: usize,
+) -> Result<PrimedRealm, String> {
+    let result = tokio::task::spawn_blocking(move || build_primed_realm_blocking(js_memory_bytes))
         .await
         .unwrap_or_else(|error| Err(format!("the realm builder task could not finish: {error}")));
     drop(permit);
@@ -277,7 +433,7 @@ fn finish_build(inner: &Arc<PoolInner>, result: Result<PrimedRealm, String>) {
     state.building = state.building.saturating_sub(1);
     match result {
         Ok(realm) => {
-            if state.ready.len() < state.target.min(MAX_READY) {
+            if state.ready.len() < state.target.min(inner.config.max_ready) {
                 state.ready.push_back(realm);
             }
             ensure_builders(inner, &mut state);

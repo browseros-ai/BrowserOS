@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use neo_http::Settings;
 use neo_telemetry::TelemetryError;
-use neo_trace::{EpochMillis, RetentionPolicy, RunOutputs, TraceError, TraceSink, TraceStore};
+use neo_trace::{
+    EpochMillis, OutputBudgetMode, RetentionPolicy, RunOutputs, TraceError, TraceSink, TraceStore,
+};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::MissedTickBehavior;
 use tokio::{fs, time};
@@ -18,7 +20,7 @@ use tracing::{debug, error, warn};
 
 use crate::browser::{BrowserLink, NeoTab, OpenIntent, TabRegistry};
 use crate::builtins::{PlaywrightFacade, TabJanitor};
-use crate::config::Defaults;
+use crate::config::{Defaults, ReplayBudgetConfig, ReplayBudgetMode};
 use crate::host::{HolderFeed, TabHolders};
 
 /// Why Neo could not start or keep serving. `main` maps `PortInUse` to exit 2 and everything
@@ -132,6 +134,7 @@ pub(crate) async fn housekeeping(
     trace: TraceSink,
     outputs: RunOutputs,
     settings: Settings,
+    ledger: Option<Arc<crate::run::RequestLedger>>,
     shutdown: CancellationToken,
 ) {
     let mut upkeep = time::interval(Defaults::HOUSEKEEPING_EVERY);
@@ -147,6 +150,15 @@ pub(crate) async fn housekeeping(
                     warn!(%error, "expired result blobs could not be removed; retrying next minute");
                 }
                 let now = time::Instant::now();
+                janitor.reconcile(now);
+                if let Some(ledger) = &ledger {
+                    let stats = ledger.prune_idle();
+                    debug!(
+                        entries = stats.entries,
+                        confirm_pending = stats.confirm_pending,
+                        "request ledger pruned"
+                    );
+                }
                 if let Some(run) = janitor.sweep(now).await {
                     debug!(%run, "idle-tab sweep recorded");
                 }
@@ -171,9 +183,13 @@ pub(crate) async fn housekeeping(
 ///
 /// A fresh store loses request history: a host retrying a `requestId` from before the
 /// replacement runs it again. Log that boundary for the operator before moving the old store.
-pub(crate) async fn open_trace(trace_dir: &Path) -> Result<TraceStore, StartError> {
+pub(crate) async fn open_trace(
+    trace_dir: &Path,
+    replay: &ReplayBudgetConfig,
+) -> Result<TraceStore, StartError> {
     let path = trace_dir.join("trace.db");
-    let store = match TraceStore::open(&path).await {
+    let pool_max = replay.trace_sqlite_pool_max;
+    let store = match TraceStore::open_with_pool_max(&path, pool_max).await {
         Ok(store) => store,
         Err(error) => {
             let aside = PathBuf::from(format!(
@@ -188,9 +204,18 @@ pub(crate) async fn open_trace(trace_dir: &Path) -> Result<TraceStore, StartErro
                 // Absent when SQLite never wrote one.
                 let _ = fs::remove_file(sidecar).await;
             }
-            TraceStore::open(&path).await?
+            TraceStore::open_with_pool_max(&path, pool_max).await?
         }
     };
+    let mode = match replay.mode {
+        ReplayBudgetMode::Off => OutputBudgetMode::Off,
+        ReplayBudgetMode::Observe => OutputBudgetMode::Observe,
+        ReplayBudgetMode::Enforce => OutputBudgetMode::Enforce,
+    };
+    store
+        .outputs()
+        .configure_kept_budget(replay.kept_output_bytes, mode)
+        .await;
     // Output recovery must not pass through the database replacement path: a failed file
     // cleanup is not a corrupt trace and must never discard request history.
     store
