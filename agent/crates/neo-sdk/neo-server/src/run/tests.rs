@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browseros_core::TabId;
+use neo_telemetry::PressureState;
 use neo_trace::{
     BlobId, Delivery, DiagnosticCode, EpochMillis, ErrorOwner, OperationId, Outcome, RequestId,
     RunAccess, RunEnded, RunId, RunQuery, RunStarted, RunStatus, RunSummary, RunTabsScope, TaskId,
@@ -26,7 +27,7 @@ use super::{
     RunTimeout,
 };
 use crate::browser::{RunTarget, TabsScope, TaskPage};
-use crate::config::Defaults;
+use crate::config::{Defaults, MemoryConfig, MemoryPolicy, ReplayBudgetConfig, ReplayBudgetMode};
 use crate::dispatch::{ErrorCode, OperationError, TEXT_CHARS, TaskKind};
 use crate::test_rig::{ManualClock, TestError, TestRig, on_neo_runtime, within};
 
@@ -2975,6 +2976,559 @@ fn failure_metadata_names_the_stage_and_a_retry_hint() -> Result<(), TestError> 
         let wire = serde_json::to_value(error)?;
         assert_eq!(wire["stage"], "prepare");
         assert_eq!(wire["retryAfterMs"], 1000);
+        Ok(())
+    })
+}
+
+/// Memory config for governor admission tests: one concurrent run, a known 1 GiB limit, and a
+/// short queue timeout so BUSY refusals finish quickly.
+fn governed_memory(
+    policy: MemoryPolicy,
+    max_concurrent: usize,
+    queue_timeout_ms: u64,
+) -> MemoryConfig {
+    let mut config = MemoryConfig::default();
+    config.limit_bytes = Some(1 << 30);
+    config.policy = policy;
+    config.max_concurrent = Some(max_concurrent);
+    config.queue_timeout = Duration::from_millis(queue_timeout_ms);
+    config.realm_pool_max_ready = 2;
+    config.realm_min_ready = 1;
+    config.sample_interval = Duration::from_secs(60);
+    config
+}
+
+/// Replay config for ledger tests, with everything but the named bound unlimited.
+fn replay_budget(mode: ReplayBudgetMode) -> ReplayBudgetConfig {
+    let mut config = ReplayBudgetConfig::default();
+    config.mode = mode;
+    config.max_replay_replies = 0;
+    config.max_replay_bytes = 0;
+    config.confirm_queue_max = 0;
+    config.kept_output_bytes = 0;
+    config
+}
+
+async fn wait_for_ready_realms(
+    service: &Arc<RunService>,
+    expected: usize,
+) -> Result<(), TestError> {
+    within(Duration::from_secs(20), async {
+        loop {
+            if service.realms().stats().ready == expected {
+                return Ok::<(), TestError>(());
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+/// Admission checks the ledger before the memory governor: a repeat of a running request joins
+/// its run even while the governor queue is occupied, and neither repeat takes a queue slot.
+#[test]
+fn admission_ledger_runs_before_the_memory_gate_and_repeats_never_queue() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let service = rig.run_service_with_config(
+            GRACE,
+            governed_memory(MemoryPolicy::Enforce, 1, 500),
+            ReplayBudgetConfig::default(),
+        );
+        let held_code =
+            "await __neo.invoke('test.gate', {}); await __neo.invoke('test.gate', {}); return 1;";
+        let first = caller(
+            &service,
+            request(held_code, meta(Some("admission-a"), None)?)?,
+        );
+        within(Duration::from_secs(5), rig.gate.wait()).await?;
+        let stats = service.governor().stats();
+        assert_eq!(stats.active_runs, 1, "the held run holds the only permit");
+        assert_eq!(stats.queued_runs, 0);
+
+        let queued = caller(
+            &service,
+            request("return 2;", meta(Some("admission-b"), None)?)?,
+        );
+        within(Duration::from_secs(5), async {
+            loop {
+                if service.governor().stats().queued_runs == 1 {
+                    return Ok::<(), TestError>(());
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        assert!(
+            !queued.is_finished(),
+            "the fresh queued run waits for the permit"
+        );
+
+        // Repeat of the running request joins it; it must not be refused or add a waiter.
+        let repeat_a = caller(
+            &service,
+            request(held_code, meta(Some("admission-a"), None)?)?,
+        );
+        // Repeat of the queued request also joins the pending run rather than queueing twice.
+        let repeat_b = caller(
+            &service,
+            request("return 2;", meta(Some("admission-b"), None)?)?,
+        );
+        time::sleep(Duration::from_millis(80)).await;
+        assert!(!repeat_a.is_finished() && !repeat_b.is_finished());
+        assert_eq!(
+            service.governor().stats().queued_runs,
+            1,
+            "joins never consume a queue slot"
+        );
+        assert_eq!(
+            service.ledger().stats().entries,
+            2,
+            "one ledger entry per run"
+        );
+
+        within(Duration::from_secs(5), rig.gate.wait()).await?;
+        let first_reply = within(Duration::from_secs(10), first).await??;
+        let repeat_a_reply = within(Duration::from_secs(10), repeat_a).await??;
+        let queued_reply = within(Duration::from_secs(10), queued).await??;
+        let repeat_b_reply = within(Duration::from_secs(10), repeat_b).await??;
+        assert_eq!(first_reply.status, ReplyStatus::Ok, "{first_reply:?}");
+        assert_eq!(first_reply.value, json!(1));
+        assert_eq!(repeat_a_reply.id, first_reply.id);
+        assert_eq!(repeat_a_reply.value, first_reply.value);
+        assert_eq!(queued_reply.status, ReplyStatus::Ok, "{queued_reply:?}");
+        assert_eq!(queued_reply.value, json!(2));
+        assert_eq!(repeat_b_reply.id, queued_reply.id);
+        assert_eq!(repeat_b_reply.value, queued_reply.value);
+        assert_eq!(service.governor().stats().active_runs, 0);
+        assert_eq!(service.governor().stats().queued_runs, 0);
+        Ok(())
+    })
+}
+
+/// A queued fresh run whose wait outlives the timeout gets a typed retryable BUSY refusal, and
+/// its request id is freed so the same id retries into a run rather than a duplicate.
+#[test]
+fn admission_busy_refusal_is_retryable_and_retries_the_same_request_id() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let service = rig.run_service_with_config(
+            GRACE,
+            governed_memory(MemoryPolicy::Enforce, 1, 40),
+            ReplayBudgetConfig::default(),
+        );
+        let held_code =
+            "await __neo.invoke('test.gate', {}); await __neo.invoke('test.gate', {}); return 1;";
+        let held = caller(&service, request(held_code, RunMeta::default())?);
+        within(Duration::from_secs(5), rig.gate.wait()).await?;
+
+        let busy = service
+            .run(request("return 42;", meta(Some("busy-retry"), None)?)?)
+            .await;
+        assert_eq!(busy.status, ReplyStatus::Error, "{busy:?}");
+        let error = error_of(&busy)?;
+        assert_eq!(error.code, "busy");
+        assert_eq!(error.stage, Some(RunStage::Admission));
+        assert!(error.retryable, "a full admission queue is transient");
+        assert_eq!(error.retry_after_ms, Some(1000));
+        assert!(error.message.contains("retryAfterMs"));
+
+        // The refusal forgot the request id: repeating it while still blocked queues again and
+        // is refused as busy, never as a duplicate.
+        let second = service
+            .run(request("return 42;", meta(Some("busy-retry"), None)?)?)
+            .await;
+        let second_error = error_of(&second)?;
+        assert_eq!(second_error.code, "busy");
+        assert_eq!(second_error.stage, Some(RunStage::Admission));
+        assert!(second_error.retryable);
+        assert!(service.governor().admission_counts()[2] >= 2);
+
+        within(Duration::from_secs(5), rig.gate.wait()).await?;
+        let held_reply = within(Duration::from_secs(10), held).await??;
+        assert_eq!(held_reply.status, ReplyStatus::Ok, "{held_reply:?}");
+
+        let retried = service
+            .run(request("return 42;", meta(Some("busy-retry"), None)?)?)
+            .await;
+        assert_eq!(retried.status, ReplyStatus::Ok, "{retried:?}");
+        assert_eq!(retried.value, json!(42));
+        let runs = runs_of(&rig, "busy-retry").await?;
+        assert_eq!(
+            runs.len(),
+            1,
+            "only the successful retry recorded the request id"
+        );
+        assert_eq!(runs[0].status, RunStatus::Ok);
+        Ok(())
+    })
+}
+
+/// Critical pressure refuses a fresh run immediately as resource_exhausted with the retry
+/// metadata, and frees its request id for the retry once pressure clears.
+#[test]
+fn admission_critical_refusal_is_retryable_resource_exhausted() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let service = rig.run_service_with_config(
+            GRACE,
+            governed_memory(MemoryPolicy::Enforce, 1, 40),
+            ReplayBudgetConfig::default(),
+        );
+        service
+            .governor()
+            .force_pressure_for_test(PressureState::Critical);
+        let refused = service
+            .run(request("return 7;", meta(Some("critical-retry"), None)?)?)
+            .await;
+        assert_eq!(refused.status, ReplyStatus::Error, "{refused:?}");
+        let error = error_of(&refused)?;
+        assert_eq!(error.code, "resource_exhausted");
+        assert_eq!(error.stage, Some(RunStage::Admission));
+        assert!(error.retryable);
+        assert_eq!(error.retry_after_ms, Some(1000));
+        assert!(service.governor().admission_counts()[3] >= 1);
+
+        service
+            .governor()
+            .force_pressure_for_test(PressureState::Normal);
+        let retried = service
+            .run(request("return 7;", meta(Some("critical-retry"), None)?)?)
+            .await;
+        assert_eq!(retried.status, ReplyStatus::Ok, "{retried:?}");
+        assert_eq!(retried.value, json!(7));
+        let runs = runs_of(&rig, "critical-retry").await?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, RunStatus::Ok);
+        Ok(())
+    })
+}
+
+/// Observe and off policies never queue or refuse a fresh run, even at Critical pressure with a
+/// one-run concurrency budget configured.
+#[test]
+fn observe_and_off_policies_never_gate_or_queue() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        for policy in [MemoryPolicy::Observe, MemoryPolicy::Off] {
+            let rig = TestRig::new().await?;
+            let service = rig.run_service_with_config(
+                GRACE,
+                governed_memory(policy, 1, 20),
+                ReplayBudgetConfig::default(),
+            );
+            let held_code = "await __neo.invoke('test.gate', {}); await __neo.invoke('test.gate', {}); return 1;";
+            let held = caller(&service, request(held_code, RunMeta::default())?);
+            within(Duration::from_secs(5), rig.gate.wait()).await?;
+            let fresh = service
+                .run(request("return 9;", meta(Some("no-gate"), None)?)?)
+                .await;
+            assert_eq!(fresh.status, ReplyStatus::Ok, "{policy:?}: {fresh:?}");
+            assert_eq!(fresh.value, json!(9));
+            assert_eq!(service.governor().stats().queued_runs, 0);
+
+            service
+                .governor()
+                .force_pressure_for_test(PressureState::Critical);
+            let critical = service.run(request("return 10;", meta(None, None)?)?).await;
+            assert_eq!(critical.status, ReplyStatus::Ok, "{policy:?}: {critical:?}");
+            assert_eq!(critical.value, json!(10));
+            let counts = service.governor().admission_counts();
+            assert_eq!(counts[1], 0, "{policy:?}: nothing queued");
+            assert_eq!(counts[2] + counts[3], 0, "{policy:?}: nothing refused");
+
+            service
+                .governor()
+                .force_pressure_for_test(PressureState::Normal);
+            within(Duration::from_secs(5), rig.gate.wait()).await?;
+            let held_reply = within(Duration::from_secs(10), held).await??;
+            assert_eq!(
+                held_reply.status,
+                ReplyStatus::Ok,
+                "{policy:?}: {held_reply:?}"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Enforce pressure transitions trim the realm pool's ready realms and restore them when
+/// normal returns; observe pressure transitions never touch the pool.
+#[test]
+fn pressure_transitions_trim_realm_pool_only_when_enforcing() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let enforcing = rig.run_service_with_config(
+            GRACE,
+            governed_memory(MemoryPolicy::Enforce, 1, 40),
+            ReplayBudgetConfig::default(),
+        );
+        enforcing.warm_realms();
+        wait_for_ready_realms(&enforcing, 2).await?;
+        enforcing
+            .governor()
+            .force_pressure_for_test(PressureState::Pressure);
+        within(Duration::from_secs(2), async {
+            loop {
+                if enforcing.realms().stats().ready == 1 {
+                    return Ok::<(), TestError>(());
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        enforcing
+            .governor()
+            .force_pressure_for_test(PressureState::Critical);
+        within(Duration::from_secs(2), async {
+            loop {
+                if enforcing.realms().stats().ready == 0 {
+                    return Ok::<(), TestError>(());
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        assert_eq!(enforcing.realms().stats().ready, 0);
+        enforcing
+            .governor()
+            .force_pressure_for_test(PressureState::Normal);
+        wait_for_ready_realms(&enforcing, 2).await?;
+
+        let observing = rig.run_service_with_config(
+            GRACE,
+            governed_memory(MemoryPolicy::Observe, 1, 40),
+            ReplayBudgetConfig::default(),
+        );
+        observing.warm_realms();
+        wait_for_ready_realms(&observing, 2).await?;
+        observing
+            .governor()
+            .force_pressure_for_test(PressureState::Pressure);
+        observing
+            .governor()
+            .force_pressure_for_test(PressureState::Critical);
+        time::sleep(Duration::from_millis(100)).await;
+        let stats = observing.realms().stats();
+        assert_eq!(stats.ready, 2, "observe leaves ready realms untouched");
+        assert_eq!(stats.target, 2, "observe leaves the warm target untouched");
+        observing
+            .governor()
+            .force_pressure_for_test(PressureState::Normal);
+        Ok(())
+    })
+}
+
+/// Replay reply-count budget in enforce mode evicts the oldest retained replies to markers;
+/// repeats then still answer from the store within the replay window.
+#[test]
+fn replay_budget_enforce_evicts_oldest_replies_and_store_still_replays() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let mut replay = replay_budget(ReplayBudgetMode::Enforce);
+        replay.max_replay_replies = 2;
+        let service = rig.run_service_with_config(GRACE, MemoryConfig::default(), replay);
+        let (reached, resume) = service.ledger().pause_next_confirmation();
+        let first_id;
+        {
+            let reply = service
+                .run(request("return 1;", meta(Some("replay-1"), None)?)?)
+                .await;
+            assert_eq!(reply.status, ReplyStatus::Ok);
+            first_id = reply.id;
+        }
+        within(Duration::from_secs(5), reached)
+            .await?
+            .map_err(|_| "confirmation drainer reached its pause")?;
+        for index in 2..=4 {
+            let reply = service
+                .run(request(
+                    &format!("return {index};"),
+                    meta(Some(&format!("replay-{index}")), None)?,
+                )?)
+                .await;
+            assert_eq!(reply.status, ReplyStatus::Ok, "{reply:?}");
+        }
+        let stats = service.ledger().stats();
+        assert_eq!(
+            stats.replay_replies, 2,
+            "the budget bounds retained replies"
+        );
+        assert_eq!(stats.evicted, 2, "the two oldest replies became markers");
+        assert!(stats.replay_bytes > 0);
+        resume
+            .send(())
+            .map_err(|()| "resume confirmation drainer")?;
+        service.ledger().wait_confirmations().await;
+        rig.sink.flush().await?;
+        let repeat = service
+            .run(request("return 99;", meta(Some("replay-1"), None)?)?)
+            .await;
+        assert_eq!(repeat.status, ReplyStatus::Ok, "{repeat:?}");
+        assert_eq!(
+            repeat.id, first_id,
+            "the repeat replays the first run, not a new one"
+        );
+        assert_eq!(repeat.value, json!(1));
+        Ok(())
+    })
+}
+
+/// Replay byte budget in enforce mode bounds retained reply bytes, evicting oldest first.
+#[test]
+fn replay_budget_enforce_bounds_reply_bytes() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let mut replay = replay_budget(ReplayBudgetMode::Enforce);
+        replay.max_replay_bytes = 1300;
+        let service = rig.run_service_with_config(GRACE, MemoryConfig::default(), replay);
+        let (reached, resume) = service.ledger().pause_next_confirmation();
+        let code = "return 'x'.repeat(400);";
+        let first = service
+            .run(request(code, meta(Some("bytes-1"), None)?)?)
+            .await;
+        assert_eq!(first.status, ReplyStatus::Ok);
+        within(Duration::from_secs(5), reached)
+            .await?
+            .map_err(|_| "confirmation drainer reached its pause")?;
+        for index in 2..=3 {
+            let reply = service
+                .run(request(code, meta(Some(&format!("bytes-{index}")), None)?)?)
+                .await;
+            assert_eq!(reply.status, ReplyStatus::Ok, "{reply:?}");
+        }
+        let stats = service.ledger().stats();
+        assert!(
+            stats.replay_replies <= 2,
+            "oldest reply freed to stay in budget: {stats:?}"
+        );
+        assert!(
+            stats.replay_bytes <= 1300,
+            "retained bytes stay under the byte budget: {stats:?}"
+        );
+        assert!(
+            stats.evicted >= 1,
+            "at least one reply was evicted: {stats:?}"
+        );
+        resume
+            .send(())
+            .map_err(|()| "resume confirmation drainer")?;
+        service.ledger().wait_confirmations().await;
+        rig.sink.flush().await?;
+        let repeat = service
+            .run(request("return 0;", meta(Some("bytes-1"), None)?)?)
+            .await;
+        assert_eq!(repeat.status, ReplyStatus::Ok, "{repeat:?}");
+        assert_eq!(repeat.id, first.id);
+        Ok(())
+    })
+}
+
+/// Observe and off replay budgets count would-be evictions without dropping anything, so
+/// repeats keep answering from memory and retained replies stay above the configured bound.
+#[test]
+fn replay_budget_observe_and_off_only_count_would_evict() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        for mode in [ReplayBudgetMode::Observe, ReplayBudgetMode::Off] {
+            let rig = TestRig::new().await?;
+            let mut replay = replay_budget(mode);
+            replay.max_replay_replies = 1;
+            let service = rig.run_service_with_config(GRACE, MemoryConfig::default(), replay);
+            let (reached, resume) = service.ledger().pause_next_confirmation();
+            let first = service
+                .run(request("return 1;", meta(Some("would-1"), None)?)?)
+                .await;
+            assert_eq!(first.status, ReplyStatus::Ok);
+            within(Duration::from_secs(5), reached)
+                .await?
+                .map_err(|_| "confirmation drainer reached its pause")?;
+            for index in 2..=3 {
+                let reply = service
+                    .run(request(
+                        &format!("return {index};"),
+                        meta(Some(&format!("would-{index}")), None)?,
+                    )?)
+                    .await;
+                assert_eq!(reply.status, ReplyStatus::Ok, "{reply:?}");
+            }
+            let stats = service.ledger().stats();
+            assert_eq!(stats.replay_replies, 3, "{mode:?}: nothing evicted");
+            assert_eq!(stats.evicted, 0, "{mode:?}: nothing evicted");
+            assert!(
+                stats.would_evict >= 2,
+                "{mode:?}: would-be evictions counted: {stats:?}"
+            );
+            let repeat = service
+                .run(request("return 0;", meta(Some("would-1"), None)?)?)
+                .await;
+            assert_eq!(repeat.status, ReplyStatus::Ok, "{mode:?}: {repeat:?}");
+            assert_eq!(
+                repeat.id, first.id,
+                "{mode:?}: memory still replays the evicted candidate"
+            );
+            assert_eq!(repeat.value, json!(1));
+            resume
+                .send(())
+                .map_err(|()| "resume confirmation drainer")?;
+            service.ledger().wait_confirmations().await;
+        }
+        Ok(())
+    })
+}
+
+/// The confirmation queue cap drops confirmations beyond the bound and refuses fresh request
+/// ids with retryable BUSY until the queue drains; the same request id runs cleanly on retry.
+#[test]
+fn confirm_queue_cap_backpressures_fresh_runs_with_retryable_busy() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let mut replay = replay_budget(ReplayBudgetMode::Enforce);
+        replay.confirm_queue_max = 1;
+        let service = rig.run_service_with_config(GRACE, MemoryConfig::default(), replay);
+        let (reached, resume) = service.ledger().pause_next_confirmation();
+        let one = service
+            .run(request("return 1;", meta(Some("confirm-1"), None)?)?)
+            .await;
+        assert_eq!(one.status, ReplyStatus::Ok, "{one:?}");
+        within(Duration::from_secs(5), reached)
+            .await?
+            .map_err(|_| "confirmation drainer reached its pause")?;
+        assert_eq!(service.ledger().stats().confirm_pending, 1);
+
+        // With the cap full, a fresh request is refused before it claims its id: retryable BUSY
+        // at the admission stage, and nothing recorded under that request id.
+        let refused = service
+            .run(request("return 2;", meta(Some("confirm-2"), None)?)?)
+            .await;
+        assert_eq!(refused.status, ReplyStatus::Error, "{refused:?}");
+        let error = error_of(&refused)?;
+        assert_eq!(error.code, "busy");
+        assert_eq!(error.stage, Some(RunStage::Admission));
+        assert!(error.retryable);
+        assert_eq!(error.retry_after_ms, Some(1000));
+        assert!(error.message.contains("confirmation queue is full"));
+        assert!(
+            runs_of(&rig, "confirm-2").await?.is_empty(),
+            "the refused attempt never claimed the request id"
+        );
+
+        resume
+            .send(())
+            .map_err(|()| "resume confirmation drainer")?;
+        service.ledger().wait_confirmations().await;
+        assert_eq!(service.ledger().stats().confirm_pending, 0);
+        let retried = service
+            .run(request("return 2;", meta(Some("confirm-2"), None)?)?)
+            .await;
+        assert_eq!(retried.status, ReplyStatus::Ok, "{retried:?}");
+        assert_eq!(retried.value, json!(2));
+        let runs = runs_of(&rig, "confirm-2").await?;
+        assert_eq!(
+            runs.len(),
+            1,
+            "only the successful retry ran under the request id"
+        );
+        assert_eq!(runs[0].status, RunStatus::Ok);
         Ok(())
     })
 }

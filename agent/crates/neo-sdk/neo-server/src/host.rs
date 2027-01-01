@@ -61,7 +61,7 @@ pub(crate) use filled_tabs::{FilledTabs, LiveTab};
 pub(crate) use host_api::{HostApi, HostInputs};
 pub(crate) use host_holds::HostHolds;
 #[cfg(test)]
-pub(crate) use tab_holders::Note;
+pub(crate) use tab_holders::HolderNotes;
 #[cfg(unix)]
 pub(crate) use tab_holders::RestoreState;
 pub(crate) use tab_holders::{HolderFeed, TabHolders};

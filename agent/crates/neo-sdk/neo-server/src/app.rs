@@ -212,7 +212,7 @@ impl App {
             .map_err(|error| bind_error(address, error))?;
         log_startup(&config, address);
 
-        let store = app_runtime::open_trace(&config.env.trace_dir()).await?;
+        let store = app_runtime::open_trace(&config.env.trace_dir(), &config.env.replay).await?;
         let (trace, screenshots) = start_trace(&store);
         // The process's one telemetry handle, built before anything that reports to it: the tab
         // registry counts tabs from the browser link's first listing, and the host API's
@@ -311,20 +311,27 @@ impl App {
             &shutdown,
             attach,
         );
-        let runs = RunService::new(RunServiceParts {
-            dispatcher: Arc::clone(&dispatcher),
-            browser: Arc::clone(&browser),
-            tabs: Arc::clone(&tabs),
-            store: store.clone(),
-            trace: trace.clone(),
-            settings: settings.clone(),
-            shutdown: shutdown.clone(),
-            orphan_grace: Defaults::ORPHAN_GRACE,
-            blank_tab: Some(Arc::clone(&blank_tab)),
-            holders: Some(Arc::clone(&holders)),
-            telemetry: telemetry.clone(),
-        });
+        let runs = RunService::new_with_config(
+            RunServiceParts {
+                dispatcher: Arc::clone(&dispatcher),
+                browser: Arc::clone(&browser),
+                tabs: Arc::clone(&tabs),
+                store: store.clone(),
+                trace: trace.clone(),
+                settings: settings.clone(),
+                shutdown: shutdown.clone(),
+                orphan_grace: Defaults::ORPHAN_GRACE,
+                blank_tab: Some(Arc::clone(&blank_tab)),
+                holders: Some(Arc::clone(&holders)),
+                telemetry: telemetry.clone(),
+            },
+            config.env.memory.clone(),
+            config.env.replay.clone(),
+        );
         runs.warm_realms();
+        let ledger = Arc::clone(runs.ledger());
+        let governor = runs.governor();
+        let realms = runs.realms().clone();
         let mcp = McpServer::new(runs, dispatcher.registry());
         // Armed by the host API with its locks and fits, for the janitor.
         let holds = Arc::new(HostHolds::default());
@@ -351,6 +358,18 @@ impl App {
             Some(blank_tab),
             shutdown.clone(),
         ));
+        let _sampler = crate::memory_sampler::start(
+            crate::memory_sampler::MemorySamplerParts {
+                governor,
+                realms,
+                ledger: Arc::clone(&ledger),
+                tabs: Arc::clone(&tabs),
+                holders: Some(Arc::clone(&feed)),
+                trace_sqlite_pool_connections: u64::from(store.pool_max()),
+            },
+            &telemetry,
+            shutdown.clone(),
+        );
         tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 dispatcher,
@@ -362,6 +381,7 @@ impl App {
             trace.clone(),
             store.outputs().clone(),
             settings,
+            Some(ledger),
             shutdown.clone(),
         ));
         Ok(Self {
@@ -603,6 +623,7 @@ mod housekeeping_tests {
             rig.sink.clone(),
             outputs.clone(),
             rig.settings.clone(),
+            None,
             rig.shutdown.clone(),
         ));
 
@@ -771,7 +792,11 @@ mod storage_tests {
 
         // Exercise the startup boundary: refuse the unknown schema, await close, preserve
         // the refused file, then start successfully on a fresh store.
-        let store = app_runtime::open_trace(directory.path()).await?;
+        let store = app_runtime::open_trace(
+            directory.path(),
+            &crate::config::ReplayBudgetConfig::default(),
+        )
+        .await?;
         let aside = fs::read_dir(directory.path())?
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()

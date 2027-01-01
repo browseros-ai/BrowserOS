@@ -84,4 +84,36 @@ impl Defaults {
     /// Tokio worker stacks. QuickJS plus nested futures overflowed the default 2 MiB in debug
     /// builds on Linux, which aborts the process. Reserved address space, committed as used.
     pub(crate) const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+    /// Bytes counted against the JS memory budget for each executing run, unless
+    /// `NEO_RUN_HEAP_RESERVATION_BYTES` overrides it.
+    pub(crate) const RUN_HEAP_RESERVATION_BYTES: usize = 64 * 1024 * 1024;
+    /// How long a fresh run waits for a governor admission permit before refusing retryably.
+    pub(crate) const RUN_QUEUE_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Share of the effective memory limit budgeted for JavaScript heaps.
+    pub(crate) const JS_POOL_FRACTION: f64 = 0.55;
+    /// Hard cap on fresh realms kept ready.
+    pub(crate) const REALM_POOL_MAX_READY: usize = 8;
+    /// Minimum ready realms kept under memory pressure.
+    pub(crate) const REALM_MIN_READY: usize = 1;
+    /// Memory sampler cadence when `NEO_MEMORY_SAMPLE_INTERVAL_MS` is unset.
+    pub(crate) const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+    /// Pressure thresholds in percent of the effective memory limit.
+    pub(crate) const MEMORY_WATCH_ENTER_PCT: u8 = 60;
+    pub(crate) const MEMORY_WATCH_EXIT_PCT: u8 = 50;
+    pub(crate) const MEMORY_PRESSURE_ENTER_PCT: u8 = 75;
+    pub(crate) const MEMORY_PRESSURE_EXIT_PCT: u8 = 60;
+    pub(crate) const MEMORY_CRITICAL_ENTER_PCT: u8 = 85;
+    pub(crate) const MEMORY_CRITICAL_EXIT_PCT: u8 = 70;
+    /// Percentage of the JS pool budget committed before pressure applies.
+    pub(crate) const JS_POOL_COMMITTED_PCT: u8 = 90;
+    /// Consecutive samples above a threshold before entering that state, and below an exit
+    /// threshold before leaving it.
+    pub(crate) const MEMORY_ENTER_SAMPLES: u32 = 3;
+    pub(crate) const MEMORY_EXIT_SAMPLES: u32 = 6;
+    /// Replay/confirmation bounds (P1-1).
+    pub(crate) const REPLAY_MAX_REPLIES: usize = 4096;
+    pub(crate) const REPLAY_MAX_BYTES: usize = 64 * 1024 * 1024;
+    pub(crate) const CONFIRM_QUEUE_MAX: usize = 4096;
+    pub(crate) const KEPT_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
+    pub(crate) const TRACE_SQLITE_POOL_MAX: u32 = 4;
 }
