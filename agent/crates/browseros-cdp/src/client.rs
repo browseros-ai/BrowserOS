@@ -1,6 +1,8 @@
 use crate::discovery::discover_websocket_url;
 use crate::inbound::{self, Envelope, Inbound, Unreadable};
+use crate::limits::CdpLimits;
 use crate::raw_reply::UNREADABLE_REPLY;
+use crate::targeted::{TargetedReceiver, TargetedStats, event_bytes};
 use crate::{CdpError, CdpEvent, ConnectionLoss, EventStream, RawReply, SessionId, TargetedEvents};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -9,7 +11,7 @@ use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use socket2::SockRef;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::error::CapacityError;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
@@ -36,8 +39,33 @@ type PendingSender = oneshot::Sender<Result<RawReply, CdpError>>;
 /// requests itself when the session's `Target.detachedFromTarget` arrives (see
 /// [`reject_detached`]).
 struct Pending {
+    /// The command method, so a typed `TooLarge` refusal names the request it cut off.
+    method: String,
     session: Option<SessionId>,
     reply: PendingSender,
+}
+
+/// Snapshot of a CDP client's protocol bounds and counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CdpStats {
+    pub pending: usize,
+    pub pending_limit: usize,
+    pub pending_rejected_total: u64,
+    pub broadcast_retained_events: usize,
+    pub broadcast_retained_bytes: usize,
+    pub broadcast_capacity: usize,
+    pub broadcast_bytes_limit: usize,
+    pub broadcast_suppressed_total: u64,
+    pub broadcast_suppressed_bytes_total: u64,
+    pub max_control_frame_bytes: usize,
+    pub max_reply_message_bytes: usize,
+    pub frames_rejected_total: u64,
+    pub messages_received_total: u64,
+    pub replies_received_bytes_total: u64,
+    pub replies_received_max_bytes: u64,
+    pub events_received_bytes_total: u64,
+    pub events_received_max_bytes: u64,
+    pub targeted: TargetedStats,
 }
 
 /// One published socket's outbound frame queue. Dispatch validates epoch and connection under
@@ -73,6 +101,8 @@ pub struct ConnectOptions {
     pub connect_max_retries: usize,
     pub reconnect_max_retries: usize,
     pub reconnect_policy: ReconnectPolicy,
+    /// Frame, reply, broadcast, targeted-channel and pending-request bounds for this connection.
+    pub limits: CdpLimits,
 }
 
 impl ConnectOptions {
@@ -100,6 +130,7 @@ impl Default for ConnectOptions {
             connect_max_retries: 3,
             reconnect_max_retries: 3,
             reconnect_policy: ReconnectPolicy::Exit(1),
+            limits: CdpLimits::from_env(),
         }
     }
 }
@@ -130,10 +161,20 @@ struct Inner {
     /// A std mutex, held only for the count and the non-blocking send together, so
     /// [`CdpClient::events_counted`] subscribes between two broadcasts, never during one.
     events_broadcast: std::sync::Mutex<u64>,
+    /// Approximate bytes currently retained in the broadcast ring, its capacity mirror, and
+    /// suppression totals for events that did not fit the byte budget.
+    broadcast: std::sync::Mutex<BroadcastState>,
     /// The methods consumers took with [`CdpClient::events_targeted`]. The reader offers every
     /// event here first, and broadcasts only what no subscriber took. Kept across reconnects,
     /// so a subscription outlives the socket it started on.
     targeted: TargetedEvents,
+    pending_rejected: AtomicU64,
+    frames_rejected: AtomicU64,
+    messages_received: AtomicU64,
+    replies_received_bytes: AtomicU64,
+    replies_received_max: AtomicU64,
+    events_received_bytes: AtomicU64,
+    events_received_max: AtomicU64,
     connected: AtomicBool,
     disconnecting: AtomicBool,
     epoch: AtomicU64,
@@ -160,9 +201,21 @@ enum ReplyDeadline {
     Disconnect,
 }
 
+#[derive(Debug, Default)]
+struct BroadcastState {
+    /// Approximate bytes of each event currently in the broadcast ring, oldest first. Mirrors
+    /// the ring's overwrite order so a new event's retention can be measured before sending.
+    ring: VecDeque<usize>,
+    retained_bytes: usize,
+    suppressed_total: u64,
+    suppressed_bytes_total: u64,
+}
+
 impl CdpClient {
     pub async fn connect(opts: ConnectOptions) -> Result<Self, CdpError> {
-        let (events_tx, _) = broadcast::channel(4096);
+        let capacity = opts.limits.broadcast_capacity();
+        let targeted = TargetedEvents::new(opts.limits.clone());
+        let (events_tx, _) = broadcast::channel(capacity);
         let inner = Arc::new(Inner {
             opts,
             next_id: AtomicU64::new(1),
@@ -170,7 +223,15 @@ impl CdpClient {
             sink: Mutex::new(None),
             events_tx,
             events_broadcast: std::sync::Mutex::new(0),
-            targeted: TargetedEvents::default(),
+            broadcast: std::sync::Mutex::new(BroadcastState::default()),
+            targeted,
+            pending_rejected: AtomicU64::new(0),
+            frames_rejected: AtomicU64::new(0),
+            messages_received: AtomicU64::new(0),
+            replies_received_bytes: AtomicU64::new(0),
+            replies_received_max: AtomicU64::new(0),
+            events_received_bytes: AtomicU64::new(0),
+            events_received_max: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             disconnecting: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
@@ -516,6 +577,91 @@ impl CdpClient {
         self.inner.targeted.delivered(method)
     }
 
+    /// A bounded targeted subscriber for `method`. When the configured queue event/byte budget
+    /// is exceeded the subscriber closes with a typed [`crate::TargetedRecvError::Lagged`]
+    /// instead of growing, so the reader loop never blocks. When
+    /// `NEO_CDP_TARGETED_BOUNDED=off` this returns the legacy unbounded channel wrapped in
+    /// [`TargetedReceiver`].
+    #[must_use]
+    pub fn events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        self.inner.targeted.subscribe_bounded(method)
+    }
+
+    /// [`Self::events_targeted_bounded`] with the count of `method`'s events subscribers took
+    /// before this one, which it will never receive.
+    #[must_use]
+    pub fn events_targeted_bounded_counted(&self, method: &str) -> (TargetedReceiver, u64) {
+        self.inner.targeted.subscribe_bounded_counted(method)
+    }
+
+    /// The limits this client was configured with.
+    #[must_use]
+    pub fn limits(&self) -> &CdpLimits {
+        &self.inner.opts.limits
+    }
+
+    /// In-flight requests waiting for a reply on the current connection.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Requests refused because the pending map was at its configured cap, since start.
+    #[must_use]
+    pub fn pending_rejected_total(&self) -> u64 {
+        self.inner.pending_rejected.load(Ordering::Relaxed)
+    }
+
+    /// A snapshot of the targeted router's retained queues and drops.
+    #[must_use]
+    pub fn targeted_stats(&self) -> TargetedStats {
+        self.inner.targeted.stats()
+    }
+
+    /// A snapshot of pending, broadcast, message-size and targeted counters.
+    #[must_use]
+    pub fn stats(&self) -> CdpStats {
+        let pending = self.pending_count();
+        let broadcast = self
+            .inner
+            .broadcast
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CdpStats {
+            pending,
+            pending_limit: self.inner.opts.limits.max_pending,
+            pending_rejected_total: self.inner.pending_rejected.load(Ordering::Relaxed),
+            broadcast_retained_events: broadcast.ring.len(),
+            broadcast_retained_bytes: broadcast.retained_bytes,
+            broadcast_capacity: self.inner.opts.limits.broadcast_capacity(),
+            broadcast_bytes_limit: self.inner.opts.limits.broadcast_bytes,
+            broadcast_suppressed_total: broadcast.suppressed_total,
+            broadcast_suppressed_bytes_total: broadcast.suppressed_bytes_total,
+            max_control_frame_bytes: self.inner.opts.limits.max_control_frame_bytes,
+            max_reply_message_bytes: self.inner.opts.limits.max_reply_message_bytes,
+            frames_rejected_total: self.inner.frames_rejected.load(Ordering::Relaxed),
+            messages_received_total: self.inner.messages_received.load(Ordering::Relaxed),
+            replies_received_bytes_total: self
+                .inner
+                .replies_received_bytes
+                .load(Ordering::Relaxed),
+            replies_received_max_bytes: self
+                .inner
+                .replies_received_max
+                .load(Ordering::Relaxed),
+            events_received_bytes_total: self
+                .inner
+                .events_received_bytes
+                .load(Ordering::Relaxed),
+            events_received_max_bytes: self.inner.events_received_max.load(Ordering::Relaxed),
+            targeted: self.inner.targeted.stats(),
+        }
+    }
+
     async fn send_frame(
         &self,
         expected_epoch: Option<u64>,
@@ -525,16 +671,37 @@ impl CdpClient {
         message: Message,
         deadline: ReplyDeadline,
     ) -> Result<RawReply, CdpError> {
+        let control_limit = self.inner.opts.limits.max_control_frame_bytes;
+        if control_limit > 0 {
+            let bytes = message_bytes(&message);
+            if bytes > control_limit {
+                self.inner.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(CdpError::TooLarge {
+                    method: method.to_string(),
+                    bytes,
+                    limit: control_limit,
+                });
+            }
+        }
         let (reply, rx) = oneshot::channel();
         let pending = Pending {
+            method: method.to_string(),
             session: session.cloned(),
             reply,
         };
-        self.inner
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, pending);
+        {
+            let mut map = self
+                .inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let limit = self.inner.opts.limits.max_pending;
+            if limit > 0 && map.len() >= limit {
+                self.inner.pending_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(CdpError::TooManyPending);
+            }
+            map.insert(id, pending);
+        }
         let _slot = PendingSlot {
             inner: Arc::clone(&self.inner),
             id,
@@ -610,7 +777,7 @@ fn open_socket(inner: Arc<Inner>) -> BoxFuture<'static, Result<(), CdpError>> {
     Box::pin(async move {
         let last_host = inner.last_host.lock().await.clone();
         let (url, host) = discover_websocket_url(&inner.opts, last_host).await?;
-        let ws = connect_websocket(&url, inner.opts.connect_timeout).await?;
+        let ws = connect_websocket(&url, inner.opts.connect_timeout, &inner.opts.limits).await?;
         *inner.last_host.lock().await = Some(host);
 
         if let Some(handle) = inner.reader_task.lock().await.take() {
@@ -673,7 +840,11 @@ fn tcp_host(url: &Url) -> Result<String, CdpError> {
     }
 }
 
-async fn connect_websocket(url: &Url, connect_timeout: Duration) -> Result<WsStream, CdpError> {
+async fn connect_websocket(
+    url: &Url,
+    connect_timeout: Duration,
+    limits: &CdpLimits,
+) -> Result<WsStream, CdpError> {
     if url.scheme() != "ws" {
         return Err(CdpError::Transport(format!(
             "unsupported CDP websocket scheme {}",
@@ -708,8 +879,11 @@ async fn connect_websocket(url: &Url, connect_timeout: Duration) -> Result<WsStr
         .into_client_request()
         .map_err(|err| CdpError::Transport(err.to_string()))?;
     let mut config = WebSocketConfig::default();
-    config.max_message_size = None;
-    config.max_frame_size = None;
+    // Set the ceiling to the largest allowed message (the reply cap) so tungstenite rejects an
+    // oversized frame from its header before allocating its payload.
+    let ceiling = limits.websocket_message_limit();
+    config.max_message_size = ceiling;
+    config.max_frame_size = ceiling;
     let (ws, _response) = client_async_with_config(request, stream, Some(config))
         .await
         .map_err(|err| CdpError::Transport(err.to_string()))?;
@@ -717,6 +891,7 @@ async fn connect_websocket(url: &Url, connect_timeout: Duration) -> Result<WsStr
 }
 
 async fn reader_loop(inner: Arc<Inner>, mut reader: WsReader) {
+    let mut too_large: Option<CdpError> = None;
     let loss = loop {
         let Some(message) = reader.next().await else {
             break ConnectionLoss::Ended;
@@ -729,7 +904,24 @@ async fn reader_loop(inner: Arc<Inner>, mut reader: WsReader) {
             },
             Ok(Message::Close(frame)) => break closed(frame),
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
-            Err(err) => break ConnectionLoss::Read(err.to_string()),
+            Err(err) => {
+                if let tokio_tungstenite::tungstenite::Error::Capacity(
+                    CapacityError::MessageTooLong { size, max_size },
+                ) = &err
+                {
+                    inner.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                    too_large = Some(CdpError::TooLarge {
+                        method: String::new(),
+                        bytes: *size,
+                        limit: *max_size,
+                    });
+                    break ConnectionLoss::MessageTooLarge {
+                        bytes: *size,
+                        limit: *max_size,
+                    };
+                }
+                break ConnectionLoss::Read(err.to_string());
+            }
         }
     };
 
@@ -737,7 +929,9 @@ async fn reader_loop(inner: Arc<Inner>, mut reader: WsReader) {
         reject_all_pending(&inner, CdpError::NotConnected).await;
         return;
     }
-    mark_connection_lost(inner, loss).await;
+    // The loss is recorded before pending callers are failed, so a caller that observes the
+    // typed refusal can read `last_connection_loss` and see `MessageTooLarge`.
+    mark_connection_lost(inner, loss, too_large).await;
 }
 
 /// Owns one socket's write half and writes queued frames in dispatch order. Holding the write
@@ -802,8 +996,56 @@ fn closed(frame: Option<CloseFrame>) -> ConnectionLoss {
 /// it does. A reply's result is handed over as the browser's text and decoded by its caller
 /// ([`RawReply`]); an event's params are parsed here and move into the event whole.
 async fn handle_text_message(inner: &Arc<Inner>, text: &Utf8Bytes) {
+    let message_bytes = text.len();
+    inner.messages_received.fetch_add(1, Ordering::Relaxed);
+    let control_limit = inner.opts.limits.max_control_frame_bytes;
+    let reply_limit = inner.opts.limits.max_reply_message_bytes;
+    let exceeds_control = control_limit > 0 && message_bytes > control_limit;
+    let exceeds_reply = reply_limit > 0 && message_bytes > reply_limit;
+    if exceeds_control || exceeds_reply {
+        // Classify the oversized message from its top-level envelope without parsing its
+        // payload: a reply may exceed the control limit up to the reply limit; events and other
+        // control messages are refused past the control limit before their payload is built.
+        match inbound::envelope(text) {
+            Envelope::Reply(id) => {
+                if exceeds_reply {
+                    reject_oversized_reply(inner, id, message_bytes, reply_limit).await;
+                    return;
+                }
+            }
+            Envelope::Event(method) => {
+                if exceeds_control {
+                    inner.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        method,
+                        bytes = message_bytes,
+                        limit = control_limit,
+                        "dropped oversized CDP event frame"
+                    );
+                    return;
+                }
+            }
+            Envelope::Unknown => {
+                if exceeds_control {
+                    inner.frames_rejected.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        bytes = message_bytes,
+                        limit = control_limit,
+                        "dropped oversized CDP control frame"
+                    );
+                    return;
+                }
+            }
+        }
+    }
     let event = match inbound::read(text) {
         Ok(Inbound::Reply { id, outcome }) => {
+            inner
+                .replies_received_bytes
+                .fetch_add(message_bytes as u64, Ordering::Relaxed);
+            inner
+                .replies_received_max
+                .fetch_max(message_bytes as u64, Ordering::Relaxed);
             let pending = inner
                 .pending
                 .lock()
@@ -815,24 +1057,127 @@ async fn handle_text_message(inner: &Arc<Inner>, text: &Utf8Bytes) {
             return;
         }
         Ok(Inbound::Event(event)) => event,
-        Ok(Inbound::Neither) => return,
-        Err(unreadable) => return fail_unreadable(inner, text.len(), unreadable).await,
+        Ok(Inbound::Neither) => {
+            if exceeds_control {
+                inner.frames_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        Err(unreadable) => return fail_unreadable(inner, message_bytes, unreadable).await,
     };
+    inner
+        .events_received_bytes
+        .fetch_add(message_bytes as u64, Ordering::Relaxed);
+    inner
+        .events_received_max
+        .fetch_max(message_bytes as u64, Ordering::Relaxed);
     if event.method == "Target.detachedFromTarget"
         && let Some(detached) = event.params.get("sessionId").and_then(Value::as_str)
     {
         reject_detached(inner, detached).await;
     }
-    let Some(event) = inner.targeted.deliver(event) else {
+    let bytes = event_bytes(&event);
+    let Some(event) = inner.targeted.deliver_sized(event, bytes) else {
         return;
     };
+    broadcast_event(inner, event, bytes);
+}
+
+/// Routes one event to the shared broadcast ring while respecting its approximate byte budget.
+/// An event above the per-event threshold, or one that would push the retained ring past its
+/// byte budget, is suppressed with counters instead of evicting another receiver's capacity
+/// beyond the ring's natural overwrite order. The broadcast count is incremented for every
+/// event admitted to the broadcast under the count's lock so `events_counted` still subscribes
+/// between two broadcasts.
+fn broadcast_event(inner: &Arc<Inner>, event: CdpEvent, bytes: usize) {
+    let limits = &inner.opts.limits;
     let mut count = inner
         .events_broadcast
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = inner
+        .broadcast
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let capacity = limits.broadcast_capacity();
+    let oversized_event =
+        limits.max_broadcast_event_bytes > 0 && bytes > limits.max_broadcast_event_bytes;
+    let freed = if state.ring.len() >= capacity {
+        state.ring.front().copied().unwrap_or(0)
+    } else {
+        0
+    };
+    let prospective = state
+        .retained_bytes
+        .saturating_sub(freed)
+        .saturating_add(bytes);
+    let over_budget =
+        limits.broadcast_bytes > 0 && !oversized_event && prospective > limits.broadcast_bytes;
+    if oversized_event || over_budget {
+        state.suppressed_total = state.suppressed_total.saturating_add(1);
+        state.suppressed_bytes_total = state.suppressed_bytes_total.saturating_add(bytes as u64);
+        debug!(
+            method = %event.method,
+            bytes,
+            event_limit = limits.max_broadcast_event_bytes,
+            byte_budget = limits.broadcast_bytes,
+            "CDP event suppressed by broadcast budget"
+        );
+        return;
+    }
+    let sent = inner.events_tx.send(Arc::new(event)).is_ok();
     *count += 1;
-    // Sent under the count's lock, so `events_counted` subscribes between two events.
-    let _ = inner.events_tx.send(Arc::new(event));
+    if sent {
+        if state.ring.len() >= capacity {
+            if let Some(evicted) = state.ring.pop_front() {
+                state.retained_bytes = state.retained_bytes.saturating_sub(evicted);
+            }
+        }
+        state.ring.push_back(bytes);
+        state.retained_bytes = state.retained_bytes.saturating_add(bytes);
+    }
+}
+
+async fn reject_oversized_reply(inner: &Arc<Inner>, id: u64, bytes: usize, limit: usize) {
+    inner.frames_rejected.fetch_add(1, Ordering::Relaxed);
+    let pending = inner
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&id);
+    match pending {
+        Some(pending) => {
+            warn!(
+                id,
+                method = %pending.method,
+                bytes,
+                limit,
+                "CDP reply exceeded the reply size limit"
+            );
+            let _ = pending.reply.send(Err(CdpError::TooLarge {
+                method: pending.method,
+                bytes,
+                limit,
+            }));
+        }
+        None => warn!(
+            id,
+            bytes,
+            limit,
+            "dropped oversized CDP reply with no pending request"
+        ),
+    }
+}
+
+/// Byte length of an outbound WebSocket message, for the control frame cap.
+fn message_bytes(message: &Message) -> usize {
+    match message {
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) => bytes.len(),
+        Message::Ping(bytes) | Message::Pong(bytes) => bytes.len(),
+        Message::Close(frame) => frame.as_ref().map_or(0, |frame| frame.reason.len() + 2),
+        Message::Frame(frame) => frame.payload().len(),
+    }
 }
 
 /// A message that stays unreadable after [`inbound::read`]'s repair cannot be delivered. Its
@@ -907,7 +1252,8 @@ async fn start_keepalive(inner: Arc<Inner>) {
                 .await
                 .is_err()
             {
-                mark_connection_lost(task_inner.clone(), ConnectionLoss::KeepaliveTimeout).await;
+                mark_connection_lost(task_inner.clone(), ConnectionLoss::KeepaliveTimeout, None)
+                    .await;
             }
         }
     });
@@ -928,7 +1274,11 @@ async fn start_keepalive(inner: Arc<Inner>) {
 /// that lock. So no report fails the cut-off requests before the cause is stored, and a
 /// caller that asks as soon as it gets [`CdpError::ConnectionLost`] reads this loss, not the
 /// one before.
-async fn mark_connection_lost(inner: Arc<Inner>, loss: ConnectionLoss) {
+async fn mark_connection_lost(
+    inner: Arc<Inner>,
+    loss: ConnectionLoss,
+    pending_error: Option<CdpError>,
+) {
     {
         let mut last_loss = inner
             .last_loss
@@ -949,7 +1299,7 @@ async fn mark_connection_lost(inner: Arc<Inner>, loss: ConnectionLoss) {
     if let Some(handle) = inner.writer_task.lock().await.take() {
         handle.abort();
     }
-    reject_all_pending(&inner, CdpError::ConnectionLost).await;
+    reject_all_pending(&inner, pending_error.unwrap_or(CdpError::ConnectionLost)).await;
     inner.link_wake.notify_one();
 }
 
