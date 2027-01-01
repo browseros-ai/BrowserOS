@@ -333,7 +333,7 @@ mod tests {
     use opentelemetry_sdk::metrics::reader::MetricReader as _;
 
     use super::*;
-    use crate::instruments::{CodeLabel, Instruments, OpLabel, OpenTabs};
+    use crate::instruments::{CodeLabel, Instruments, MemorySource, OpLabel, OpenTabs};
     use crate::label::{
         CaptchaFamily, CaptchaProvider, CaptchaReason, CaptchaVerdict, CloseReason, ErrorCode,
         ErrorLabel, ErrorOwner, HttpStatus, NetError, OpOutcome, RunStatus, TabOrigin,
@@ -347,7 +347,11 @@ mod tests {
             .with_reader(reader.clone())
             .build();
         let open_tabs = Arc::new(OpenTabs::default());
-        let instruments = Instruments::new(&provider.meter("test"), Arc::clone(&open_tabs));
+        let instruments = Instruments::new(
+            &provider.meter("test"),
+            Arc::clone(&open_tabs),
+            Arc::new(MemorySource::default()),
+        );
         record(&instruments, &open_tabs);
         let mut collected = ResourceMetrics::default();
         reader.collect(&mut collected)?;
@@ -477,6 +481,56 @@ neo_captcha_reasons_total{neo_captcha_reason=\"token_accepted\"} 1
 # HELP neo_captcha_spend_total US dollars CAPTCHA providers charged, by the provider each solve booked it to.
 # TYPE neo_captcha_spend_total counter
 neo_captcha_spend_total{neo_captcha_provider=\"2captcha\"} 0.003
+# HELP neo_process_rss_bytes Resident memory of the Neo server process now.
+# TYPE neo_process_rss_bytes gauge
+# HELP neo_process_vm_hwm_bytes Peak resident memory of the Neo server process since start.
+# TYPE neo_process_vm_hwm_bytes gauge
+# HELP neo_process_anon_bytes Anonymous resident memory of the Neo server process now.
+# TYPE neo_process_anon_bytes gauge
+# HELP neo_process_file_bytes File-backed resident memory of the Neo server process now.
+# TYPE neo_process_file_bytes gauge
+# HELP neo_process_threads Threads in the Neo server process.
+# TYPE neo_process_threads gauge
+# HELP neo_process_fds Open file descriptors in the Neo server process.
+# TYPE neo_process_fds gauge
+# HELP neo_cgroup_memory_current_bytes Memory charged to the process's cgroup now, when a cgroup limit applies.
+# TYPE neo_cgroup_memory_current_bytes gauge
+# HELP neo_cgroup_memory_max_bytes The finite cgroup memory ceiling of the process, when one is set.
+# TYPE neo_cgroup_memory_max_bytes gauge
+# HELP neo_memory_limit_bytes Effective memory limit the governor derived, when one is known.
+# TYPE neo_memory_limit_bytes gauge
+# HELP neo_memory_limit_source Where the effective memory limit came from, one series with value 1.
+# TYPE neo_memory_limit_source gauge
+# HELP neo_js_realms_ready Fresh JavaScript realms ready in the realm pool.
+# TYPE neo_js_realms_ready gauge
+# HELP neo_js_realms_active Runs holding a JavaScript realm from the realm pool.
+# TYPE neo_js_realms_active gauge
+# HELP neo_js_pool_target How many fresh JavaScript realms the pool is trying to keep ready.
+# TYPE neo_js_pool_target gauge
+# HELP neo_js_realm_heap_bytes QuickJS heap bytes across realms, by whether the realm is ready or active.
+# TYPE neo_js_realm_heap_bytes gauge
+# HELP neo_js_runs_active Runs currently executing in QuickJS.
+# TYPE neo_js_runs_active gauge
+# HELP neo_js_runs_queued Fresh runs waiting for a memory governor admission permit.
+# TYPE neo_js_runs_queued gauge
+# HELP neo_run_queue_wait_seconds How long fresh runs waited for a memory governor admission permit.
+# TYPE neo_run_queue_wait_seconds histogram
+# HELP neo_runs_admitted_total Fresh run admission attempts by their result: admitted, queued, or refused.
+# TYPE neo_runs_admitted_total counter
+# HELP neo_memory_pressure_state Current memory pressure state: 0 normal, 1 watch, 2 pressure, 3 critical.
+# TYPE neo_memory_pressure_state gauge
+# HELP neo_memory_pressure_transitions_total Memory pressure state transitions, by the state left and the state entered.
+# TYPE neo_memory_pressure_transitions_total counter
+# HELP neo_trace_sqlite_pool_connections SQLite connections configured for the trace store's reader and writer pool.
+# TYPE neo_trace_sqlite_pool_connections gauge
+# HELP neo_tab_registry_entries Entries retained by the tab registry, by kind.
+# TYPE neo_tab_registry_entries gauge
+# HELP neo_holder_feed_depth Notes queued in the bounded holder feed waiting for the holders task.
+# TYPE neo_holder_feed_depth gauge
+# HELP neo_request_ledger_entries Request identifiers retained in the request ledger.
+# TYPE neo_request_ledger_entries gauge
+# HELP neo_confirm_queue_depth Ended runs waiting in the request ledger's confirmation queue.
+# TYPE neo_confirm_queue_depth gauge
 ";
 
     #[test]

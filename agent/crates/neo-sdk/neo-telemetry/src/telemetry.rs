@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::backend::Backend;
 use crate::label::{CloseReason, ErrorLabel, TabOrigin};
+use crate::memory_metrics::{AdmissionResult, MemorySnapshotSource, PressureState};
 #[cfg(feature = "otel")]
 use crate::pipeline::Pipeline;
 #[cfg(all(feature = "otel", feature = "test-support"))]
@@ -165,6 +166,43 @@ impl Telemetry {
             Backend::Noop => {}
             #[cfg(feature = "otel")]
             Backend::Otel(pipeline) => pipeline.set_open_tabs(source),
+        }
+    }
+
+    /// Where the memory/queue gauges read their cached snapshot at each collection. Set once,
+    /// at startup; a later call replaces it. Until it is set those gauges report nothing.
+    pub fn set_memory_source(&self, source: MemorySnapshotSource) {
+        match &self.backend {
+            Backend::Noop => {}
+            #[cfg(feature = "otel")]
+            Backend::Otel(pipeline) => pipeline.set_memory_source(source),
+        }
+    }
+
+    /// A fresh run waited `waited` for its memory governor permit (`neo_run_queue_wait_seconds`).
+    pub fn run_queue_wait(&self, waited: Duration) {
+        match &self.backend {
+            Backend::Noop => {}
+            #[cfg(feature = "otel")]
+            Backend::Otel(pipeline) => pipeline.run_queue_wait(waited),
+        }
+    }
+
+    /// One fresh-run admission attempt's result (`neo_runs_admitted_total`).
+    pub fn run_admitted(&self, result: AdmissionResult) {
+        match &self.backend {
+            Backend::Noop => {}
+            #[cfg(feature = "otel")]
+            Backend::Otel(pipeline) => pipeline.run_admitted(result),
+        }
+    }
+
+    /// A memory pressure state transition (`neo_memory_pressure_transitions_total`).
+    pub fn pressure_transition(&self, from: PressureState, to: PressureState) {
+        match &self.backend {
+            Backend::Noop => {}
+            #[cfg(feature = "otel")]
+            Backend::Otel(pipeline) => pipeline.pressure_transition(from, to),
         }
     }
 

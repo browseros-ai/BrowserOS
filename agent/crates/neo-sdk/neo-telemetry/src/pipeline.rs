@@ -54,10 +54,11 @@ use opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanProcessor};
 use tokio::sync::oneshot;
 use tokio::time;
 
-use crate::instruments::{CodeLabel, Instruments, OpLabel, OpenTabs};
+use crate::instruments::{CodeLabel, Instruments, MemorySource, OpLabel, OpenTabs};
 use crate::label::{
     CloseReason, ErrorCode, ErrorLabel, ErrorOwner, OpOutcome, RunStatus, TabOrigin,
 };
+use crate::memory_metrics::{AdmissionResult, MemorySnapshotSource, PressureState};
 use crate::otlp::{self, Push};
 #[cfg(feature = "test-support")]
 use crate::probe::Probe;
@@ -94,6 +95,8 @@ pub(crate) struct Pipeline {
     spans: Option<Spans>,
     /// Where `neo_tab_count` reads the live counts.
     open_tabs: Arc<OpenTabs>,
+    /// Where the memory/queue gauges read the cached sampler snapshot.
+    memory: Arc<MemorySource>,
     /// The scrape's handle on the meter provider's manual reader.
     scrape: ScrapeReader,
     /// What shutdown stops. Taken by the first call, so a second one has nothing left to do.
@@ -308,8 +311,12 @@ impl Pipeline {
         }
         let meters = meters.build();
         let open_tabs = Arc::new(OpenTabs::default());
-        let instruments =
-            Instruments::new(&meters.meter_with_scope(scope()), Arc::clone(&open_tabs));
+        let memory = Arc::new(MemorySource::default());
+        let instruments = Instruments::new(
+            &meters.meter_with_scope(scope()),
+            Arc::clone(&open_tabs),
+            Arc::clone(&memory),
+        );
         let spans = tracers
             .as_ref()
             .map(|tracers| Spans::new(tracers.tracer_with_scope(scope()), config.site_detail));
@@ -318,6 +325,7 @@ impl Pipeline {
             vocabulary: OnceLock::new(),
             spans,
             open_tabs,
+            memory,
             scrape,
             running: Mutex::new(Some(Providers {
                 meters,
@@ -459,6 +467,26 @@ impl Pipeline {
     /// The source `neo_tab_count`'s callback reads at each collection.
     pub(crate) fn set_open_tabs(&self, source: OpenTabsSource) {
         self.open_tabs.set(source);
+    }
+
+    /// The source the memory/queue gauges' callbacks read at each collection.
+    pub(crate) fn set_memory_source(&self, source: MemorySnapshotSource) {
+        self.memory.set(source);
+    }
+
+    /// `neo_run_queue_wait_seconds`.
+    pub(crate) fn run_queue_wait(&self, waited: Duration) {
+        self.instruments.run_queue_wait(waited);
+    }
+
+    /// `neo_runs_admitted_total`.
+    pub(crate) fn run_admitted(&self, result: AdmissionResult) {
+        self.instruments.run_admitted(result);
+    }
+
+    /// `neo_memory_pressure_transitions_total`.
+    pub(crate) fn pressure_transition(&self, from: PressureState, to: PressureState) {
+        self.instruments.pressure_transition(from, to);
     }
 
     /// Prometheus text from one collection of the manual reader. A collection error (after
@@ -762,7 +790,7 @@ mod tests {
     }
 
     /// What the push door sends for each family: OpenTelemetry name, unit and attribute keys.
-    const PUSHED: [(&str, &str, &[&str]); 16] = [
+    const PUSHED: [(&str, &str, &[&str]); 41] = [
         ("neo.captcha.reasons", "{solve}", &["neo.captcha.reason"]),
         (
             "neo.captcha.solves",
@@ -770,7 +798,29 @@ mod tests {
             &["neo.captcha.family", "neo.captcha.verdict"],
         ),
         ("neo.captcha.spend", "{USD}", &["neo.captcha.provider"]),
+        ("neo.cgroup.memory.current", "By", &[]),
+        ("neo.cgroup.memory.max", "By", &[]),
+        ("neo.confirm.queue.depth", "{request}", &[]),
         ("neo.errors", "{error}", &["error.type", "neo.error.owner"]),
+        ("neo.holder.feed.depth", "{note}", &[]),
+        ("neo.js.pool.target", "{realm}", &[]),
+        ("neo.js.realm.heap", "By", &["neo.js.realm.state"]),
+        ("neo.js.realms.active", "{realm}", &[]),
+        ("neo.js.realms.ready", "{realm}", &[]),
+        ("neo.js.runs.active", "{run}", &[]),
+        ("neo.js.runs.queued", "{run}", &[]),
+        ("neo.memory.limit", "By", &[]),
+        (
+            "neo.memory.limit.source",
+            "{source}",
+            &["neo.memory.limit.source"],
+        ),
+        ("neo.memory.pressure.state", "{state}", &[]),
+        (
+            "neo.memory.pressure.transitions",
+            "{transition}",
+            &["neo.memory.pressure.from", "neo.memory.pressure.to"],
+        ),
         ("neo.navigation.errors", "{error}", &["error.type"]),
         (
             "neo.navigations",
@@ -787,10 +837,19 @@ mod tests {
             "{operation}",
             &["neo.error.owner", "neo.op.name", "neo.op.outcome"],
         ),
+        ("neo.process.anon", "By", &[]),
+        ("neo.process.fds", "{fd}", &[]),
+        ("neo.process.file", "By", &[]),
+        ("neo.process.rss", "By", &[]),
+        ("neo.process.threads", "{thread}", &[]),
+        ("neo.process.vm_hwm", "By", &[]),
         ("neo.renderer.crashes", "{crash}", &[]),
+        ("neo.request.ledger.entries", "{entry}", &[]),
         ("neo.run.active", "{run}", &[]),
         ("neo.run.duration", "s", &["neo.run.status"]),
+        ("neo.run.queue.wait", "s", &[]),
         ("neo.runs", "{run}", &["neo.error.owner", "neo.run.status"]),
+        ("neo.runs.admitted", "{run}", &["neo.runs.admitted.result"]),
         (
             "neo.tab.closed",
             "{tab}",
@@ -803,6 +862,12 @@ mod tests {
             &["neo.tab.close_reason", "neo.tab.origin"],
         ),
         ("neo.tab.opened", "{tab}", &["neo.tab.origin"]),
+        (
+            "neo.tab.registry.entries",
+            "{entry}",
+            &["neo.tab.registry.kind"],
+        ),
+        ("neo.trace.sqlite.pool.connections", "{connection}", &[]),
     ];
 
     /// Every attribute key a metric's data points carry.
@@ -836,6 +901,19 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let pipeline = Pipeline::start(&TelemetryConfig::default())?;
         pipeline.set_open_tabs(Arc::new(OpenTabCounts::default));
+        pipeline.set_memory_source(Arc::new(|| crate::MemorySnapshot {
+            rss_bytes: 1024,
+            cgroup_current_bytes: Some(512),
+            cgroup_max_bytes: Some(2048),
+            memory_limit_bytes: Some(2048),
+            limit_source: crate::MemoryLimitSource::CgroupV2,
+            js_ready_heap_bytes: 128,
+            js_active_heap_bytes: 256,
+            ..crate::MemorySnapshot::default()
+        }));
+        pipeline.run_queue_wait(Duration::from_millis(10));
+        pipeline.run_admitted(AdmissionResult::Admitted);
+        pipeline.pressure_transition(PressureState::Normal, PressureState::Watch);
         pipeline.run_refused(ErrorLabel {
             owner: ErrorOwner::Host,
             code: NO_MATCH,
