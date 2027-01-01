@@ -1253,10 +1253,7 @@ mod cache_tests {
                 let context = AsyncContext::full(&runtime).await?;
                 let error = context
                     .async_with(async |ctx| {
-                        match cache
-                            .eval::<()>(&ctx, "cache_throw.js", source)
-                            .catch(&ctx)
-                        {
+                        match cache.eval::<()>(&ctx, "cache_throw.js", source).catch(&ctx) {
                             Ok(()) => Err("the script did not throw".to_owned()),
                             Err(caught) => Ok(caught.to_string()),
                         }
