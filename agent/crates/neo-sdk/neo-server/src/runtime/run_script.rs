@@ -1243,6 +1243,37 @@ mod cache_tests {
     }
 
     #[test]
+    fn cached_bytecode_reports_runtime_throws_like_source() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let cache = BytecodeCache::new();
+            let source = "throw new Error('cached boom');\n";
+            let mut errors = Vec::new();
+            for _ in 0..2 {
+                let runtime = AsyncRuntime::new()?;
+                let context = AsyncContext::full(&runtime).await?;
+                let error = context
+                    .async_with(async |ctx| {
+                        match cache
+                            .eval::<()>(&ctx, "cache_throw.js", source)
+                            .catch(&ctx)
+                        {
+                            Ok(()) => Err("the script did not throw".to_owned()),
+                            Err(caught) => Ok(caught.to_string()),
+                        }
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                errors.push(error);
+            }
+            assert!(errors[0].contains("cached boom"), "{errors:?}");
+            assert!(errors[0].contains("cache_throw.js"), "{errors:?}");
+            assert_eq!(errors[0], errors[1]);
+            assert_eq!(cache.counters(), (1, 1));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn unreadable_bytecode_falls_back_to_source() -> Result<(), TestError> {
         on_neo_runtime(async {
             let cache = BytecodeCache::new();
@@ -1277,7 +1308,10 @@ mod cache_tests {
                 errors.push(error);
             }
             assert!(errors[0].contains("Error:"), "{errors:?}");
-            assert_eq!(errors[0], errors[1], "source fallback reports the same error");
+            assert_eq!(
+                errors[0], errors[1],
+                "source fallback reports the same error"
+            );
             assert_eq!(cache.counters(), (1, 0));
             Ok(())
         })
