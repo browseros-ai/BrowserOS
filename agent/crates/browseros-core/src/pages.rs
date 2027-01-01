@@ -314,11 +314,29 @@ impl PageManager {
         admission: &dyn PageAdmission,
         guard: Option<crate::connection::EpochGuard>,
     ) -> Result<PageSession, CoreError> {
+        self.get_session_admitted_prefetched_with_epoch(page_id, None, admission, guard)
+            .await
+    }
+
+    /// Acquisition with the first `Browser.getTabInfo` read already performed by the caller's
+    /// admission pass. The prefetched incarnation still goes through `admission.admit` before
+    /// attachment; a target replacement during attachment consumes the single retry with a
+    /// fresh read, exactly as for an unprefetched acquisition.
+    pub(crate) async fn get_session_admitted_prefetched_with_epoch(
+        &self,
+        page_id: PageId,
+        mut prefetched: Option<PageInfo>,
+        admission: &dyn PageAdmission,
+        guard: Option<crate::connection::EpochGuard>,
+    ) -> Result<PageSession, CoreError> {
         for _ in 0..2 {
-            let before = self
-                .refresh_with_epoch(page_id.clone(), guard.clone())
-                .await?
-                .ok_or_else(|| CoreError::UnknownPage(page_id.clone()))?;
+            let before = match prefetched.take() {
+                Some(before) => before,
+                None => self
+                    .refresh_with_epoch(page_id.clone(), guard.clone())
+                    .await?
+                    .ok_or_else(|| CoreError::UnknownPage(page_id.clone()))?,
+            };
             admission.admit(&before)?;
             let session_id = self
                 .attach_with_epoch(before.target_id.clone(), page_id.clone(), guard.clone())

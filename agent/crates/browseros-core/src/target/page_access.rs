@@ -65,6 +65,39 @@ impl PageAccess {
         }));
         Ok(session)
     }
+
+    /// Acquires the session with the page incarnation and live scope that the caller just
+    /// refreshed and validated for this exact view. Reusing the admission pass removes the
+    /// duplicate scope reads and pre-attachment tab read of the un-merged acquisition path.
+    pub(super) async fn session_admitted_prefetched(
+        self: &Arc<Self>,
+        additional: Option<&dyn PageAdmission>,
+        fresh: PageInfo,
+        live: Option<super::LiveScope>,
+    ) -> Result<PageSession, CoreError> {
+        let admission = Admission {
+            access: self,
+            scope: live.as_ref().map(|live| &live.scope),
+            windows: live.as_ref().map_or(&[], |live| live.windows.as_slice()),
+            additional,
+        };
+        let mut session = self
+            .view
+            .session
+            .pages
+            .get_session_admitted_prefetched_with_epoch(
+                self.page.clone(),
+                Some(fresh),
+                &admission,
+                self.view.epoch_guard()?,
+            )
+            .await?;
+        session.session = session.session.with_admission(Arc::new(PageProtocol {
+            access: self.clone(),
+            root_session: session.session_id.clone(),
+        }));
+        Ok(session)
+    }
     /// The endpoint for the main frame (`None`) or one of this page's child frames. A child
     /// is bound to this page through the parents that resolved it: Page.getFrameTree omits
     /// remote frames, so each parent must keep reporting the frame's owner element instead

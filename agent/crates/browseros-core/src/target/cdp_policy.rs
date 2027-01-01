@@ -464,10 +464,24 @@ struct DispatchAdmission {
 
 impl BrowserView {
     async fn admit_dispatch(&self, admission: &DispatchAdmission) -> Result<(), CoreError> {
-        let live = self
-            .validate_live()
-            .await?
-            .ok_or_else(|| unsupported("native_dispatch"))?;
+        self.admit_dispatch_with_live(admission, None).await
+    }
+
+    /// Dispatch admission against a `LiveScope` already fetched by the same synchronous
+    /// preparation pass when every awaited lookup between them is gone. Callers that crossed
+    /// an awaited native lookup pass `None` so scope changes are re-read before dispatch.
+    async fn admit_dispatch_with_live(
+        &self,
+        admission: &DispatchAdmission,
+        live: Option<LiveScope>,
+    ) -> Result<(), CoreError> {
+        let live = match live {
+            Some(live) => live,
+            None => self
+                .validate_live()
+                .await?
+                .ok_or_else(|| unsupported("native_dispatch"))?,
+        };
         for id in &admission.windows {
             if !live
                 .windows
@@ -745,17 +759,22 @@ impl BrowserView {
         {
             self.ensure_default_loaded().await?;
         }
-        self.validate_live().await?;
+        let mut initial_live = self.validate_live().await?;
+        let mut dispatch_live = None;
         let allowed = root_parameters(method).ok_or_else(|| unsupported(method))?;
         validate_parameters(method, &params, allowed)?;
         let mut admission = DispatchAdmission::default();
         match method {
-            "Browser.getVersion" | "Browser.getWindows" | "Target.getTargets" => {}
+            "Browser.getVersion" | "Browser.getWindows" | "Target.getTargets" => {
+                dispatch_live = initial_live.take();
+            }
             "Browser.getTabs" | "Browser.getTabGroups" => {
                 if let Some(id) = params.get("windowId") {
                     let window = WindowId(id.as_i64().ok_or_else(|| unsupported(method))?);
                     self.validate_window(window).await?;
                     admission.windows.push(window);
+                } else {
+                    dispatch_live = initial_live.take();
                 }
             }
             "Browser.getTabInfo"
@@ -802,16 +821,30 @@ impl BrowserView {
             "Browser.createTab" => {
                 self.inject_context(method, &mut params)?;
                 let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
-                if params.get("windowId").is_none()
+                let needs_profile_window = params.get("windowId").is_none()
                     && scope.placement_window.is_none()
-                    && self.can_create_profile_window(&scope)
-                {
+                    && self.can_create_profile_window(&scope);
+                let window = if needs_profile_window {
                     // Supply only the placement; every other argument the caller passed stays.
                     params["windowId"] = json!(Box::pin(self.ensure_profile_window()).await?.0);
-                }
-                admission
-                    .windows
-                    .push(self.placement(method, &mut params).await?);
+                    self.placement(method, &mut params).await?
+                } else if params.get("windowId").is_some() || scope.placement_window.is_some() {
+                    let window = match params.get("windowId") {
+                        Some(id) => WindowId(id.as_i64().ok_or_else(|| unsupported(method))?),
+                        None => scope.placement_window.ok_or_else(|| unsupported(method))?,
+                    };
+                    if let Some(live) = initial_live.as_ref() {
+                        validate_window_in_live(live, window)?;
+                        dispatch_live = initial_live.take();
+                    } else {
+                        self.validate_window(window).await?;
+                    }
+                    params["windowId"] = json!(window.0);
+                    window
+                } else {
+                    self.placement(method, &mut params).await?
+                };
+                admission.windows.push(window);
                 params["background"] = json!(true);
             }
             "Browser.createWindow" => {
@@ -828,6 +861,7 @@ impl BrowserView {
                 }
                 self.inject_context(method, &mut params)?;
                 params["windowType"] = json!("normal");
+                dispatch_live = initial_live.take();
             }
             "Browser.closeWindow" | "Browser.activateWindow" | "Browser.setWindowVisibility" => {
                 let window = WindowId(
@@ -835,7 +869,12 @@ impl BrowserView {
                         .as_i64()
                         .ok_or_else(|| unsupported(method))?,
                 );
-                self.validate_window(window).await?;
+                if let Some(live) = initial_live.as_ref() {
+                    validate_window_in_live(live, window)?;
+                } else {
+                    self.validate_window(window).await?;
+                }
+                dispatch_live = initial_live.take();
                 admission.windows.push(window);
             }
             "Browser.createTabGroup" | "Browser.addTabsToGroup" | "Browser.removeTabsFromGroup" => {
@@ -902,13 +941,15 @@ impl BrowserView {
             | "Browser.resetPermissions"
             | "Browser.setDownloadBehavior" => {
                 self.inject_context(method, &mut params)?;
+                dispatch_live = initial_live.take();
             }
             "Target.createTarget" => return Ok(params),
             _ => return Err(unsupported(method)),
         }
         // Revalidate after method-specific awaited lookups and before mutation. Native creation
         // receives genuine context + window IDs; native move guards run before any detachment.
-        self.admit_dispatch(&admission).await?;
+        self.admit_dispatch_with_live(&admission, dispatch_live)
+            .await?;
         Ok(params)
     }
 

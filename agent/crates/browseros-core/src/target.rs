@@ -245,6 +245,20 @@ fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
         && profile.browser_context_id.is_some()
         && window.meta.live_browser_context_id == profile.browser_context_id
 }
+
+/// The window check of [`BrowserView::validate_live`] against a `LiveScope` already fetched
+/// by this admission pass, so nested placement/admission checks need not repeat the scope read.
+fn validate_window_in_live(live: &LiveScope, id: WindowId) -> Result<(), CoreError> {
+    live.scope.context()?;
+    if !live
+        .windows
+        .iter()
+        .any(|window| window.info.window_id == id.0 && live.scope.window_matches(window))
+    {
+        return Err(TargetError::WindowOutOfScope(id).into());
+    }
+    Ok(())
+}
 /// Deterministic fallback among live eligible normal windows: active window first, else the
 /// highest `windowId`.
 fn pick_eligible_window(eligible: &[&NativeWindow]) -> Option<WindowId> {
@@ -1349,14 +1363,7 @@ impl BrowserView {
     }
     async fn validate_window(&self, id: WindowId) -> Result<(), CoreError> {
         if let Some(live) = self.validate_live().await? {
-            live.scope.context()?;
-            if !live
-                .windows
-                .iter()
-                .any(|window| window.info.window_id == id.0 && live.scope.window_matches(window))
-            {
-                return Err(TargetError::WindowOutOfScope(id).into());
-            }
+            validate_window_in_live(&live, id)?;
         }
         Ok(())
     }
@@ -1385,6 +1392,15 @@ impl BrowserView {
         })
     }
     pub async fn refresh_page(&self, page: PageId) -> Result<Option<PageInfo>, CoreError> {
+        Ok(self.refresh_page_live(page).await?.0)
+    }
+    /// A page refresh and its live-scope admission, returned together so a caller that
+    /// immediately acquires a session can reuse both reads for admission instead of
+    /// validating and refreshing the same tab a second time.
+    async fn refresh_page_live(
+        &self,
+        page: PageId,
+    ) -> Result<(Option<PageInfo>, Option<LiveScope>), CoreError> {
         self.scope()?;
         let fresh = self
             .session
@@ -1393,13 +1409,14 @@ impl BrowserView {
             .await?;
         // The page refresh is this admission's live tab read: the creation receipt check
         // reuses it rather than spending a second `Browser.getTabInfo` on every send.
-        if let Some(live) = self.validate_live_with(fresh.as_ref()).await? {
+        let live = self.validate_live_with(fresh.as_ref()).await?;
+        if let Some(live) = &live {
             live.scope.context()?;
             if let Some(page) = &fresh {
                 live.scope.admit_page(page, &live.windows)?;
             }
         }
-        Ok(fresh)
+        Ok((fresh, live))
     }
     pub async fn page(&self, page: PageId) -> Result<PageInfo, CoreError> {
         self.refresh_page(page.clone())
@@ -1413,9 +1430,23 @@ impl BrowserView {
         let fresh = self.page(page).await?;
         Ok(Some(Arc::new(PageAccess::new(self.clone(), fresh))))
     }
+    async fn page_access_live(
+        &self,
+        page: PageId,
+    ) -> Result<Option<(Arc<PageAccess>, PageInfo, Option<LiveScope>)>, CoreError> {
+        if self.epoch_guard()?.is_none() {
+            return Ok(None);
+        }
+        let (fresh, live) = self.refresh_page_live(page.clone()).await?;
+        let fresh = fresh.ok_or(CoreError::UnknownPage(page))?;
+        let access = Arc::new(PageAccess::new(self.clone(), fresh.clone()));
+        Ok(Some((access, fresh, live)))
+    }
     pub async fn page_session(&self, page: PageId) -> Result<PageSession, CoreError> {
-        match self.page_access(page.clone()).await? {
-            Some(access) => access.session().await,
+        match self.page_access_live(page.clone()).await? {
+            Some((access, fresh, live)) => {
+                access.session_admitted_prefetched(None, fresh, live).await
+            }
             None => self.session.pages.get_session(page).await,
         }
     }
@@ -1427,8 +1458,12 @@ impl BrowserView {
         page: PageId,
         additional: &dyn PageAdmission,
     ) -> Result<PageSession, CoreError> {
-        match self.page_access(page.clone()).await? {
-            Some(access) => access.session_admitted(Some(additional)).await,
+        match self.page_access_live(page.clone()).await? {
+            Some((access, fresh, live)) => {
+                access
+                    .session_admitted_prefetched(Some(additional), fresh, live)
+                    .await
+            }
             None => {
                 self.session
                     .pages
@@ -1754,8 +1789,8 @@ impl BrowserView {
                 );
             }
         };
-        self.validate_window(window).await?;
         if let Some(group) = &opts.tab_group_id {
+            self.validate_window(window).await?;
             self.validate_group(group, Some(window)).await?;
         }
         // The shared registry's creation turn spans the native create reply until the tab is
