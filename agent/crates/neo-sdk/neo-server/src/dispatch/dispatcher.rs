@@ -469,29 +469,47 @@ impl Dispatcher {
         if notes.is_empty() {
             return notes;
         }
+        // Skip the listing round trip when every note is a close or names no open tab.
+        let needs_urls = notes.iter().any(|note| {
+            note.kind != TaskKind::Closed
+                && TaskId::parse(&note.id)
+                    .ok()
+                    .and_then(|id| self.tabs.task(&id).ok())
+                    .is_some_and(|task| !task.tabs.is_empty())
+        });
+        if !needs_urls {
+            return notes;
+        }
         // The script has stopped, so its cancellation token is already cancelled. Unbound views
         // bound this final read by the teardown grace and keep cached URLs if the browser is
         // unavailable; profile-scoped views emit only fresh admitted IDs and URLs and fail closed
         // on timeout or error so foreign profiles never leak into reply metadata.
-        let scoped_admitted: Option<HashMap<TabId, String>> = match run.view().scope() {
+        let scope = run.view().scope();
+        let scoped = !matches!(scope, Ok(None));
+        let listed: Option<HashMap<TabId, String>> = match scope {
             Ok(None) => {
-                let _listing =
-                    time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await;
-                None
-            }
-            Err(_) => Some(HashMap::new()),
-            Ok(Some(_)) => {
-                let admitted =
-                    match time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await {
-                        Ok(Ok(listing)) => listing
+                match time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await {
+                    Ok(Ok(listing)) => Some(
+                        listing
                             .pages
                             .into_iter()
                             .map(|page| (page.tab_id, page.url))
                             .collect(),
-                        Ok(Err(_)) | Err(_) => HashMap::new(),
-                    };
-                Some(admitted)
+                    ),
+                    Ok(Err(_)) | Err(_) => None,
+                }
             }
+            Err(_) => Some(HashMap::new()),
+            Ok(Some(_)) => Some(
+                match time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await {
+                    Ok(Ok(listing)) => listing
+                        .pages
+                        .into_iter()
+                        .map(|page| (page.tab_id, page.url))
+                        .collect(),
+                    Ok(Err(_)) | Err(_) => HashMap::new(),
+                },
+            ),
         };
         for note in &mut notes {
             if note.kind == TaskKind::Closed {
@@ -504,14 +522,12 @@ impl Dispatcher {
                 continue;
             };
             for tab in task.tabs {
-                if let Some(admitted) = &scoped_admitted {
-                    if let Some(url) = admitted.get(&tab) {
-                        note.tabs.push(TabNote {
-                            tab: tab.0,
-                            url: url.clone(),
-                        });
-                    }
-                } else if let Some(info) = self.browser.page(tab).await {
+                if let Some(url) = listed.as_ref().and_then(|urls| urls.get(&tab)) {
+                    note.tabs.push(TabNote {
+                        tab: tab.0,
+                        url: url.clone(),
+                    });
+                } else if !scoped && let Some(info) = self.browser.page(tab).await {
                     note.tabs.push(TabNote {
                         tab: tab.0,
                         url: info.url,
@@ -1867,5 +1883,92 @@ mod tests {
         for text in ["", "run:3", "run:x:1", "eval:3:17", "run:3:17:9"] {
             assert_eq!(CallSite::parse(text), None, "{text:?} is no call site");
         }
+    }
+}
+
+#[cfg(test)]
+mod task_note_tests {
+    use std::time::Duration;
+
+    use browseros_cdp::CdpError;
+
+    use super::TaskKind;
+    use crate::run::{RunMeta, RunRequest, RunTimeout};
+    use crate::test_rig::{TestError, TestRig, on_neo_runtime, within};
+
+    #[test]
+    fn task_notes_skip_listing_when_no_task_tab_needs_a_url() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let rig = TestRig::new().await?;
+            let task = rig.tabs.create_task(None)?;
+            let closed = rig.tabs.create_task(None)?;
+            for (task, close, kind) in [
+                (&task, false, TaskKind::Created),
+                (&closed, true, TaskKind::Closed),
+            ] {
+                let (run, _guard) = rig.run(Duration::from_secs(30), None)?;
+                run.picked_task(task, TaskKind::Created);
+                if close {
+                    run.closed_task(task);
+                }
+                let before = rig.fake.count("Browser.getTabs");
+                let notes = rig.dispatcher.task_notes(&run).await;
+                assert_eq!(
+                    rig.fake.count("Browser.getTabs"),
+                    before,
+                    "no URL to resolve"
+                );
+                assert_eq!(notes.len(), 1);
+                assert_eq!(notes[0].kind, kind);
+                assert!(notes[0].tabs.is_empty());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unscoped_task_notes_keep_cached_urls_when_the_listing_fails() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let rig = TestRig::new().await?;
+            let service = rig.run_service(Duration::from_secs(30));
+            let code = "await neo.createTask(); await context.newPage(); \
+                        await __neo.invoke('test.gate', {}); await __neo.invoke('test.gate', {});";
+            let request = RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: code.to_owned(),
+                timeout: RunTimeout::from_millis(None)?,
+                meta: RunMeta::default(),
+            };
+            let pending = tokio::spawn(async move { service.run(request).await });
+            within(Duration::from_secs(5), rig.gate.wait()).await?;
+            let tab = *rig.fake.tabs().first().ok_or("opened tab")?;
+            let cached = rig
+                .link
+                .page(tab)
+                .await
+                .ok_or("tab in core's page cache")?
+                .url;
+            rig.fake
+                .navigate_tab(tab, "https://changed.example/", "Changed");
+            rig.fake.fail(
+                "Browser.getTabs",
+                CdpError::Protocol {
+                    code: -32000,
+                    message: "listing unavailable".to_owned(),
+                },
+            );
+            within(Duration::from_secs(5), rig.gate.wait()).await?;
+            let reply = within(Duration::from_secs(5), pending).await??;
+            assert!(reply.error.is_none(), "{reply:?}");
+            assert_eq!(reply.tasks.len(), 1);
+            assert_eq!(reply.tasks[0].tabs.len(), 1);
+            assert_eq!(reply.tasks[0].tabs[0].tab, tab.0);
+            assert_eq!(
+                reply.tasks[0].tabs[0].url, cached,
+                "an unscoped reply falls back to the cached URL"
+            );
+            Ok(())
+        })
     }
 }
