@@ -1225,10 +1225,11 @@ impl Writer {
             None
         } else {
             let period = ttl.min(Duration::from_secs(30));
-            let mut interval = tokio::time::interval(period);
+            // The first tick is one period away: an immediate tick would register a deadline of
+            // "now" at writer start, which never fires when Tokio's paused manual clock has
+            // auto-advance held off by a blocking task (the run-service tests' harness).
+            let mut interval = tokio::time::interval_at(TimerInstant::now() + period, period);
             interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            // Consume the immediate first tick so an empty writer does not sweep twice at start.
-            interval.tick().await;
             Some(interval)
         };
         loop {
