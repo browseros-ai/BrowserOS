@@ -37,10 +37,7 @@ const DEFAULT_PENDING_GLOBAL_BYTES: usize = 16 * 1024 * 1024;
 fn configured_pending_run_bytes() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        parse_env_bytes(
-            "NEO_SNAPSHOT_PENDING_RUN_BYTES",
-            DEFAULT_PENDING_RUN_BYTES,
-        )
+        parse_env_bytes("NEO_SNAPSHOT_PENDING_RUN_BYTES", DEFAULT_PENDING_RUN_BYTES)
     })
 }
 
@@ -73,9 +70,13 @@ fn parse_env_bytes(name: &str, default: usize) -> usize {
     ]
     .into_iter()
     .find_map(|(suffix, multiplier)| {
-        trimmed
-            .strip_suffix(suffix)
-            .and_then(|digits| digits.trim_end().parse::<usize>().ok().map(|value| (value, multiplier)))
+        trimmed.strip_suffix(suffix).and_then(|digits| {
+            digits
+                .trim_end()
+                .parse::<usize>()
+                .ok()
+                .map(|value| (value, multiplier))
+        })
     })
     .and_then(|(value, multiplier)| value.checked_mul(multiplier));
     match parsed {
@@ -145,7 +146,9 @@ impl GlobalPending {
 
 fn shared_global() -> Arc<GlobalPending> {
     static SHARED: OnceLock<Arc<GlobalPending>> = OnceLock::new();
-    Arc::clone(SHARED.get_or_init(|| Arc::new(GlobalPending::new(configured_pending_global_bytes()))))
+    Arc::clone(
+        SHARED.get_or_init(|| Arc::new(GlobalPending::new(configured_pending_global_bytes()))),
+    )
 }
 
 /// One run's pending texts, in the order the run took them. Owned by the run's `RunState`, so
@@ -289,8 +292,7 @@ impl PendingBaselines {
                 self.evict_oldest(pending, evicted, bytes_used, 0);
                 continue;
             }
-            if self.global.limit > 0
-                && self.global.used().saturating_add(bytes) > self.global.limit
+            if self.global.limit > 0 && self.global.used().saturating_add(bytes) > self.global.limit
             {
                 if pending.is_empty() {
                     break;
@@ -574,7 +576,11 @@ mod tests {
         assert_eq!(pending.global.used(), 392);
         pending.settle(false, &|_| false);
         assert_eq!(pending.retained_bytes(), 0);
-        assert_eq!(pending.global.used(), 0, "settling releases the reservation");
+        assert_eq!(
+            pending.global.used(),
+            0,
+            "settling releases the reservation"
+        );
     }
 
     /// The process-wide budget is shared by the pending texts of every run: a run evicts its own
@@ -608,7 +614,11 @@ mod tests {
         let tiny = PendingBaselines::with_limits(100, 0);
         let a = store.generation(&tab("A"));
         tiny.record(&store, tab("A"), a, "x".repeat(50), KEPT, None);
-        assert_eq!(tiny.retained_count(), 0, "an entry over the budget is not kept");
+        assert_eq!(
+            tiny.retained_count(),
+            0,
+            "an entry over the budget is not kept"
+        );
         assert_eq!(tiny.dropped_total(), 1);
         assert_eq!(tiny.global.used(), 0);
     }

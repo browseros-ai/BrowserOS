@@ -146,14 +146,26 @@ impl Default for WriterConfig {
             max_backlog: 8192,
             replay_window: Duration::from_secs(10 * 60),
             metadata_only: false,
-            max_backlog_bytes: env_bytes("NEO_TRACE_MAX_BACKLOG_BYTES")
-                .unwrap_or(if bounded { DEFAULT_MAX_BACKLOG_BYTES } else { 0 }),
-            max_event_bytes: env_bytes("NEO_TRACE_MAX_EVENT_BYTES")
-                .unwrap_or(if bounded { DEFAULT_MAX_EVENT_BYTES } else { 0 }),
-            max_open_runs: env_usize("NEO_TRACE_MAX_OPEN_RUNS")
-                .unwrap_or(if bounded { DEFAULT_MAX_OPEN_RUNS } else { 0 }),
-            max_open_run_bytes: env_bytes("NEO_TRACE_MAX_OPEN_RUN_BYTES")
-                .unwrap_or(if bounded { DEFAULT_MAX_OPEN_RUN_BYTES } else { 0 }),
+            max_backlog_bytes: env_bytes("NEO_TRACE_MAX_BACKLOG_BYTES").unwrap_or(if bounded {
+                DEFAULT_MAX_BACKLOG_BYTES
+            } else {
+                0
+            }),
+            max_event_bytes: env_bytes("NEO_TRACE_MAX_EVENT_BYTES").unwrap_or(if bounded {
+                DEFAULT_MAX_EVENT_BYTES
+            } else {
+                0
+            }),
+            max_open_runs: env_usize("NEO_TRACE_MAX_OPEN_RUNS").unwrap_or(if bounded {
+                DEFAULT_MAX_OPEN_RUNS
+            } else {
+                0
+            }),
+            max_open_run_bytes: env_bytes("NEO_TRACE_MAX_OPEN_RUN_BYTES").unwrap_or(if bounded {
+                DEFAULT_MAX_OPEN_RUN_BYTES
+            } else {
+                0
+            }),
             unfinished_run_ttl: env_usize("NEO_TRACE_UNFINISHED_RUN_TTL_MS")
                 .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX)))
                 .unwrap_or(if bounded {
@@ -165,8 +177,11 @@ impl Default for WriterConfig {
                 .or_else(|| env_usize("NEO_TRACE_EVENT_BROADCAST_CAPACITY"))
                 .filter(|&capacity| capacity > 0)
                 .unwrap_or(DEFAULT_BROADCAST_CAPACITY),
-            broadcast_bytes: env_bytes("NEO_TRACE_BROADCAST_BYTES")
-                .unwrap_or(if bounded { DEFAULT_BROADCAST_BYTES } else { 0 }),
+            broadcast_bytes: env_bytes("NEO_TRACE_BROADCAST_BYTES").unwrap_or(if bounded {
+                DEFAULT_BROADCAST_BYTES
+            } else {
+                0
+            }),
             legacy_bounds: legacy,
         }
     }
@@ -262,9 +277,9 @@ fn value_bytes(value: &Value) -> usize {
         Value::Bool(false) => 5,
         Value::Number(number) => number.to_string().len(),
         Value::String(text) => text.len().saturating_add(2),
-        Value::Array(items) => items
-            .iter()
-            .fold(2usize, |sum, item| sum.saturating_add(value_bytes(item) + 1)),
+        Value::Array(items) => items.iter().fold(2usize, |sum, item| {
+            sum.saturating_add(value_bytes(item) + 1)
+        }),
         Value::Object(fields) => fields.iter().fold(2usize, |sum, (key, item)| {
             sum.saturating_add(key.len())
                 .saturating_add(3)
@@ -379,7 +394,11 @@ fn bound_notes_ingress(notes: Vec<String>) -> (Vec<String>, u64) {
     for line in notes {
         if kept.len() < MAX_NOTE_LINES {
             if line.len() > MAX_NOTE_LINE_BYTES {
-                let clipped = redactor.notes(vec![line]).into_iter().next().unwrap_or_default();
+                let clipped = redactor
+                    .notes(vec![line])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
                 kept.push(clipped);
             } else {
                 kept.push(line);
@@ -401,7 +420,11 @@ fn finalize_notes(notes: Vec<String>, overflow: u64) -> Vec<String> {
         .take(MAX_NOTE_LINES)
         .map(|line| {
             if line.len() > MAX_NOTE_LINE_BYTES {
-                redactor.notes(vec![line]).into_iter().next().unwrap_or_default()
+                redactor
+                    .notes(vec![line])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
             } else {
                 line
             }
@@ -424,11 +447,7 @@ fn open_run_base_bytes(
         .saturating_add(host_data.map_or(0, value_bytes))
 }
 
-fn open_operation_bytes(
-    args: &Value,
-    notes: &[String],
-    notes_overflow: u64,
-) -> usize {
+fn open_operation_bytes(args: &Value, notes: &[String], notes_overflow: u64) -> usize {
     64usize
         .saturating_add(value_bytes(args))
         .saturating_add(
@@ -707,7 +726,10 @@ impl TraceSink {
             return;
         }
         if self.over_backlog_count() {
-            self.inner.stats.notes_dropped.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .notes_dropped
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         let (notes, overflow) = bound_notes_ingress(notes);
@@ -717,7 +739,10 @@ impl TraceSink {
             overflow,
         };
         if !self.fits_operation_budget(event_bytes(&event)) {
-            self.inner.stats.notes_dropped.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .notes_dropped
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.send(event);
@@ -929,7 +954,10 @@ impl TraceSink {
     /// Live trace events skipped because their estimated size exceeded `broadcast_bytes`.
     #[must_use]
     pub fn writer_broadcast_suppressed(&self) -> u64 {
-        self.inner.stats.broadcast_suppressed.load(Ordering::Relaxed)
+        self.inner
+            .stats
+            .broadcast_suppressed
+            .load(Ordering::Relaxed)
     }
 
     /// Whether this writer runs with `NEO_TRACE_BOUNDS=legacy`.
@@ -958,7 +986,10 @@ impl TraceSink {
 
     fn drop_operation_event(&self, run: RunId) {
         self.inner.dropped.count(run);
-        self.inner.stats.events_dropped.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .events_dropped
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Admits an operation event within both byte bounds. When the payload does not fit, sheds
@@ -1012,19 +1043,14 @@ impl TraceSink {
     fn command(&self, command: Command) -> Result<(), TraceError> {
         let bytes = command_bytes(&command);
         self.inner.backlog.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .backlog_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
+        self.inner.backlog_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.inner.tx.send(command).map_err(|_| {
             self.inner.backlog.fetch_sub(1, Ordering::Relaxed);
-            self.inner
-                .backlog_bytes
-                .fetch_sub(bytes, Ordering::Relaxed);
+            self.inner.backlog_bytes.fetch_sub(bytes, Ordering::Relaxed);
             TraceError::Closed
         })
     }
 }
-
 
 /// Starts the writer on `store`. It runs until every [`TraceSink`] clone, and every screenshot
 /// job's answer, is dropped.
@@ -1130,7 +1156,11 @@ impl OpenRun {
     }
 
     fn base_bytes(&self) -> usize {
-        open_run_base_bytes(self.task.as_ref(), self.code.as_deref(), self.host_data.as_ref())
+        open_run_base_bytes(
+            self.task.as_ref(),
+            self.code.as_deref(),
+            self.host_data.as_ref(),
+        )
     }
 
     fn total_bytes(&self) -> usize {
@@ -1271,7 +1301,9 @@ impl Writer {
     }
 
     fn sync_open_stats(&self) {
-        self.stats.open_runs.store(self.runs.len(), Ordering::Relaxed);
+        self.stats
+            .open_runs
+            .store(self.runs.len(), Ordering::Relaxed);
         self.stats
             .open_run_bytes
             .store(self.open_run_bytes, Ordering::Relaxed);
@@ -1454,7 +1486,8 @@ impl Writer {
                 })
             }
             Event::OperationStarted { event, args_cut } => {
-                self.operation_started(tx, event, args_cut, published).await?
+                self.operation_started(tx, event, args_cut, published)
+                    .await?
             }
             Event::OperationNotes {
                 id,
@@ -1470,7 +1503,8 @@ impl Writer {
                         let room = MAX_NOTE_LINES.saturating_sub(open.notes.len());
                         let keep = room.min(notes.len());
                         open.notes.extend(notes.into_iter().take(keep));
-                        let extra = incoming.saturating_sub(u64::try_from(keep).unwrap_or(u64::MAX));
+                        let extra =
+                            incoming.saturating_sub(u64::try_from(keep).unwrap_or(u64::MAX));
                         open.notes_overflow = open
                             .notes_overflow
                             .saturating_add(overflow)
@@ -1705,12 +1739,9 @@ impl Writer {
                 outcome: event.outcome,
                 delivery: event.delivery,
                 sent_at: event.sent_at,
-                args: precise.as_ref().map(|args| {
-                    (
-                        &args.value,
-                        args_cut || args.truncation == Truncation::Cut,
-                    )
-                }),
+                args: precise
+                    .as_ref()
+                    .map(|args| (&args.value, args_cut || args.truncation == Truncation::Cut)),
                 result: result.as_ref().map(|result| {
                     (
                         &result.value,
@@ -1943,8 +1974,7 @@ impl Writer {
             }
         }
         if self.config.max_open_run_bytes > 0 {
-            while self.open_run_bytes.saturating_add(base_bytes) > self.config.max_open_run_bytes
-            {
+            while self.open_run_bytes.saturating_add(base_bytes) > self.config.max_open_run_bytes {
                 if !self
                     .abandon_oldest(tx, Some(new_id), AbandonReason::Capacity, published)
                     .await?
@@ -2003,7 +2033,10 @@ impl Writer {
             owner: ErrorOwner::Neo,
             code: "run_abandoned".to_string(),
             diagnostic_code: None,
-            message: format!("trace writer abandoned an unfinished run ({})", reason.as_str()),
+            message: format!(
+                "trace writer abandoned an unfinished run ({})",
+                reason.as_str()
+            ),
             host_code: None,
             retryable: false,
             operation_id: None,
@@ -2033,10 +2066,14 @@ impl Writer {
         }
         match reason {
             AbandonReason::Ttl => {
-                self.stats.runs_ttl_abandoned.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .runs_ttl_abandoned
+                    .fetch_add(1, Ordering::Relaxed);
             }
             AbandonReason::Capacity => {
-                self.stats.runs_cap_abandoned.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .runs_cap_abandoned
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
         let task = open.map(|run| run.task);
@@ -2159,7 +2196,9 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use super::{TraceRecordEvent, TraceSink, WriterConfig, parse_bytes, parse_count, spawn_writer};
+    use super::{
+        TraceRecordEvent, TraceSink, WriterConfig, parse_bytes, parse_count, spawn_writer,
+    };
     use crate::{
         Delivery, Effect, EpochMillis, OperationEnded, OperationId, OperationKind,
         OperationStarted, Outcome, RecordPolicy, RedactionLimits, Redactor, RetentionPolicy,
@@ -2673,12 +2712,22 @@ mod tests {
             "c".repeat(100_000),
             Some(serde_json::json!({"blob": "h".repeat(5_000)})),
         ));
-        sink.op_started(op_start(first, "locator.click", serde_json::json!({"text": "a".repeat(300_000)})));
+        sink.op_started(op_start(
+            first,
+            "locator.click",
+            serde_json::json!({"text": "a".repeat(300_000)}),
+        ));
         let notes: Vec<String> = (0..70).map(|_| "n".repeat(1_500)).collect();
         sink.op_notes(first, notes);
-        sink.op_ended(op_end(first, Some(serde_json::json!({"out": "r".repeat(300_000)}))));
+        sink.op_ended(op_end(
+            first,
+            Some(serde_json::json!({"out": "r".repeat(300_000)})),
+        ));
         sink.op_started(op_start(second, "page.title", serde_json::Value::Null));
-        sink.op_ended(op_end(second, Some(serde_json::json!("small-ish ".repeat(1_000)))));
+        sink.op_ended(op_end(
+            second,
+            Some(serde_json::json!("small-ish ".repeat(1_000))),
+        ));
         sink.run_ended(RunEnded {
             id: run,
             status: RunStatus::Ok,
@@ -2693,7 +2742,10 @@ mod tests {
         let code = detail.code.as_deref().ok_or("code missing")?;
         assert!(code.len() <= 64 * 1024, "code kept {} bytes", code.len());
         assert!(detail.code_truncated, "the clipped code stays marked");
-        assert!(detail.host_data.is_some(), "host data is bounded, not discarded");
+        assert!(
+            detail.host_data.is_some(),
+            "host data is bounded, not discarded"
+        );
         assert!(
             detail
                 .host_data
@@ -2706,7 +2758,10 @@ mod tests {
         assert!(detail.result.is_some());
         assert!(detail.result_truncated);
 
-        let row = store.operation(first).await?.ok_or("first operation missing")?;
+        let row = store
+            .operation(first)
+            .await?
+            .ok_or("first operation missing")?;
         assert!(row.args.is_some());
         assert!(row.args_truncated, "the pre-clipped arguments stay marked");
         assert!(row.result.is_some());
@@ -2718,7 +2773,10 @@ mod tests {
         );
         assert_eq!(row.notes.last().map(String::as_str), Some("…[+6 lines]"));
 
-        let row = store.operation(second).await?.ok_or("second operation missing")?;
+        let row = store
+            .operation(second)
+            .await?
+            .ok_or("second operation missing")?;
         assert!(row.result.is_some());
         assert!(
             row.result_truncated,
@@ -2786,16 +2844,31 @@ mod tests {
         assert_eq!(sink.writer_values_dropped(), 1, "the arguments were shed");
         assert_eq!(sink.writer_events_dropped(), 1, "the oversized end dropped");
         let detail = store.run(run).await?.ok_or("run missing")?;
-        assert_eq!(detail.summary.status, RunStatus::Ok, "the run still settled");
-        assert_eq!(detail.summary.trace_gaps, 1, "the lost operation event is a gap");
-        let row = detail.operations.iter().find(|row| row.id == first).ok_or("first row missing")?;
+        assert_eq!(
+            detail.summary.status,
+            RunStatus::Ok,
+            "the run still settled"
+        );
+        assert_eq!(
+            detail.summary.trace_gaps, 1,
+            "the lost operation event is a gap"
+        );
+        let row = detail
+            .operations
+            .iter()
+            .find(|row| row.id == first)
+            .ok_or("first row missing")?;
         assert!(
             row.args.is_none() || row.args.as_ref().is_some_and(serde_json::Value::is_null),
             "the stored payload is the shed one: {:?}",
             row.args
         );
         assert!(!row.args_truncated);
-        let row = detail.operations.iter().find(|row| row.id == second).ok_or("second row missing")?;
+        let row = detail
+            .operations
+            .iter()
+            .find(|row| row.id == second)
+            .ok_or("second row missing")?;
         assert_eq!(
             row.outcome,
             Some(Outcome::Cancelled),
@@ -2822,7 +2895,11 @@ mod tests {
         let dropped = OperationId::new(run, 1);
         let shed = OperationId::new(run, 2);
         sink.run_started(started(run, String::new(), None));
-        sink.op_started(op_start(dropped, &"n".repeat(1_000), serde_json::Value::Null));
+        sink.op_started(op_start(
+            dropped,
+            &"n".repeat(1_000),
+            serde_json::Value::Null,
+        ));
         sink.op_started(op_start(
             shed,
             "locator.click",
@@ -2843,7 +2920,11 @@ mod tests {
         let detail = store.run(run).await?.ok_or("run missing")?;
         assert_eq!(detail.summary.trace_gaps, 1);
         assert!(detail.operations.iter().all(|row| row.id != dropped));
-        let row = detail.operations.iter().find(|row| row.id == shed).ok_or("shed row missing")?;
+        let row = detail
+            .operations
+            .iter()
+            .find(|row| row.id == shed)
+            .ok_or("shed row missing")?;
         assert!(!row.args_truncated);
         assert!(row.args.is_none() || row.args.as_ref().is_some_and(serde_json::Value::is_null));
         Ok(())
@@ -2877,8 +2958,24 @@ mod tests {
         let error = first.summary.error.ok_or("abandoned run has no error")?;
         assert_eq!(error.code, "run_abandoned");
         assert!(error.message.contains("open_run_cap"), "{}", error.message);
-        assert_eq!(store.run(runs[1]).await?.ok_or("second run missing")?.summary.status, RunStatus::Running);
-        assert_eq!(store.run(runs[2]).await?.ok_or("third run missing")?.summary.status, RunStatus::Running);
+        assert_eq!(
+            store
+                .run(runs[1])
+                .await?
+                .ok_or("second run missing")?
+                .summary
+                .status,
+            RunStatus::Running
+        );
+        assert_eq!(
+            store
+                .run(runs[2])
+                .await?
+                .ok_or("third run missing")?
+                .summary
+                .status,
+            RunStatus::Running
+        );
 
         let (_dir, store, sink) = writer_with(
             WriterConfig {
@@ -2898,7 +2995,10 @@ mod tests {
         assert_eq!(sink.writer_runs_cap_abandoned(), 1);
         let first = store.run(first).await?.ok_or("byte-capped run missing")?;
         assert_eq!(first.summary.status, RunStatus::Timeout);
-        assert_eq!(first.summary.error.ok_or("error missing")?.code, "run_abandoned");
+        assert_eq!(
+            first.summary.error.ok_or("error missing")?.code,
+            "run_abandoned"
+        );
         let op = OperationId::new(second, 1);
         sink.op_started(op_start(
             op,
@@ -2907,7 +3007,11 @@ mod tests {
         ));
         sink.op_ended(op_end(op, None));
         sink.flush().await?;
-        assert_eq!(sink.writer_values_dropped(), 1, "the lone run shed its arguments");
+        assert_eq!(
+            sink.writer_values_dropped(),
+            1,
+            "the lone run shed its arguments"
+        );
         assert!(sink.writer_open_run_bytes() <= 4_000);
         let row = store.operation(op).await?.ok_or("operation missing")?;
         assert!(!row.args_truncated);
@@ -2918,8 +3022,8 @@ mod tests {
     /// An unfinished run past the TTL is finalized by the writer's sweep, and its terminal event
     /// is published so readers of the live log hear how it ended.
     #[tokio::test]
-    async fn idle_open_run_is_finalized_by_the_ttl_sweep()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn idle_open_run_is_finalized_by_the_ttl_sweep() -> Result<(), Box<dyn std::error::Error>>
+    {
         let (_dir, store, sink) = writer_with(
             WriterConfig {
                 unfinished_run_ttl: Duration::from_millis(40),
@@ -2940,18 +3044,27 @@ mod tests {
             {
                 break detail;
             }
-            assert!(tokio::time::Instant::now() < deadline, "the TTL sweep never ran");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the TTL sweep never ran"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(detail.summary.status, RunStatus::Timeout);
         let error = detail.summary.error.ok_or("no abandon error")?;
         assert_eq!(error.code, "run_abandoned");
-        assert!(error.message.contains("unfinished_run_ttl"), "{}", error.message);
+        assert!(
+            error.message.contains("unfinished_run_ttl"),
+            "{}",
+            error.message
+        );
         assert_eq!(sink.writer_runs_ttl_abandoned(), 1);
         assert_eq!(sink.writer_open_runs(), 0);
         let mut announced = false;
         while let Ok(change) = events.try_recv() {
-            if let TraceRecordEvent::RunEnded { run: ended, status, .. } = change
+            if let TraceRecordEvent::RunEnded {
+                run: ended, status, ..
+            } = change
                 && ended == run
                 && status == RunStatus::Timeout
             {
@@ -3015,8 +3128,8 @@ mod tests {
 
     /// Capacity 0 restores the legacy unbounded queue: every job is held and none is refused.
     #[tokio::test]
-    async fn unbounded_screenshot_queue_keeps_every_job()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn unbounded_screenshot_queue_keeps_every_job() -> Result<(), Box<dyn std::error::Error>>
+    {
         let (queue, mut jobs) = crate::screenshot_queue::screenshot_queue_with_capacity(0);
         let (_dir, _store, sink) = writer_with(WriterConfig::default(), Some(queue)).await?;
         assert_eq!(sink.writer_screenshot_queue_capacity(), 0);
@@ -3054,8 +3167,8 @@ mod tests {
     /// Live broadcast records over the byte cap are skipped and counted; subscribers never see
     /// an unbounded payload through the ring.
     #[tokio::test]
-    async fn broadcast_byte_cap_suppresses_heavy_records()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn broadcast_byte_cap_suppresses_heavy_records() -> Result<(), Box<dyn std::error::Error>>
+    {
         let (_dir, _store, sink) = writer_with(
             WriterConfig {
                 broadcast_bytes: 1,

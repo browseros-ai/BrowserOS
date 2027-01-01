@@ -128,8 +128,7 @@ pub(crate) fn screenshot_queue_with_capacity(capacity: usize) -> (ShotQueue, Sho
 }
 
 fn bounds_legacy() -> bool {
-    std::env::var("NEO_TRACE_BOUNDS")
-        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("legacy"))
+    std::env::var("NEO_TRACE_BOUNDS").is_ok_and(|value| value.trim().eq_ignore_ascii_case("legacy"))
 }
 
 fn configured_capacity() -> usize {

@@ -17,10 +17,10 @@ pub use discovery::discover_websocket_url;
 pub use error::CdpError;
 pub use events::{CdpEvent, EventStream};
 pub use generated::*;
-pub use raw_reply::RawReply;
 pub use limits::CdpLimits;
+pub use raw_reply::RawReply;
 pub use targeted::{
-    TargetedDropReasons, TargetedEvents, TargetedRecvError, TargetedReceiver, TargetedStats,
+    TargetedDropReasons, TargetedEvents, TargetedReceiver, TargetedRecvError, TargetedStats,
     TargetedTryRecvError,
 };
 

@@ -714,9 +714,7 @@ pub(crate) fn forget_session_cache(session: &SessionId) {
 #[doc(hidden)]
 #[must_use]
 pub fn cache_entry_counts() -> (usize, usize) {
-    let worlds = isolated_worlds()
-        .lock()
-        .map_or(0, |worlds| worlds.len());
+    let worlds = isolated_worlds().lock().map_or(0, |worlds| worlds.len());
     let frames = top_frames().lock().map_or(0, |frames| frames.len());
     (worlds, frames)
 }

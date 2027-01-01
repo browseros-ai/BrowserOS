@@ -172,11 +172,12 @@ impl Drop for TargetedReceiver {
 /// envelope allowance.
 #[must_use]
 pub(crate) fn event_bytes(event: &CdpEvent) -> usize {
-    let mut size = event
-        .method
-        .len()
-        .saturating_add(64)
-        .saturating_add(event.session_id.as_ref().map_or(0, |id| id.as_str().len() + 16));
+    let mut size = event.method.len().saturating_add(64).saturating_add(
+        event
+            .session_id
+            .as_ref()
+            .map_or(0, |id| id.as_str().len() + 16),
+    );
     size = size.saturating_add(value_bytes(&event.params));
     size
 }
@@ -187,14 +188,19 @@ fn value_bytes(value: &serde_json::Value) -> usize {
         serde_json::Value::Bool(_) => 5,
         serde_json::Value::Number(_) => 8,
         serde_json::Value::String(text) => text.len().saturating_add(2),
-        serde_json::Value::Array(items) => items.iter().fold(2_usize.saturating_add(items.len()), |acc, item| {
-            acc.saturating_add(value_bytes(item))
-        }),
-        serde_json::Value::Object(map) => map.iter().fold(2_usize.saturating_add(map.len()), |acc, (key, value)| {
-            acc.saturating_add(key.len())
-                .saturating_add(3)
-                .saturating_add(value_bytes(value))
-        }),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .fold(2_usize.saturating_add(items.len()), |acc, item| {
+                acc.saturating_add(value_bytes(item))
+            }),
+        serde_json::Value::Object(map) => {
+            map.iter()
+                .fold(2_usize.saturating_add(map.len()), |acc, (key, value)| {
+                    acc.saturating_add(key.len())
+                        .saturating_add(3)
+                        .saturating_add(value_bytes(value))
+                })
+        }
     }
 }
 
@@ -335,7 +341,9 @@ impl BoundedQueue {
         state.events.push_back((event, bytes));
         state.bytes = state.bytes.saturating_add(bytes);
         self.accounting.queued_events.fetch_add(1, Ordering::AcqRel);
-        self.accounting.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.accounting
+            .queued_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
         self.wake.notify_one();
         Ok(())
     }
@@ -344,7 +352,9 @@ impl BoundedQueue {
         let (event, bytes) = state.events.pop_front()?;
         state.bytes = state.bytes.saturating_sub(bytes);
         self.accounting.queued_events.fetch_sub(1, Ordering::AcqRel);
-        self.accounting.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.accounting
+            .queued_bytes
+            .fetch_sub(bytes, Ordering::AcqRel);
         Some(event)
     }
 
@@ -549,7 +559,9 @@ impl TargetedEvents {
         let before = routes.delivered.get(method).copied().unwrap_or(0);
         let senders = routes.subscribers.entry(method.to_owned()).or_default();
         senders.retain(|sender| !sender.is_gone());
-        senders.push(Subscriber::Bounded(BoundedSender { queue: Arc::clone(&queue) }));
+        senders.push(Subscriber::Bounded(BoundedSender {
+            queue: Arc::clone(&queue),
+        }));
         (TargetedReceiver::bounded(queue), before)
     }
 

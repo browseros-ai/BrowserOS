@@ -47,10 +47,7 @@ const DEFAULT_BASELINE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 fn configured_baseline_budget() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
     *VALUE.get_or_init(|| {
-        parse_env_bytes(
-            "NEO_SNAPSHOT_BASELINE_BYTES",
-            DEFAULT_BASELINE_BUDGET_BYTES,
-        )
+        parse_env_bytes("NEO_SNAPSHOT_BASELINE_BYTES", DEFAULT_BASELINE_BUDGET_BYTES)
     })
 }
 

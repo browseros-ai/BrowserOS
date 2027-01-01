@@ -103,11 +103,7 @@ struct FrameSlotState {
 
 impl FrameSlot {
     fn new(stats: Arc<FrameStats>) -> Arc<Self> {
-        Self::with_limits(
-            stats,
-            configured_queue_capacity(),
-            configured_queue_bytes(),
-        )
+        Self::with_limits(stats, configured_queue_capacity(), configured_queue_bytes())
     }
 
     fn with_limits(stats: Arc<FrameStats>, capacity: usize, max_bytes: usize) -> Arc<Self> {
@@ -452,7 +448,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
 
 #[cfg(test)]
 mod tests {

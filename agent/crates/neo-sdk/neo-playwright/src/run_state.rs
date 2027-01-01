@@ -4,7 +4,7 @@ mod navigation_publications;
 mod opened_tabs;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, PoisonError, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use browseros_core::{TabId, TargetId};
 use navigation_publications::NavigationPublications;

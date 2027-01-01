@@ -992,8 +992,9 @@ impl Watcher {
         // Counters and subscriptions are captured together: progress excludes messages
         // that arrived before this watcher subscribed, including the binding stream.
         let (mut events, before) = self.browser.cdp_events_counted();
-        let (mut bindings, calls_before) =
-            self.browser.cdp_events_targeted_bounded_counted(BINDING_CALLED);
+        let (mut bindings, calls_before) = self
+            .browser
+            .cdp_events_targeted_bounded_counted(BINDING_CALLED);
         let (seeded, mut trees) = mpsc::unbounded_channel();
         self.seeded = Some(seeded);
         let (observer_tx, mut observers) = mpsc::unbounded_channel();

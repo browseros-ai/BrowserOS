@@ -171,9 +171,7 @@ fn record_bytes(record: &EventRecord) -> usize {
             let args: usize = message
                 .args
                 .iter()
-                .map(|arg| {
-                    arg.preview.len() + arg.value.as_ref().map_or(0, value_len)
-                })
+                .map(|arg| arg.preview.len() + arg.value.as_ref().map_or(0, value_len))
                 .sum();
             worker
                 + message.target.0.len()
@@ -183,10 +181,7 @@ fn record_bytes(record: &EventRecord) -> usize {
                 + args
         }
         PageEvent::PageError(error) => {
-            error.target.0.len()
-                + error.name.len()
-                + error.message.len()
-                + error.stack.len()
+            error.target.0.len() + error.name.len() + error.message.len() + error.stack.len()
         }
         PageEvent::Download(download) => {
             download.page.as_ref().map_or(0, |target| target.0.len())
@@ -693,8 +688,9 @@ impl EventLog {
                 self.cut += 1;
                 continue;
             }
-            let bytes_pressure_only =
-                self.total <= LOG_TOTAL && self.max_total_bytes > 0 && self.total_bytes > self.max_total_bytes;
+            let bytes_pressure_only = self.total <= LOG_TOTAL
+                && self.max_total_bytes > 0
+                && self.total_bytes > self.max_total_bytes;
             let fullest = if bytes_pressure_only {
                 iter::once(&mut self.no_tab)
                     .chain(self.open.values_mut())
@@ -2036,7 +2032,10 @@ mod tests {
         assert_eq!(held.lost, 1);
         let after = hub.read_tab_after(&target("AA"), small);
         assert!(after.records.is_empty());
-        assert_eq!(after.lost, 1, "a reader past the small record learns of the gap");
+        assert_eq!(
+            after.lost, 1,
+            "a reader past the small record learns of the gap"
+        );
         assert_eq!(hub.read_after(0).lost, 1);
         assert_eq!(hub.byte_limits(), (0, unit * 4));
     }

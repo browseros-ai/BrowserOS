@@ -565,20 +565,16 @@ impl Sessions {
             && self.sessions.read().await.len() >= self.caps.max_live_sessions
         {
             self.rejected_mints.fetch_add(1, Ordering::Relaxed);
-            return Err(
-                self.capacity_error("live sessions", self.caps.max_live_sessions)
-            );
+            return Err(self.capacity_error("live sessions", self.caps.max_live_sessions));
         }
         let identity = {
             let mut reserved_keys = self.reserved_keys.lock().await;
-            if self.caps.max_reserved_keys > 0
-                && reserved_keys.len() >= self.caps.max_reserved_keys
+            if self.caps.max_reserved_keys > 0 && reserved_keys.len() >= self.caps.max_reserved_keys
             {
                 self.rejected_mints.fetch_add(1, Ordering::Relaxed);
-                return Err(self.capacity_error(
-                    "reserved conversation keys",
-                    self.caps.max_reserved_keys,
-                ));
+                return Err(
+                    self.capacity_error("reserved conversation keys", self.caps.max_reserved_keys)
+                );
             }
             let generated_label = generate_fun_name(rand::random::<f64>, |label| {
                 !reserved_keys.contains(&ConvoId::new(format!("{}-{label}", agent.slug())))
@@ -628,9 +624,7 @@ impl Sessions {
         }
         let over_cap = {
             let mut sessions = self.sessions.write().await;
-            if self.caps.max_live_sessions > 0
-                && sessions.len() >= self.caps.max_live_sessions
-            {
+            if self.caps.max_live_sessions > 0 && sessions.len() >= self.caps.max_live_sessions {
                 true
             } else {
                 sessions.insert(id, session.clone());
@@ -640,9 +634,7 @@ impl Sessions {
         if over_cap {
             self.reserved_keys.lock().await.remove(session.convo_id());
             self.rejected_mints.fetch_add(1, Ordering::Relaxed);
-            return Err(
-                self.capacity_error("live sessions", self.caps.max_live_sessions)
-            );
+            return Err(self.capacity_error("live sessions", self.caps.max_live_sessions));
         }
         self.analytics.capture(
             events::AGENT_SESSION_STARTED,
@@ -3119,11 +3111,7 @@ mod tests {
     #[tokio::test]
     async fn session_caps_reject_over_cap_mints() -> anyhow::Result<()> {
         let dir = tempdir()?;
-        let registry = registry_with_caps(
-            &dir,
-            SessionCaps::new(1, 0, 0, 0, 0, 0),
-        )
-        .await?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(1, 0, 0, 0, 0, 0)).await?;
         let agent = ClientIdentity::Ephemeral {
             slug: "a1".to_string(),
             label: "A1".to_string(),
@@ -3149,11 +3137,7 @@ mod tests {
     #[tokio::test]
     async fn session_reserved_key_cap_is_enforced_at_mint() -> anyhow::Result<()> {
         let dir = tempdir()?;
-        let registry = registry_with_caps(
-            &dir,
-            SessionCaps::new(4, 4, 4, 1, 0, 0),
-        )
-        .await?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(4, 4, 4, 1, 0, 0)).await?;
         let agent = ClientIdentity::Ephemeral {
             slug: "a1".to_string(),
             label: "A1".to_string(),
@@ -3177,11 +3161,7 @@ mod tests {
     #[tokio::test]
     async fn retired_tombstones_are_capped_evicting_oldest() -> anyhow::Result<()> {
         let dir = tempdir()?;
-        let registry = registry_with_caps(
-            &dir,
-            SessionCaps::new(0, 2, 0, 0, 0, 0),
-        )
-        .await?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 2, 0, 0, 0, 0)).await?;
         for id in ["r1", "r2", "r3"] {
             let session = test_session(id);
             registry.retire(&session, RetirementCause::Closed).await;
@@ -3200,11 +3180,7 @@ mod tests {
     #[tokio::test]
     async fn retained_groups_are_capped_by_closing_the_oldest() -> anyhow::Result<()> {
         let dir = tempdir()?;
-        let registry = registry_with_caps(
-            &dir,
-            SessionCaps::new(0, 8, 1, 0, 0, 0),
-        )
-        .await?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 8, 1, 0, 0, 0)).await?;
         let first = test_session("retain-1");
         let first_id = first.id().clone();
         registry.insert_for_testing(first).await;
@@ -3225,11 +3201,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_transition_guard_releases_and_caps() -> anyhow::Result<()> {
         let dir = tempdir()?;
-        let registry = registry_with_caps(
-            &dir,
-            SessionCaps::new(0, 0, 0, 0, 0, 1),
-        )
-        .await?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 0, 0, 0, 0, 1)).await?;
         let first = SessionId::new("transition-1");
         let second = SessionId::new("transition-2");
         let guard = registry.cancellation_transition(&first).unwrap();
@@ -3248,11 +3220,7 @@ mod tests {
     #[tokio::test]
     async fn ending_guards_clean_up_and_respect_the_cap() -> anyhow::Result<()> {
         let dir = tempdir()?;
-        let registry = registry_with_caps(
-            &dir,
-            SessionCaps::new(0, 0, 0, 0, 1, 0),
-        )
-        .await?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 0, 0, 0, 1, 0)).await?;
         let first = registry.begin_ending(ConvoId::new("convo-1"));
         assert_eq!(registry.ending_count(), 1);
         let second = registry.begin_ending(ConvoId::new("convo-2"));

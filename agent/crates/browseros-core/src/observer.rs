@@ -103,11 +103,7 @@ fn observation_state_bytes(
         .map(|span| {
             std::mem::size_of::<FrameSpan>()
                 + span.frame_id.as_ref().map_or(0, |frame| frame.0.len())
-                + span
-                    .owner
-                    .parent
-                    .as_ref()
-                    .map_or(0, |frame| frame.0.len())
+                + span.owner.parent.as_ref().map_or(0, |frame| frame.0.len())
         })
         .sum();
     let error_bytes: usize = coverage
@@ -123,11 +119,7 @@ fn observation_state_bytes(
                     .map_or(0, |frame| frame.0.len())
         })
         .sum();
-    std::mem::size_of::<SnapshotObservation>()
-        + text.len()
-        + url.len()
-        + frame_bytes
-        + error_bytes
+    std::mem::size_of::<SnapshotObservation>() + text.len() + url.len() + frame_bytes + error_bytes
 }
 
 fn observation_bytes(observation: &SnapshotObservation) -> usize {
@@ -803,12 +795,8 @@ impl Observer {
         state.baseline_arrangement = None;
         drop(old_baseline);
 
-        let observation_bytes = observation_state_bytes(
-            &result.text,
-            &result.url,
-            &result.coverage,
-            &result.frames,
-        );
+        let observation_bytes =
+            observation_state_bytes(&result.text, &result.url, &result.coverage, &result.frames);
         let refs_bytes = refs_state_bytes(&result.refs);
         let scope_bytes = scope_state_bytes(result.scope.as_ref());
         let cap = self.max_state_bytes;
@@ -817,9 +805,7 @@ impl Observer {
                 .saturating_add(refs_bytes)
                 .saturating_add(scope_bytes)
                 <= cap;
-        let keep_refs = keep_baseline
-            || cap == 0
-            || refs_bytes.saturating_add(scope_bytes) <= cap;
+        let keep_refs = keep_baseline || cap == 0 || refs_bytes.saturating_add(scope_bytes) <= cap;
 
         let mut retained = 0usize;
         if keep_baseline {
@@ -837,8 +823,7 @@ impl Observer {
             state.refs = RefMap::new();
             state.ref_scope = None;
         }
-        self.retained_state_bytes
-            .store(retained, Ordering::Relaxed);
+        self.retained_state_bytes.store(retained, Ordering::Relaxed);
         if !keep_baseline || !keep_refs {
             self.state_resets.fetch_add(1, Ordering::Relaxed);
         }

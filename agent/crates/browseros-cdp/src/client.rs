@@ -645,18 +645,9 @@ impl CdpClient {
             max_reply_message_bytes: self.inner.opts.limits.max_reply_message_bytes,
             frames_rejected_total: self.inner.frames_rejected.load(Ordering::Relaxed),
             messages_received_total: self.inner.messages_received.load(Ordering::Relaxed),
-            replies_received_bytes_total: self
-                .inner
-                .replies_received_bytes
-                .load(Ordering::Relaxed),
-            replies_received_max_bytes: self
-                .inner
-                .replies_received_max
-                .load(Ordering::Relaxed),
-            events_received_bytes_total: self
-                .inner
-                .events_received_bytes
-                .load(Ordering::Relaxed),
+            replies_received_bytes_total: self.inner.replies_received_bytes.load(Ordering::Relaxed),
+            replies_received_max_bytes: self.inner.replies_received_max.load(Ordering::Relaxed),
+            events_received_bytes_total: self.inner.events_received_bytes.load(Ordering::Relaxed),
             events_received_max_bytes: self.inner.events_received_max.load(Ordering::Relaxed),
             targeted: self.inner.targeted.stats(),
         }
@@ -1162,9 +1153,7 @@ async fn reject_oversized_reply(inner: &Arc<Inner>, id: u64, bytes: usize, limit
         }
         None => warn!(
             id,
-            bytes,
-            limit,
-            "dropped oversized CDP reply with no pending request"
+            bytes, limit, "dropped oversized CDP reply with no pending request"
         ),
     }
 }

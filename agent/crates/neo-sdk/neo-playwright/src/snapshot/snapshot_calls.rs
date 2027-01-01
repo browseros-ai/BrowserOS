@@ -270,9 +270,6 @@ mod tests {
         assert_eq!(calls.pruned_total(), 1);
         assert_eq!(calls.passed(old, Instant::now()), None);
         assert_eq!(calls.passed(fresh, Instant::now()), Some(TIMEOUT));
-        assert_eq!(
-            calls.passed(newer, Instant::now() + TIMEOUT),
-            Some(TIMEOUT)
-        );
+        assert_eq!(calls.passed(newer, Instant::now() + TIMEOUT), Some(TIMEOUT));
     }
 }

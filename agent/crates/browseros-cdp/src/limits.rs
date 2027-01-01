@@ -161,7 +161,11 @@ fn env_usize(name: &str) -> Option<usize> {
     match trimmed.parse::<usize>() {
         Ok(value) => Some(value),
         Err(_) => {
-            warn!(variable = name, value = trimmed, "ignoring invalid CDP limit");
+            warn!(
+                variable = name,
+                value = trimmed,
+                "ignoring invalid CDP limit"
+            );
             None
         }
     }
@@ -176,10 +180,7 @@ mod tests {
         let limits = CdpLimits::default();
         assert_eq!(limits.max_control_frame_bytes, 16 * 1024 * 1024);
         assert_eq!(limits.max_reply_message_bytes, 64 * 1024 * 1024);
-        assert_eq!(
-            limits.websocket_message_limit(),
-            Some(64 * 1024 * 1024)
-        );
+        assert_eq!(limits.websocket_message_limit(), Some(64 * 1024 * 1024));
         assert!(limits.broadcast_bytes >= limits.max_broadcast_event_bytes);
         assert_eq!(limits.max_pending, 1024);
         assert!(limits.targeted_bounded);
