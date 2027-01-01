@@ -1,10 +1,14 @@
 //! One agent script, start to finish, in a QuickJS runtime of its own.
 
+use std::ffi::{CString, c_void};
 use std::future::Future;
 use std::iter;
 use std::pin::Pin;
+use std::slice;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -12,9 +16,10 @@ use futures_util::future::BoxFuture;
 use neo_trace::OperationId;
 use rquickjs::context::EvalOptions;
 use rquickjs::function::{Async, Func};
+use rquickjs::qjs;
 use rquickjs::runtime::InterruptHandler;
 use rquickjs::{
-    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Function, Object, Promise,
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, FromJs, Function, Object, Promise,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,21 +38,27 @@ use crate::dispatch::{
 };
 
 /// The bootstrap: `NeoError`, the codec, envelopes, call sites, console, timers, `__neo.run`.
+static BOOTSTRAP_CACHE: BytecodeCache = BytecodeCache::new();
 const BOOTSTRAP: JsFile = JsFile {
     name: "bootstrap.js",
     source: include_str!("js/bootstrap.js"),
+    cache: &BOOTSTRAP_CACHE,
 };
 /// Evaluated after the bootstrap, in order. Each adds parameters of the agent's function through
 /// `__neo.provide`: neo-playwright's prelude `page`, `context`, `browser` and `expect`,
 /// and the neo prelude `neo`.
+static PLAYWRIGHT_CACHE: BytecodeCache = BytecodeCache::new();
+static NEO_PRELUDE_CACHE: BytecodeCache = BytecodeCache::new();
 const PRELUDES: &[JsFile] = &[
     JsFile {
         name: "playwright_prelude.js",
         source: PLAYWRIGHT_PRELUDE,
+        cache: &PLAYWRIGHT_CACHE,
     },
     JsFile {
         name: "neo_prelude.js",
         source: include_str!("js/neo_prelude.js"),
+        cache: &NEO_PRELUDE_CACHE,
     },
 ];
 /// The file name the agent's function compiles under. The bootstrap's call sites and the run's
@@ -124,11 +135,254 @@ pub(crate) enum ScriptOutcome {
     Stopped,
 }
 
-/// A JavaScript file the runtime evaluates, with the name its stack frames carry. A plain data
-/// bag.
+/// A JavaScript file the runtime evaluates, with the name its stack frames carry and the
+/// process-wide cache that holds its compiled bytecode after the first realm compiles it.
 struct JsFile {
     name: &'static str,
     source: &'static str,
+    cache: &'static BytecodeCache,
+}
+
+impl JsFile {
+    /// Evaluates this file in `ctx`; the first evaluation compiles the source, later realms read
+    /// the bytecode it serialized instead of parsing the file again.
+    fn eval(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        self.cache.eval(ctx, self.name, self.source)
+    }
+}
+
+/// Compiled bytecode for one static script, shared by every realm in the process. QuickJS
+/// bytecode is tied to the engine build the process links, never to a realm or a run; the cache
+/// only holds bytes, and each realm still compiles its own agent function and runs in isolation.
+pub(super) struct BytecodeCache {
+    state: Mutex<CacheState>,
+    #[cfg(test)]
+    compiles: AtomicUsize,
+    #[cfg(test)]
+    hits: AtomicUsize,
+}
+
+/// One cache entry: not compiled yet, source cannot be used as bytecode (compile failed or
+/// serialization did), or compiled bytes ready for every realm to read.
+#[derive(Clone)]
+enum CacheState {
+    Empty,
+    NoBytecode,
+    Ready(Arc<[u8]>),
+}
+
+/// What the first realm's compile-and-run produced. Bytecode is then cached for later realms.
+enum FirstEval<T> {
+    Ran(Option<Arc<[u8]>>, rquickjs::Result<T>),
+    /// The source did not compile; the pending exception was consumed so the caller can
+    /// evaluate it from source and report the same error it always did.
+    NotCompiled,
+}
+
+impl BytecodeCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            state: Mutex::new(CacheState::Empty),
+            #[cfg(test)]
+            compiles: AtomicUsize::new(0),
+            #[cfg(test)]
+            hits: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn counters(&self) -> (usize, usize) {
+        (
+            self.compiles.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Evaluates `source` named `name` in `ctx` as a strict global script and converts its
+    /// result to `T`. The first realm parses and compiles it, writes QuickJS bytecode to the
+    /// cache, and runs that function; every later realm reads the bytecode and evaluates it
+    /// without touching the parser. A cache failure or unreadable bytecode falls back to the
+    /// source so behavior and reported errors stay identical.
+    pub(super) fn eval<'js, T: FromJs<'js>>(
+        &self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        source: &str,
+    ) -> rquickjs::Result<T> {
+        let mut state = lock(&self.state);
+        match state.clone() {
+            CacheState::Ready(bytecode) => {
+                drop(state);
+                match run_bytecode(ctx, &bytecode) {
+                    Some(result) => {
+                        #[cfg(test)]
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        result
+                    }
+                    None => run_source(ctx, name, source),
+                }
+            }
+            CacheState::NoBytecode => {
+                drop(state);
+                run_source(ctx, name, source)
+            }
+            CacheState::Empty => {
+                #[cfg(test)]
+                self.compiles.fetch_add(1, Ordering::Relaxed);
+                // The lock stays held across the first compile and run so concurrent realm
+                // builders wait for its bytecode instead of parsing the same prelude again.
+                match compile_serialize_run(ctx, name, source) {
+                    FirstEval::Ran(bytecode, result) => {
+                        *state = bytecode.map_or(CacheState::NoBytecode, CacheState::Ready);
+                        drop(state);
+                        result
+                    }
+                    FirstEval::NotCompiled => {
+                        *state = CacheState::NoBytecode;
+                        drop(state);
+                        run_source(ctx, name, source)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Evaluates a script from source with the same options the preludes always used.
+fn run_source<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: &str,
+) -> rquickjs::Result<T> {
+    ctx.eval_with_options::<T, _>(source, options(name))
+}
+
+/// Runs bytecode previously written by [`compile_serialize_run`] in `ctx`. Returns `None` when
+/// the bytes cannot be read as this engine's bytecode, with the read exception cleared.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS exposes bytecode loading only through its C API"
+)]
+fn run_bytecode<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    bytecode: &[u8],
+) -> Option<rquickjs::Result<T>> {
+    let raw = ctx.as_raw().as_ptr();
+    let Ok(len) = qjs::size_t::try_from(bytecode.len()) else {
+        return None;
+    };
+    let flags = qjs::JS_READ_OBJ_BYTECODE.cast_signed();
+    // SAFETY: `raw` is the live context this `ctx` belongs to; `JS_UpdateStackTop` only records
+    // the current C stack base on its runtime; `bytecode` stays valid for the call.
+    unsafe {
+        qjs::JS_UpdateStackTop(qjs::JS_GetRuntime(raw));
+    }
+    // SAFETY: `raw` is live and `bytecode` is a valid borrowed buffer of `len` bytes.
+    let function = unsafe { qjs::JS_ReadObject(raw, bytecode.as_ptr(), len, flags) };
+    // SAFETY: `JS_IsException` reads the tag of the value `JS_ReadObject` returned.
+    if unsafe { qjs::JS_IsException(function) } {
+        // Clear the read exception; the caller falls back to the source.
+        drop(ctx.catch());
+        return None;
+    }
+    Some(run_compiled(ctx, function))
+}
+
+/// Runs an owned compiled script function in `ctx` and converts its result to `T`. QuickJS's
+/// `JS_EvalFunction` takes ownership of the function in every path; a non-exception result
+/// becomes an owned rquickjs value, while an exception stays pending for `ctx.catch()` in the
+/// caller.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS runs compiled bytecode only through its C API"
+)]
+fn run_compiled<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    function: qjs::JSValue,
+) -> rquickjs::Result<T> {
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is live; `function` is the owned compiled script value.
+    let result = unsafe { qjs::JS_EvalFunction(raw, function) };
+    // SAFETY: `JS_IsException` reads the tag of the returned value.
+    if unsafe { qjs::JS_IsException(result) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    // SAFETY: `result` is an owned, non-exception value from `raw`.
+    let value = unsafe { rquickjs::Value::from_raw(ctx.clone(), result) };
+    T::from_js(ctx, value)
+}
+
+/// Compiles `source` as global strict code under `name`, serializes its function bytecode for
+/// later realms, and runs the compiled function once in `ctx`.
+///
+/// On a compile exception the exception is consumed and the caller re-evaluates from source so
+/// the same error is reported; a serialization failure still runs the compiled function and
+/// leaves the cache unpopulated.
+#[expect(
+    unsafe_code,
+    reason = "QuickJS compiles and serializes bytecode only through its C API"
+)]
+fn compile_serialize_run<'js, T: FromJs<'js>>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: &str,
+) -> FirstEval<T> {
+    let (Ok(source), Ok(name)) = (CString::new(source), CString::new(name)) else {
+        return FirstEval::NotCompiled;
+    };
+    let raw = ctx.as_raw().as_ptr();
+    let Ok(len) = qjs::size_t::try_from(source.as_bytes().len()) else {
+        return FirstEval::NotCompiled;
+    };
+    let flags =
+        (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY)
+            .cast_signed();
+    // SAFETY: `raw` is live; `source` is NUL-terminated and `len` excludes its terminator; the
+    // filename is a live NUL-terminated string; the flags keep the strict global evaluation.
+    unsafe {
+        qjs::JS_UpdateStackTop(qjs::JS_GetRuntime(raw));
+    }
+    // SAFETY: the pointers and lengths passed here satisfy QuickJS's eval contract.
+    let compiled = unsafe { qjs::JS_Eval(raw, source.as_ptr(), len, name.as_ptr(), flags) };
+    // SAFETY: `JS_IsException` reads the tag of the value `JS_Eval` returned.
+    if unsafe { qjs::JS_IsException(compiled) } {
+        drop(ctx.catch());
+        return FirstEval::NotCompiled;
+    }
+    let mut size: qjs::size_t = 0;
+    // SAFETY: `compiled` is an owned function bytecode value; `JS_WriteObject` only reads it.
+    let data = unsafe {
+        qjs::JS_WriteObject(
+            raw,
+            &mut size,
+            compiled,
+            qjs::JS_WRITE_OBJ_BYTECODE.cast_signed(),
+        )
+    };
+    let bytecode: Option<Arc<[u8]>> = if data.is_null() {
+        // A serialization failure may leave a pending exception; clear it so running the
+        // compiled function reports the script's own result or error.
+        drop(ctx.catch());
+        None
+    } else {
+        let copied = usize::try_from(size)
+            .ok()
+            .filter(|len| *len > 0)
+            // SAFETY: QuickJS returned a readable buffer of `size` bytes owned by this context's
+            // allocator; it stays valid until copied and freed below.
+            .map(|len| Arc::from(unsafe { slice::from_raw_parts(data, len) }));
+        // SAFETY: `data` came from `JS_WriteObject` on `raw` and is no longer used.
+        unsafe {
+            qjs::js_free(raw, data.cast::<c_void>());
+        }
+        copied
+    };
+    let result = run_compiled(ctx, compiled);
+    FirstEval::Ran(bytecode, result)
 }
 
 /// What the evaluation hands out of the runtime: strings only, so it can leave the `async_with`
@@ -454,7 +708,7 @@ fn prime_realm(ctx: &Ctx<'_>, host: NativeHost) -> Result<String, String> {
         .catch(ctx)
         .map_err(|caught| format!("web_globals.js: {caught}"))?;
     for file in iter::once(&BOOTSTRAP).chain(PRELUDES) {
-        ctx.eval_with_options::<(), _>(file.source, options(file.name))
+        file.eval(ctx)
             .catch(ctx)
             .map_err(|caught| format!("{}: {caught}", file.name))?;
     }
@@ -891,5 +1145,169 @@ impl HaltCause {
             Self::LONG_TASK => Some(Halt::LongTask),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use std::io;
+    use std::sync::Arc;
+
+    use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt};
+
+    use super::{
+        BOOTSTRAP_CACHE, BytecodeCache, CacheState, NEO_PRELUDE_CACHE, PLAYWRIGHT_CACHE,
+        build_primed_realm, lock,
+    };
+    use crate::test_rig::{TestError, on_neo_runtime};
+
+    const SOURCE: &str = "\
+        const fixed = 7;\n\
+        var bumps = (globalThis.__cache_probe || 0) + 1;\n\
+        globalThis.__cache_probe = bumps;\n\
+        function answer() { return bumps + fixed; }\n";
+
+    async fn probe(cache: &BytecodeCache, name: &str, source: &str) -> Result<String, TestError> {
+        let runtime = AsyncRuntime::new()?;
+        let context = AsyncContext::full(&runtime).await?;
+        let value: String = context
+            .async_with(async |ctx| {
+                cache
+                    .eval::<()>(&ctx, name, source)
+                    .catch(&ctx)
+                    .map_err(|caught| caught.to_string())?;
+                let answer: String = ctx
+                    .eval("JSON.stringify([__cache_probe, fixed, answer()])")
+                    .catch(&ctx)
+                    .map_err(|caught| caught.to_string())?;
+                Ok::<_, String>(answer)
+            })
+            .await
+            .map_err(io::Error::other)?;
+        Ok(value)
+    }
+
+    #[test]
+    fn bytecode_cache_compiles_once_and_each_realm_starts_fresh() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let cache = BytecodeCache::new();
+            assert_eq!(probe(&cache, "cache_test.js", SOURCE).await?, "[1,7,8]");
+            assert_eq!(cache.counters(), (1, 0));
+
+            assert_eq!(probe(&cache, "cache_test.js", SOURCE).await?, "[1,7,8]");
+            assert_eq!(probe(&cache, "cache_test.js", SOURCE).await?, "[1,7,8]");
+            assert_eq!(cache.counters(), (1, 2));
+            Ok(())
+        })
+    }
+
+    async fn thrown_stack(
+        cache: &BytecodeCache,
+        name: &str,
+        source: &str,
+    ) -> Result<String, TestError> {
+        let runtime = AsyncRuntime::new()?;
+        let context = AsyncContext::full(&runtime).await?;
+        let message: String = context
+            .async_with(async |ctx| {
+                cache
+                    .eval::<()>(&ctx, name, source)
+                    .catch(&ctx)
+                    .map_err(|caught| caught.to_string())?;
+                match ctx.eval::<(), _>("thrower()").catch(&ctx) {
+                    Ok(()) => Err("thrower did not throw".to_owned()),
+                    Err(caught) => Ok(caught.to_string()),
+                }
+            })
+            .await
+            .map_err(io::Error::other)?;
+        Ok(message)
+    }
+
+    #[test]
+    fn cached_bytecode_keeps_thrown_error_text_and_source_location() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let source = "function thrower() {\n  throw new Error('boom');\n}\n";
+            let cold = BytecodeCache::new();
+            let cold_error = thrown_stack(&cold, "cache_error.js", source).await?;
+            assert!(
+                cold_error.contains("cache_error.js") && cold_error.contains("boom"),
+                "unexpected error text: {cold_error}"
+            );
+            assert!(cold_error.contains(":2:"), "line info lost: {cold_error}");
+            let warm_error = thrown_stack(&cold, "cache_error.js", source).await?;
+            assert_eq!(warm_error, cold_error);
+            assert_eq!(cold.counters(), (1, 1));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unreadable_bytecode_falls_back_to_source() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let cache = BytecodeCache::new();
+            *lock(&cache.state) = CacheState::Ready(Arc::from([0xFFu8; 8].as_slice()));
+            assert_eq!(probe(&cache, "fallback.js", SOURCE).await?, "[1,7,8]");
+            assert_eq!(cache.counters(), (0, 0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_compile_error_is_reported_from_source_without_caching() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let cache = BytecodeCache::new();
+            let source = "function (";
+            let runtime = AsyncRuntime::new()?;
+            let context = AsyncContext::full(&runtime).await?;
+            let mut errors = Vec::new();
+            for _ in 0..2 {
+                let error = context
+                    .async_with(async |ctx| {
+                        match cache
+                            .eval::<()>(&ctx, "syntax_error.js", source)
+                            .catch(&ctx)
+                        {
+                            Ok(()) => Err("syntax error compiled".to_owned()),
+                            Err(caught) => Ok(caught.to_string()),
+                        }
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                errors.push(error);
+            }
+            assert!(errors[0].contains("Error:"), "{errors:?}");
+            assert_eq!(errors[0], errors[1], "source fallback reports the same error");
+            assert_eq!(cache.counters(), (1, 0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pre_warmed_realms_reuse_the_compiled_preludes() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let first = build_primed_realm().await.map_err(io::Error::other)?;
+            assert_eq!(BOOTSTRAP_CACHE.counters().0, 1);
+            assert_eq!(PLAYWRIGHT_CACHE.counters().0, 1);
+            assert_eq!(NEO_PRELUDE_CACHE.counters().0, 1);
+            let hits_before = (
+                BOOTSTRAP_CACHE.counters().1,
+                PLAYWRIGHT_CACHE.counters().1,
+                NEO_PRELUDE_CACHE.counters().1,
+            );
+            let second = build_primed_realm().await.map_err(io::Error::other)?;
+            assert_eq!(first.parameters, second.parameters);
+            assert!(second.parameters.contains("neo") && second.parameters.contains("page"));
+            assert_eq!(BOOTSTRAP_CACHE.counters().0, 1);
+            assert_eq!(PLAYWRIGHT_CACHE.counters().0, 1);
+            assert_eq!(NEO_PRELUDE_CACHE.counters().0, 1);
+            assert!(
+                BOOTSTRAP_CACHE.counters().1 > hits_before.0
+                    && PLAYWRIGHT_CACHE.counters().1 > hits_before.1
+                    && NEO_PRELUDE_CACHE.counters().1 > hits_before.2,
+                "a later realm must read cached bytecode for every prelude"
+            );
+            Ok(())
+        })
     }
 }
