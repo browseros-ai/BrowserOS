@@ -2736,6 +2736,39 @@ async fn unbound_creation_origin_uses_creation_epoch_after_an_earlier_reconnect(
     Ok(())
 }
 
+/// A root tab projection validates the scope once after its listing read: the listing's
+/// own `list_pages` pass is the post-dispatch check, not a second pass before it.
+#[tokio::test]
+async fn root_create_tab_projection_validates_once_after_listing() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let counts = |native: &Native| {
+        (
+            native.calls("Browser.getProfiles").len(),
+            native.calls("Browser.getWindows").len(),
+            native.calls("Browser.getTabs").len(),
+        )
+    };
+    let before = counts(&native);
+    let created = scoped
+        .cdp("Browser.createTab", json!({"url":"about:blank"}), None)
+        .await?;
+    assert_eq!(created["tab"]["targetId"], "target-5");
+    let after = counts(&native);
+    assert_eq!(
+        after.0 - before.0,
+        2,
+        "scope before dispatch and after listing"
+    );
+    assert_eq!(
+        after.1 - before.1,
+        2,
+        "scope before dispatch and after listing"
+    );
+    assert_eq!(after.2 - before.2, 1, "projection listing");
+    Ok(())
+}
+
 #[tokio::test]
 async fn bound_facade_close_uses_exclusive_native_target_selector() -> TestResult {
     let native = Native::new();
@@ -3926,6 +3959,39 @@ async fn open_returns_the_live_page_id_when_registry_prunes_and_readds_during_lo
     );
     let live = scoped.page(opened.page.page_id.clone()).await?;
     assert_eq!(live.tab_id, tab_id);
+    Ok(())
+}
+
+/// A bound `page_session` validates the page's live scope once and reuses that same pass
+/// (and its fresh tab read) for the admission bracket around native attachment.
+#[tokio::test]
+async fn bound_page_session_reuses_the_admission_pass_for_attachment() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let page = page_id(&scoped, 1).await?;
+    let counts = |native: &Native| {
+        (
+            native.calls("Browser.getProfiles").len(),
+            native.calls("Browser.getWindows").len(),
+            native.calls("Browser.getTabInfo").len(),
+        )
+    };
+    let before = counts(&native);
+    let session = scoped.page_session(page.clone()).await?;
+    assert_eq!(session.target_id.as_str(), "target-1");
+    let after = counts(&native);
+    assert_eq!(after.0 - before.0, 1, "profile scope read");
+    assert_eq!(after.1 - before.1, 1, "window scope read");
+    assert_eq!(after.2 - before.2, 2, "before/after attachment tab reads");
+    // An already attached session needs no native attachment, so one post-scope tab read
+    // admits the cached session instead of bracketing a second refresh around it.
+    let before = counts(&native);
+    let again = scoped.page_session(page).await?;
+    assert_eq!(again.session_id, session.session_id);
+    let after = counts(&native);
+    assert_eq!(after.0 - before.0, 1);
+    assert_eq!(after.1 - before.1, 1);
+    assert_eq!(after.2 - before.2, 1);
     Ok(())
 }
 
