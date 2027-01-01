@@ -1018,3 +1018,36 @@ async fn tests_that_user_gesture_and_timeout_reach_the_evaluate()
     assert_eq!(params["timeout"], 2_000);
     Ok(())
 }
+
+/// Session churn: cached top frames and isolated worlds leave with their session.
+#[test]
+fn forgotten_sessions_release_cached_top_frames_and_worlds_over_churn() {
+    use super::{
+        WorldKey, WorldToken, cached_top_frame, forget_session_cache, lookup_world,
+        remember_top_frame, remember_world,
+    };
+    let connection: Arc<dyn crate::CdpConnection> = TestConnection::new([]);
+    let weak = Arc::downgrade(&connection);
+    let connection_key = Arc::as_ptr(&connection) as *const () as usize;
+    let mut keys = Vec::new();
+    for index in 0..1_000 {
+        let session_id = SessionId::from(format!("churn-{index}"));
+        let frame = FrameId("frame-churn".to_string());
+        remember_top_frame(&session_id, &frame);
+        let key = WorldKey {
+            connection: connection_key,
+            epoch: 1,
+            session: Some(session_id.clone()),
+            frame,
+        };
+        remember_world(key.clone(), Arc::new(WorldToken::new(index)), weak.clone());
+        assert!(cached_top_frame(&session_id).is_some());
+        assert!(lookup_world(&key).is_some());
+        keys.push((session_id, key));
+    }
+    for (session_id, key) in &keys {
+        forget_session_cache(session_id);
+        assert!(cached_top_frame(session_id).is_none());
+        assert!(lookup_world(key).is_none());
+    }
+}

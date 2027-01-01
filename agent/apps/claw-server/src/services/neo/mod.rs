@@ -30,7 +30,7 @@ use crate::{
     ids::ConvoId,
 };
 
-pub(crate) use gate::{GateError, RETRY_AFTER_MS, RunGate};
+pub(crate) use gate::{GateError, RETRY_AFTER_MS, RunGate, RunGateStats};
 pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName, ScriptFailure};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;

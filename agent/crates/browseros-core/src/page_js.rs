@@ -44,7 +44,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -64,11 +64,40 @@ const OTHER_DOCUMENT: &str = "__browserosOtherDocument";
 const WORLD_MISMATCH: &str = "__browserosWorldGone";
 
 /// Top-frame ids are a property of a session (a page target's main frame id is its target id),
-/// so they are looked up once per session. The cap only bounds a long-lived process.
-const TOP_FRAME_CACHE_LIMIT: usize = 4096;
+/// so they are looked up once per session. `NEO_PAGE_JS_TOP_FRAMES` (default 4096; `0`
+/// disables the cap); entries are also dropped when the session is forgotten.
+const DEFAULT_TOP_FRAME_CACHE_LIMIT: usize = 4096;
 
-/// Isolated contexts are cached per exact connection, session and frame. Bounded like top frames.
-const ISOLATED_WORLD_CACHE_LIMIT: usize = 4096;
+/// Isolated contexts are cached per exact connection, session and frame.
+/// `NEO_PAGE_JS_WORLDS` (default 4096; `0` disables the cap); dead connection entries are
+/// pruned and sessions clean their entries when forgotten.
+const DEFAULT_ISOLATED_WORLD_CACHE_LIMIT: usize = 4096;
+
+static CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn next_cache_tick() -> u64 {
+    CACHE_CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn top_frame_cache_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NEO_PAGE_JS_TOP_FRAMES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_TOP_FRAME_CACHE_LIMIT)
+    })
+}
+
+fn isolated_world_cache_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NEO_PAGE_JS_WORLDS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ISOLATED_WORLD_CACHE_LIMIT)
+    })
+}
 
 static ISOLATED_WORLD_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -609,6 +638,7 @@ impl WorldToken {
 struct CachedWorld {
     connection: Weak<dyn CdpConnection>,
     token: Arc<WorldToken>,
+    last_used: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -632,11 +662,12 @@ fn isolated_worlds() -> &'static Mutex<HashMap<WorldKey, CachedWorld>> {
 
 fn lookup_world(key: &WorldKey) -> Option<Arc<WorldToken>> {
     let mut worlds = isolated_worlds().lock().ok()?;
-    let entry = worlds.get(key)?;
+    let entry = worlds.get_mut(key)?;
     if entry.connection.strong_count() == 0 {
         worlds.remove(key);
         return None;
     }
+    entry.last_used = next_cache_tick();
     Some(entry.token.clone())
 }
 
@@ -644,10 +675,50 @@ fn remember_world(key: WorldKey, token: Arc<WorldToken>, connection: Weak<dyn Cd
     let Ok(mut worlds) = isolated_worlds().lock() else {
         return;
     };
-    if worlds.len() >= ISOLATED_WORLD_CACHE_LIMIT {
-        worlds.clear();
+    let limit = isolated_world_cache_limit();
+    if limit > 0 && worlds.len() >= limit {
+        worlds.retain(|_, entry| entry.connection.strong_count() > 0);
+        while worlds.len() >= limit {
+            let Some(oldest) = worlds
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            worlds.remove(&oldest);
+        }
     }
-    worlds.insert(key, CachedWorld { connection, token });
+    worlds.insert(
+        key,
+        CachedWorld {
+            connection,
+            token,
+            last_used: next_cache_tick(),
+        },
+    );
+}
+
+/// Drops cached worlds and top-frame ids for a forgotten session. Called from
+/// `BrowserSession::forget_session` so closed sessions do not linger until the cap evicts them.
+pub(crate) fn forget_session_cache(session: &SessionId) {
+    if let Ok(mut worlds) = isolated_worlds().lock() {
+        worlds.retain(|key, _| key.session.as_ref() != Some(session));
+    }
+    if let Ok(mut frames) = top_frames().lock() {
+        frames.remove(session);
+    }
+}
+
+/// Cached isolated-world and top-frame entry counts (for lifecycle tests and memory gauges).
+#[doc(hidden)]
+#[must_use]
+pub fn cache_entry_counts() -> (usize, usize) {
+    let worlds = isolated_worlds()
+        .lock()
+        .map_or(0, |worlds| worlds.len());
+    let frames = top_frames().lock().map_or(0, |frames| frames.len());
+    (worlds, frames)
 }
 
 fn forget_world(key: &WorldKey, token: &WorldToken) {
@@ -763,21 +834,45 @@ fn decode<T: DeserializeOwned>(value: Option<Value>) -> Result<T, CoreError> {
     })
 }
 
-fn top_frames() -> &'static Mutex<HashMap<SessionId, FrameId>> {
-    static TOP_FRAMES: OnceLock<Mutex<HashMap<SessionId, FrameId>>> = OnceLock::new();
+struct TopFrameEntry {
+    frame: FrameId,
+    last_used: u64,
+}
+
+fn top_frames() -> &'static Mutex<HashMap<SessionId, TopFrameEntry>> {
+    static TOP_FRAMES: OnceLock<Mutex<HashMap<SessionId, TopFrameEntry>>> = OnceLock::new();
     TOP_FRAMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn cached_top_frame(session: &SessionId) -> Option<FrameId> {
-    top_frames().lock().ok()?.get(session).cloned()
+    let mut frames = top_frames().lock().ok()?;
+    let entry = frames.get_mut(session)?;
+    entry.last_used = next_cache_tick();
+    Some(entry.frame.clone())
 }
 
 fn remember_top_frame(session: &SessionId, frame: &FrameId) {
     if let Ok(mut frames) = top_frames().lock() {
-        if frames.len() >= TOP_FRAME_CACHE_LIMIT {
-            frames.clear();
+        let limit = top_frame_cache_limit();
+        if limit > 0 && frames.len() >= limit {
+            while frames.len() >= limit {
+                let Some(oldest) = frames
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                frames.remove(&oldest);
+            }
         }
-        frames.insert(session.clone(), frame.clone());
+        frames.insert(
+            session.clone(),
+            TopFrameEntry {
+                frame: frame.clone(),
+                last_used: next_cache_tick(),
+            },
+        );
     }
 }
 

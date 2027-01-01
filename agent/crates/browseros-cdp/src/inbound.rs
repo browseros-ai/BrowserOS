@@ -206,7 +206,7 @@ fn utf16_escape(bytes: &[u8], at: usize) -> Option<u16> {
 /// The top-level `id` or `method` of a JSON object, found without parsing it. The scan follows
 /// only strings and nesting, so neither a bad escape nor nesting past serde's recursion limit
 /// stops it, and it stops at the first of the two it finds: Chromium writes either first.
-fn envelope(text: &str) -> Envelope<'_> {
+pub(crate) fn envelope(text: &str) -> Envelope<'_> {
     let bytes = text.as_bytes();
     let mut depth = 0_usize;
     let mut at = 0;

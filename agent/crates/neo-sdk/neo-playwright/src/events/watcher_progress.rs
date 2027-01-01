@@ -158,6 +158,14 @@ impl WatcherProgress {
         self.changed.notify_waiters();
     }
 
+    /// The watcher's binding subscription lagged and re-subscribed when the router's delivered
+    /// count was `calls`: every call up to that count was handled or lost, so fences up to it
+    /// no longer wait. Calls already counted are never lowered.
+    pub(crate) fn calls_caught_up(&self, calls: u64) {
+        self.calls.fetch_max(calls, Ordering::AcqRel);
+        self.changed.notify_waiters();
+    }
+
     /// The watcher ended (its connection closed, or no runtime ran it).
     pub(crate) fn stopped(&self) {
         self.handled.store(u64::MAX, Ordering::Release);
@@ -361,6 +369,35 @@ mod tests {
             )
             .await
             .is_ok()
+        );
+    }
+
+    /// A lagged binding channel skips calls on the router's numbering: a fence up to the count
+    /// taken at re-subscription passes, and a lower count never lowers what was counted.
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_lagged_binding_channel_catches_fences_up_to_the_router_count() {
+        let progress = Arc::new(WatcherProgress::default());
+        progress.start(0, 4);
+        progress.call_handled();
+        progress.calls_caught_up(9);
+        let fence = |calls| Fence { events: 0, calls };
+        assert!(
+            time::timeout(
+                Duration::from_secs(1),
+                progress.reached(fence(9), &EventScope::Every)
+            )
+            .await
+            .is_ok()
+        );
+        progress.calls_caught_up(7);
+        assert!(
+            time::timeout(
+                Duration::from_millis(20),
+                progress.reached(fence(10), &EventScope::Every)
+            )
+            .await
+            .is_err(),
+            "a lower count must not undo calls already accounted"
         );
     }
 }

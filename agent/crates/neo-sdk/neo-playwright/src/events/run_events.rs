@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use browseros_core::file_transfers::FileChooserInterception;
@@ -24,8 +24,59 @@ use crate::events::{EventScope, ListenerKey, PageEventKind, Subscription};
 /// that does not come within this has stopped, and the op stops waiting for it.
 const PUMP_GRACE: Duration = Duration::from_millis(200);
 
+/// At most this many bytes of queued binding-call payloads per run
+/// (`NEO_RUN_EVENTS_CALL_BYTES`; `0` disables the byte budget and keeps the count cap alone).
+pub(crate) const DEFAULT_QUEUED_CALL_BYTES: usize = 8 * 1024 * 1024;
+
+fn configured_call_bytes() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let name = "NEO_RUN_EVENTS_CALL_BYTES";
+        let Ok(raw) = std::env::var(name) else {
+            return DEFAULT_QUEUED_CALL_BYTES;
+        };
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let parsed = [
+            ("gib", 1024 * 1024 * 1024),
+            ("gb", 1024 * 1024 * 1024),
+            ("g", 1024 * 1024 * 1024),
+            ("mib", 1024 * 1024),
+            ("mb", 1024 * 1024),
+            ("m", 1024 * 1024),
+            ("kib", 1024),
+            ("kb", 1024),
+            ("k", 1024),
+            ("", 1),
+        ]
+        .into_iter()
+        .find_map(|(suffix, multiplier)| {
+            trimmed.strip_suffix(suffix).and_then(|digits| {
+                digits
+                    .trim_end()
+                    .parse::<usize>()
+                    .ok()
+                    .map(|value| (value, multiplier))
+            })
+        })
+        .and_then(|(value, multiplier)| value.checked_mul(multiplier));
+        match parsed {
+            Some(value) => value,
+            None => DEFAULT_QUEUED_CALL_BYTES,
+        }
+    })
+}
+
+/// Estimated retained bytes of one queued binding call: its fixed struct plus its payload
+/// and string heap.
+fn queued_call_bytes(call: &QueuedCall) -> usize {
+    size_of::<QueuedCall>()
+        + call.call.payload.len()
+        + call.call.target.0.len()
+        + call.call.frame.as_ref().map_or(0, |frame| frame.0.len())
+}
+
 /// Behind `RunState`. A std mutex, held for a map update and never across an await.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RunEvents {
     inner: Mutex<Inner>,
     /// Woken when a pump starts or ends, or moves a listener's place.
@@ -35,6 +86,22 @@ pub(crate) struct RunEvents {
     /// pump reply that completed first runs its listeners first, whatever order the host's
     /// promises settle in (`RunState::pump_replies`).
     pump_replies: AtomicU64,
+    /// Count cap for queued binding calls ([`QUEUED_CALLS`]).
+    max_calls: usize,
+    /// Byte cap for queued binding calls (`0` disables it).
+    max_call_bytes: usize,
+}
+
+impl Default for RunEvents {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            changed: Notify::new(),
+            pump_replies: AtomicU64::new(0),
+            max_calls: QUEUED_CALLS,
+            max_call_bytes: configured_call_bytes(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +121,8 @@ struct Inner {
     /// Calls dropped because [`QUEUED_CALLS`] were already waiting, since the pump last took
     /// them: the pump reports them in its `lost` count.
     dropped_calls: u64,
+    /// Estimated bytes of `calls`, against the run's byte budget.
+    call_bytes: usize,
     /// View-approved identities remain usable by retained events after the tab disappears.
     known_pages: VecDeque<KnownPage>,
     /// The `Runtime` leases this run's listeners hold (console, page errors, bindings), each with
@@ -139,6 +208,25 @@ impl Drop for Waiting<'_> {
 }
 
 impl RunEvents {
+    /// A run events state with explicit call count and byte limits, for tests (`0` disables
+    /// the byte budget).
+    #[cfg(test)]
+    pub(crate) fn with_limits(max_calls: usize, max_call_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            changed: Notify::new(),
+            pump_replies: AtomicU64::new(0),
+            max_calls,
+            max_call_bytes,
+        }
+    }
+
+    /// Estimated bytes of the binding calls currently queued for the pump.
+    #[must_use]
+    pub(crate) fn queued_call_bytes(&self) -> usize {
+        self.lock().call_bytes
+    }
+
     pub(crate) fn keep_interception(&self, id: u64, tab: TabId, lease: FileChooserInterception) {
         self.lock()
             .intercepting
@@ -221,10 +309,16 @@ impl RunEvents {
         }
     }
 
-    /// Queues a binding call for the pump, or counts it lost when [`QUEUED_CALLS`] wait already.
+    /// Queues a binding call for the pump, or counts it lost when [`QUEUED_CALLS`] calls or
+    /// the run's byte budget are already used. A call larger than the whole byte budget is
+    /// likewise counted lost; the page's binding flood stays bounded instead of growing.
     pub(crate) fn queue_call(&self, call: QueuedCall) {
+        let bytes = queued_call_bytes(&call);
         let mut inner = self.lock();
-        if inner.calls.len() < QUEUED_CALLS {
+        let fits_bytes = self.max_call_bytes == 0
+            || inner.call_bytes.saturating_add(bytes) <= self.max_call_bytes;
+        if inner.calls.len() < self.max_calls && fits_bytes {
+            inner.call_bytes = inner.call_bytes.saturating_add(bytes);
             inner.calls.push_back(call);
         } else {
             inner.dropped_calls += 1;
@@ -234,6 +328,7 @@ impl RunEvents {
     /// The binding calls queued since the pump last took them, and how many were dropped.
     pub(crate) fn take_calls(&self) -> (Vec<QueuedCall>, u64) {
         let mut inner = self.lock();
+        inner.call_bytes = 0;
         let dropped = mem::take(&mut inner.dropped_calls);
         (inner.calls.drain(..).collect(), dropped)
     }
@@ -652,5 +747,47 @@ mod tests {
         events.advance(&[(binding, 7)], true);
         let replies = time::timeout(Duration::from_secs(1), waiter).await;
         assert!(matches!(replies, Ok(Ok(1))), "{replies:?}");
+    }
+
+    /// The queued-call byte budget drops calls past it while the count cap has room, and a call
+    /// bigger than the budget alone is counted lost; taking the queue frees the bytes.
+    #[test]
+    fn tests_that_queued_binding_calls_respect_the_run_byte_budget() {
+        let call = |payload_len: usize, seq: u64| QueuedCall {
+            seq,
+            at_ms: 0,
+            tab: TabId(1),
+            call: BindingCalled {
+                target: TargetId("T".to_owned()),
+                context: 3,
+                frame: None,
+                payload: "p".repeat(payload_len),
+            },
+        };
+        let probe = RunEvents::with_limits(10, 0);
+        probe.queue_call(call(100, 0));
+        let unit = probe.queued_call_bytes();
+        assert!(unit > 100);
+        let _ = probe.take_calls();
+
+        let events = RunEvents::with_limits(10, unit * 2);
+        events.queue_call(call(100, 1));
+        assert_eq!(events.queued_call_bytes(), unit);
+        events.queue_call(call(100, 2));
+        events.queue_call(call(100, 3));
+        let (calls, dropped) = events.take_calls();
+        assert_eq!(calls.len(), 2, "the third call would pass the byte budget");
+        assert_eq!(dropped, 1);
+        assert_eq!(events.queued_call_bytes(), 0);
+        events.queue_call(call(unit * 3, 4));
+        assert_eq!(events.queued_call_bytes(), 0);
+        let (calls, dropped) = events.take_calls();
+        assert!(calls.is_empty());
+        assert_eq!(dropped, 1, "a call larger than the budget is counted lost");
+        let unlimited = RunEvents::with_limits(1, 0);
+        unlimited.queue_call(call(600, 5));
+        unlimited.queue_call(call(600, 6));
+        let (calls, dropped) = unlimited.take_calls();
+        assert_eq!((calls.len(), dropped), (1, 1));
     }
 }

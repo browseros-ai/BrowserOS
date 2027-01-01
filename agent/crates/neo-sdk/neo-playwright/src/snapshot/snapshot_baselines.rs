@@ -25,7 +25,8 @@
 //! caller was given, so a later delta can render the new snapshot the way the caller's copy was.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use browseros_core::TargetId;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,58 @@ use ts_rs::TS;
 /// `Defaults::MAX_RESULT_BYTES`): a longer text could not reach the caller as a run's value
 /// anyway.
 pub(crate) const MAX_BASELINE_BYTES: usize = 256 * 1024;
+
+/// All tabs' baselines together stay within this many UTF-8 bytes by default
+/// (`NEO_SNAPSHOT_BASELINE_BYTES`; `0` disables the global budget). Past it, the
+/// least-recently-used tab's baseline is evicted, so its next delta returns the whole page.
+const DEFAULT_BASELINE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+fn configured_baseline_budget() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        parse_env_bytes(
+            "NEO_SNAPSHOT_BASELINE_BYTES",
+            DEFAULT_BASELINE_BUDGET_BYTES,
+        )
+    })
+}
+
+fn parse_env_bytes(name: &str, default: usize) -> usize {
+    let Ok(raw) = std::env::var(name) else {
+        return default;
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let parsed = [
+        ("gib", 1024 * 1024 * 1024),
+        ("gb", 1024 * 1024 * 1024),
+        ("g", 1024 * 1024 * 1024),
+        ("mib", 1024 * 1024),
+        ("mb", 1024 * 1024),
+        ("m", 1024 * 1024),
+        ("kib", 1024),
+        ("kb", 1024),
+        ("k", 1024),
+        ("", 1),
+    ]
+    .into_iter()
+    .find_map(|(suffix, multiplier)| {
+        trimmed.strip_suffix(suffix).and_then(|digits| {
+            digits
+                .trim_end()
+                .parse::<usize>()
+                .ok()
+                .map(|value| (value, multiplier))
+        })
+    })
+    .and_then(|(value, multiplier)| value.checked_mul(multiplier));
+    match parsed {
+        Some(value) => value,
+        None => {
+            let _ = name;
+            default
+        }
+    }
+}
 
 /// How a whole page's v1 text was rendered (`prelude/snapshot-v1.ts`), kept beside it as its
 /// baseline's form. A delta takes every option it does not pass from this form and renders the
@@ -137,11 +190,20 @@ impl Baseline {
 /// moves the generation on. The lock is held only to read or change one entry, never across an
 /// await.
 ///
-/// What is stored is at most one text per open tab, each at most [`MAX_BASELINE_BYTES`]; an
-/// entry goes when its tab closes.
-#[derive(Debug, Default)]
+/// What is stored is at most one text per open tab, each at most [`MAX_BASELINE_BYTES`], and
+/// all of them together at most the configured global budget; past it the least-recently-used
+/// tab's baseline is evicted (its next delta comes back whole). An entry goes when its tab closes.
+#[derive(Debug)]
 pub(crate) struct SnapshotBaselines {
     inner: Mutex<Baselines>,
+    budget: usize,
+    evicted: AtomicU64,
+}
+
+impl Default for SnapshotBaselines {
+    fn default() -> Self {
+        Self::with_budget(configured_baseline_budget())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -153,6 +215,10 @@ struct Baselines {
     /// The generation every tab is at least at: raised when the watcher lost events, which may
     /// have hidden any tab's commit.
     floor: u32,
+    /// UTF-8 bytes of every stored baseline's text.
+    total_bytes: usize,
+    /// Monotonic access counter for least-recently-used eviction.
+    clock: u64,
 }
 
 #[derive(Debug, Default)]
@@ -162,9 +228,42 @@ struct TabBaseline {
     generation: u32,
     /// The last text of that document the tab's caller was given, with its form.
     baseline: Option<Baseline>,
+    /// Last read or commit; lower values are evicted first.
+    last_used: u64,
 }
 
 impl SnapshotBaselines {
+    /// A store with an explicit global byte budget (`0` disables the global cap).
+    pub(crate) fn with_budget(budget: usize) -> Self {
+        Self {
+            inner: Mutex::new(Baselines::default()),
+            budget,
+            evicted: AtomicU64::new(0),
+        }
+    }
+
+    /// Bytes of baseline text currently stored across all tabs.
+    #[must_use]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.lock().total_bytes
+    }
+
+    /// Tabs whose baseline is currently stored.
+    #[must_use]
+    pub(crate) fn retained_count(&self) -> usize {
+        self.lock()
+            .tabs
+            .values()
+            .filter(|entry| entry.baseline.is_some())
+            .count()
+    }
+
+    /// Baselines evicted by the global byte budget since this store was made.
+    #[must_use]
+    pub(crate) fn evicted_total(&self) -> u64 {
+        self.evicted.load(Ordering::Relaxed)
+    }
+
     /// The tab's current document generation, for a snapshot to read before its tree. Makes the
     /// tab's entry on first use, with a generation of its own: a commit needs that entry, so a
     /// tab that closed (its entry removed) never takes a baseline again.
@@ -177,6 +276,7 @@ impl SnapshotBaselines {
                 TabBaseline {
                     generation,
                     baseline: None,
+                    last_used: 0,
                 },
             );
         }
@@ -185,21 +285,31 @@ impl SnapshotBaselines {
 
     /// The tab's stored baseline, if it is of the document generation `document` names.
     pub(crate) fn stored(&self, tab: &TargetId, document: u32) -> Option<Baseline> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if inner.current(tab) != document {
             return None;
         }
-        inner.tabs.get(tab).and_then(|entry| entry.baseline.clone())
+        let clock = inner.tick();
+        let entry = inner.tabs.get_mut(tab)?;
+        let baseline = entry.baseline.clone()?;
+        entry.last_used = clock;
+        Some(baseline)
     }
 
     /// Whether [`SnapshotBaselines::stored`] would answer a text, without copying it.
     pub(crate) fn has_stored(&self, tab: &TargetId, document: u32) -> bool {
-        let inner = self.lock();
-        inner.current(tab) == document
-            && inner
-                .tabs
-                .get(tab)
-                .is_some_and(|entry| entry.baseline.is_some())
+        let mut inner = self.lock();
+        if inner.current(tab) != document {
+            return false;
+        }
+        let clock = inner.tick();
+        match inner.tabs.get_mut(tab) {
+            Some(entry) if entry.baseline.is_some() => {
+                entry.last_used = clock;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `baseline` becomes the tab's: its run ended with its text in the caller's hands. Kept
@@ -208,11 +318,63 @@ impl SnapshotBaselines {
     /// holds.
     pub(crate) fn commit(&self, tab: &TargetId, document: u32, baseline: Baseline) {
         let mut inner = self.lock();
-        if inner.current(tab) != document || baseline.text.len() > MAX_BASELINE_BYTES {
+        let new_bytes = baseline.text.len();
+        if inner.current(tab) != document
+            || new_bytes > MAX_BASELINE_BYTES
+            || (self.budget > 0 && new_bytes > self.budget)
+            || !inner.tabs.contains_key(tab)
+        {
             return;
         }
+        let clock = inner.tick();
+        let old_bytes = inner
+            .tabs
+            .get(tab)
+            .and_then(|entry| entry.baseline.as_ref())
+            .map_or(0, |baseline| baseline.text.len());
+        let mut victims = 0u64;
+        if self.budget > 0 {
+            let mut needed = inner
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            if needed > self.budget {
+                let mut others: Vec<(u64, TargetId)> = inner
+                    .tabs
+                    .iter()
+                    .filter(|(id, entry)| *id != tab && entry.baseline.is_some())
+                    .map(|(id, entry)| (entry.last_used, id.clone()))
+                    .collect();
+                others.sort_by_key(|(used, _)| *used);
+                for (_, victim) in others {
+                    if needed <= self.budget {
+                        break;
+                    }
+                    let removed = inner
+                        .tabs
+                        .get_mut(&victim)
+                        .and_then(|entry| entry.baseline.take())
+                        .map_or(0, |baseline| baseline.text.len());
+                    if removed > 0 {
+                        inner.total_bytes = inner.total_bytes.saturating_sub(removed);
+                        needed = needed.saturating_sub(removed);
+                        victims += 1;
+                    }
+                }
+            }
+        }
+        let mut previous_bytes = 0;
         if let Some(entry) = inner.tabs.get_mut(tab) {
-            entry.baseline = Some(baseline);
+            let previous = entry.baseline.replace(baseline);
+            previous_bytes = previous.map_or(0, |previous| previous.text.len());
+            entry.last_used = clock;
+        }
+        inner.total_bytes = inner
+            .total_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(new_bytes);
+        if victims > 0 {
+            self.evicted.fetch_add(victims, Ordering::Relaxed);
         }
     }
 
@@ -225,9 +387,12 @@ impl SnapshotBaselines {
         if inner.current(tab) != document {
             return;
         }
-        if let Some(entry) = inner.tabs.get_mut(tab) {
-            entry.baseline = None;
-        }
+        let removed = inner
+            .tabs
+            .get_mut(tab)
+            .and_then(|entry| entry.baseline.take())
+            .map_or(0, |previous| previous.text.len());
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed);
     }
 
     /// The tab's main frame committed a new document: its baseline names a document the agent
@@ -236,14 +401,25 @@ impl SnapshotBaselines {
     pub(crate) fn document_changed(&self, tab: &TargetId) {
         let mut inner = self.lock();
         let generation = inner.next();
-        let entry = inner.tabs.entry(tab.clone()).or_default();
-        entry.generation = generation;
-        entry.baseline = None;
+        let removed = {
+            let entry = inner.tabs.entry(tab.clone()).or_default();
+            entry.generation = generation;
+            entry
+                .baseline
+                .take()
+                .map_or(0, |previous| previous.text.len())
+        };
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed);
     }
 
     /// The tab closed.
     pub(crate) fn tab_closed(&self, tab: &TargetId) {
-        self.lock().tabs.remove(tab);
+        let mut inner = self.lock();
+        if let Some(entry) = inner.tabs.remove(tab)
+            && let Some(previous) = entry.baseline
+        {
+            inner.total_bytes = inner.total_bytes.saturating_sub(previous.text.len());
+        }
     }
 
     /// The watcher lost events, so a commit or a close may have gone unseen: no baseline is
@@ -251,9 +427,13 @@ impl SnapshotBaselines {
     pub(crate) fn events_lost(&self) {
         let mut inner = self.lock();
         inner.floor = inner.next();
-        for entry in inner.tabs.values_mut() {
-            entry.baseline = None;
-        }
+        let removed: usize = inner
+            .tabs
+            .values_mut()
+            .filter_map(|entry| entry.baseline.take())
+            .map(|previous| previous.text.len())
+            .sum();
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed);
     }
 
     fn lock(&self) -> MutexGuard<'_, Baselines> {
@@ -272,6 +452,11 @@ impl Baselines {
     fn next(&mut self) -> u32 {
         self.last = self.last.wrapping_add(1);
         self.last
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
     }
 }
 
@@ -502,5 +687,46 @@ mod tests {
             assert_eq!(stored.form(), None, "a cap of {refused} is no call's");
         }
         Ok(())
+    }
+
+    /// Past the global budget the least-recently-used checkpoint lets a tab go first, so every
+    /// stored baseline stays within budget and the evicted tab's next delta starts over whole.
+    #[test]
+    fn tests_that_the_global_budget_evicts_the_least_recently_used_baseline() {
+        let baselines = SnapshotBaselines::with_budget(12);
+        given(&baselines, "A", "aaaa");
+        given(&baselines, "B", "bbbb");
+        given(&baselines, "C", "cccc");
+        assert_eq!(baselines.retained_bytes(), 12);
+        assert_eq!(baselines.evicted_total(), 0);
+        // Touch A, so B is the least recently used when D needs room.
+        assert_eq!(stored(&baselines, "A").as_deref(), Some("aaaa"));
+        given(&baselines, "D", "dddd");
+        assert_eq!(baselines.retained_bytes(), 12);
+        assert_eq!(baselines.evicted_total(), 1);
+        assert_eq!(stored(&baselines, "A").as_deref(), Some("aaaa"));
+        assert_eq!(stored(&baselines, "B"), None, "B was evicted");
+        assert_eq!(stored(&baselines, "C").as_deref(), Some("cccc"));
+        assert_eq!(stored(&baselines, "D").as_deref(), Some("dddd"));
+        assert_eq!(baselines.retained_count(), 3);
+    }
+
+    /// Dropping a baseline by a new document, a close or lost events returns its bytes to the
+    /// budget, and a text larger than the whole budget is not kept.
+    #[test]
+    fn tests_that_budget_bytes_are_returned_by_drops_and_oversized_texts_are_refused() {
+        let baselines = SnapshotBaselines::with_budget(8);
+        given(&baselines, "A", "aaaa");
+        given(&baselines, "B", "bbbb");
+        baselines.document_changed(&tab("A"));
+        assert_eq!(baselines.retained_bytes(), 4);
+        // The freed room lets C in without evicting B.
+        given(&baselines, "C", "cccc");
+        assert_eq!(baselines.retained_bytes(), 8);
+        assert_eq!(baselines.evicted_total(), 0);
+        let plenty = SnapshotBaselines::with_budget(4);
+        given(&plenty, "A", "too-long");
+        assert_eq!(stored(&plenty, "A"), None);
+        assert_eq!(plenty.retained_bytes(), 0);
     }
 }

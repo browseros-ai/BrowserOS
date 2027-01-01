@@ -1,5 +1,5 @@
 use crate::{CoreError, NativeCapabilities, NativeFeature, SessionId, TargetError};
-use browseros_cdp::{CdpClient, CdpError, CdpEvent, RawReply};
+use browseros_cdp::{CdpClient, CdpError, CdpEvent, RawReply, TargetedReceiver};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -151,6 +151,21 @@ pub trait CdpConnection: Send + Sync {
         0
     }
 
+    /// A bounded subscriber of `method`'s events. The default wraps the legacy unbounded
+    /// channel, so test doubles and custom transports keep compiling; `CdpClient` and wrappers
+    /// that opt in return a queue bounded by count and bytes that closes with a typed lag
+    /// signal when its consumer falls behind.
+    fn events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        self.events_targeted_bounded_counted(method).0
+    }
+
+    /// [`Self::events_targeted_bounded`], with the count of `method`'s events subscribers took
+    /// before this one, taken together with the subscription.
+    fn events_targeted_bounded_counted(&self, method: &str) -> (TargetedReceiver, u64) {
+        let (receiver, before) = self.events_targeted_counted(method);
+        (TargetedReceiver::legacy(receiver), before)
+    }
+
     fn is_connected(&self) -> bool;
     fn connection_epoch(&self) -> u64;
 }
@@ -254,6 +269,14 @@ impl CdpConnection for CdpClient {
 
     fn events_targeted_delivered(&self, method: &str) -> u64 {
         CdpClient::events_targeted_delivered(self, method)
+    }
+
+    fn events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        CdpClient::events_targeted_bounded(self, method)
+    }
+
+    fn events_targeted_bounded_counted(&self, method: &str) -> (TargetedReceiver, u64) {
+        CdpClient::events_targeted_bounded_counted(self, method)
     }
 
     fn is_connected(&self) -> bool {

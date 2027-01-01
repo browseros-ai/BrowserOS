@@ -19,6 +19,9 @@ pub enum ConnectionLoss {
     Write(String),
     /// The keepalive's `Browser.getVersion` and ping went unanswered for `keepalive_timeout`.
     KeepaliveTimeout,
+    /// The browser delivered a frame larger than the connection's configured WebSocket limit.
+    /// The frame is rejected from its header before its payload is buffered.
+    MessageTooLarge { bytes: usize, limit: usize },
 }
 
 impl fmt::Display for ConnectionLoss {
@@ -37,6 +40,10 @@ impl fmt::Display for ConnectionLoss {
             Self::Read(error) => write!(f, "reading the socket failed: {error}"),
             Self::Write(error) => write!(f, "writing to the socket failed: {error}"),
             Self::KeepaliveTimeout => f.write_str("the keepalive went unanswered"),
+            Self::MessageTooLarge { bytes, limit } => write!(
+                f,
+                "the browser sent a {bytes} byte frame over the {limit} byte limit"
+            ),
         }
     }
 }
