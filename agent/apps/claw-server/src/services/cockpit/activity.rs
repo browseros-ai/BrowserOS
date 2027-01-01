@@ -930,9 +930,7 @@ mod tests {
         assert_eq!(service.retained_records().await, 3);
         assert_eq!(service.pruned_total(), 2);
         let records = service
-            .snapshot_with(|_| async {
-                live("target-4", 104, "https://example.com/4", "Four")
-            })
+            .snapshot_with(|_| async { live("target-4", 104, "https://example.com/4", "Four") })
             .await;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].target_id, "target-4");

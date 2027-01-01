@@ -390,10 +390,7 @@ mod tests {
             ("always", AccessibilityMode::Always),
             ("never", AccessibilityMode::Never),
         ] {
-            let applied = read(
-                &format!("[browser]\naccessibility = \"{raw}\"\n"),
-                defaults,
-            )?;
+            let applied = read(&format!("[browser]\naccessibility = \"{raw}\"\n"), defaults)?;
             assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
             assert_eq!(applied.behavior.accessibility, mode);
             assert_eq!(mode.as_str(), raw);
