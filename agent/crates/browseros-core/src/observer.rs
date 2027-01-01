@@ -11,7 +11,8 @@ use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::sync::Mutex;
 
@@ -26,6 +27,123 @@ pub use clickable::{ClickableDocument, DomSnapshots, find_clickables, find_close
 
 const MAX_FRAME_DEPTH: usize = 5;
 const MAX_STABLE_CAPTURE_ATTEMPTS: usize = 3;
+
+/// All of one observer's retained snapshot state (baseline text, refs and their scope) stays
+/// within this many estimated bytes by default (`NEO_OBSERVER_STATE_BYTES`; `0` disables the
+/// cap). Past it the baseline is dropped first so the next diff is a full snapshot, then refs
+/// are reset if they alone do not fit.
+const DEFAULT_STATE_BYTES: usize = 2 * 1024 * 1024;
+
+fn configured_state_bytes() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let name = "NEO_OBSERVER_STATE_BYTES";
+        let Ok(raw) = std::env::var(name) else {
+            return DEFAULT_STATE_BYTES;
+        };
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let parsed = [
+            ("gib", 1024 * 1024 * 1024),
+            ("gb", 1024 * 1024 * 1024),
+            ("g", 1024 * 1024 * 1024),
+            ("mib", 1024 * 1024),
+            ("mb", 1024 * 1024),
+            ("m", 1024 * 1024),
+            ("kib", 1024),
+            ("kb", 1024),
+            ("k", 1024),
+            ("", 1),
+        ]
+        .into_iter()
+        .find_map(|(suffix, multiplier)| {
+            trimmed.strip_suffix(suffix).and_then(|digits| {
+                digits
+                    .trim_end()
+                    .parse::<usize>()
+                    .ok()
+                    .map(|value| (value, multiplier))
+            })
+        })
+        .and_then(|(value, multiplier)| value.checked_mul(multiplier));
+        match parsed {
+            Some(value) => value,
+            None => {
+                tracing::warn!(value = %raw, "ignoring invalid observer state byte budget");
+                DEFAULT_STATE_BYTES
+            }
+        }
+    })
+}
+
+/// Estimated bytes of one ref's retained fields, including map and stable-node duplicates.
+fn ref_state_bytes(entry: &RefEntry) -> usize {
+    std::mem::size_of::<RefEntry>()
+        + entry.ref_id.0.len()
+        + entry.role.len()
+        + entry.name.len()
+        + entry.frame_id.as_ref().map_or(0, |frame| frame.0.len())
+}
+
+fn refs_state_bytes(refs: &RefMap) -> usize {
+    let entries = refs.entries_in_order();
+    let sum: usize = entries.iter().map(|entry| ref_state_bytes(entry)).sum();
+    // The map keys entries by ref id, keeps the order list and a stable-node key per minted ref.
+    sum.saturating_mul(2)
+        .saturating_add(std::mem::size_of::<RefMap>())
+}
+
+fn observation_state_bytes(
+    text: &str,
+    url: &str,
+    coverage: &SnapshotCoverage,
+    frames: &[FrameSpan],
+) -> usize {
+    let frame_bytes: usize = frames
+        .iter()
+        .map(|span| {
+            std::mem::size_of::<FrameSpan>()
+                + span.frame_id.as_ref().map_or(0, |frame| frame.0.len())
+                + span
+                    .owner
+                    .parent
+                    .as_ref()
+                    .map_or(0, |frame| frame.0.len())
+        })
+        .sum();
+    let error_bytes: usize = coverage
+        .frame_errors
+        .iter()
+        .map(|error| {
+            std::mem::size_of::<FrameError>()
+                + error.frame_id.as_ref().map_or(0, |frame| frame.0.len())
+                + error
+                    .owner
+                    .as_ref()
+                    .and_then(|owner| owner.parent.as_ref())
+                    .map_or(0, |frame| frame.0.len())
+        })
+        .sum();
+    std::mem::size_of::<SnapshotObservation>()
+        + text.len()
+        + url.len()
+        + frame_bytes
+        + error_bytes
+}
+
+fn observation_bytes(observation: &SnapshotObservation) -> usize {
+    observation_state_bytes(
+        &observation.text,
+        observation.url.as_deref().unwrap_or(""),
+        &observation.coverage,
+        &observation.frames,
+    )
+}
+
+fn scope_state_bytes(scope: Option<&RefScope>) -> usize {
+    scope.map_or(0, |scope| {
+        std::mem::size_of::<RefScope>() + scope.url.len() + scope.document_id.len()
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct SnapshotResult {
@@ -181,6 +299,12 @@ pub struct Observer {
     page_id: PageId,
     state: Arc<Mutex<ObserverState>>,
     access: Option<Arc<PageAccess>>,
+    /// Combined baseline/refs/scope byte budget; `0` disables it.
+    max_state_bytes: usize,
+    /// Estimated bytes this observer currently retains (shared by bound wrappers).
+    retained_state_bytes: Arc<AtomicUsize>,
+    /// Times a commit had to drop the baseline or reset refs past the byte budget.
+    state_resets: Arc<AtomicU64>,
 }
 
 impl Observer {
@@ -192,7 +316,44 @@ impl Observer {
             page_id,
             state: Arc::new(Mutex::new(ObserverState::default())),
             access: None,
+            max_state_bytes: configured_state_bytes(),
+            retained_state_bytes: Arc::new(AtomicUsize::new(0)),
+            state_resets: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// A bound observer over the same page/state with a different retained snapshot state byte
+    /// budget (`0` disables it).
+    #[must_use]
+    pub fn with_state_budget(&self, bytes: usize) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            frames: self.frames.clone(),
+            page_id: self.page_id.clone(),
+            state: Arc::clone(&self.state),
+            access: self.access.clone(),
+            max_state_bytes: bytes,
+            retained_state_bytes: Arc::clone(&self.retained_state_bytes),
+            state_resets: Arc::clone(&self.state_resets),
+        }
+    }
+
+    /// Estimated bytes of baseline text, refs and scope this observer currently retains.
+    #[must_use]
+    pub fn retained_state_bytes(&self) -> usize {
+        self.retained_state_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Commits that dropped the baseline or reset refs because the byte budget was exceeded.
+    #[must_use]
+    pub fn state_resets_total(&self) -> u64 {
+        self.state_resets.load(Ordering::Relaxed)
+    }
+
+    /// This observer's retained state byte budget; `0` means unbounded.
+    #[must_use]
+    pub fn state_byte_budget(&self) -> usize {
+        self.max_state_bytes
     }
 
     pub(crate) fn with_access(&self, access: Arc<PageAccess>) -> Self {
@@ -202,6 +363,9 @@ impl Observer {
             page_id: self.page_id.clone(),
             state: self.state.clone(),
             access: Some(access),
+            max_state_bytes: self.max_state_bytes,
+            retained_state_bytes: Arc::clone(&self.retained_state_bytes),
+            state_resets: Arc::clone(&self.state_resets),
         }
     }
 
@@ -629,12 +793,55 @@ impl Observer {
         })
     }
 
+    /// Commits the full capture as baseline and refs, under the observer's byte budget. The
+    /// old baseline is taken and dropped before the new one is built, so the two full texts do
+    /// not sit together; if the new state exceeds the budget, the baseline is dropped first
+    /// (the next diff returns the whole page) and refs are reset only when they alone do not fit.
     async fn commit(&self, result: &CaptureResult) {
         let mut state = self.state.lock().await;
-        state.baseline = Some(result.observation());
-        state.baseline_arrangement = Some(result.refs.arrangement());
-        state.refs = result.refs.clone();
-        state.ref_scope = result.scope.clone();
+        let old_baseline = state.baseline.take();
+        state.baseline_arrangement = None;
+        drop(old_baseline);
+
+        let observation_bytes = observation_state_bytes(
+            &result.text,
+            &result.url,
+            &result.coverage,
+            &result.frames,
+        );
+        let refs_bytes = refs_state_bytes(&result.refs);
+        let scope_bytes = scope_state_bytes(result.scope.as_ref());
+        let cap = self.max_state_bytes;
+        let keep_baseline = cap == 0
+            || observation_bytes
+                .saturating_add(refs_bytes)
+                .saturating_add(scope_bytes)
+                <= cap;
+        let keep_refs = keep_baseline
+            || cap == 0
+            || refs_bytes.saturating_add(scope_bytes) <= cap;
+
+        let mut retained = 0usize;
+        if keep_baseline {
+            state.baseline = Some(result.observation());
+            state.baseline_arrangement = Some(result.refs.arrangement());
+            retained = retained.saturating_add(observation_bytes);
+        }
+        if keep_refs {
+            state.refs = result.refs.clone();
+            state.ref_scope = result.scope.clone();
+            retained = retained
+                .saturating_add(refs_bytes)
+                .saturating_add(scope_bytes);
+        } else {
+            state.refs = RefMap::new();
+            state.ref_scope = None;
+        }
+        self.retained_state_bytes
+            .store(retained, Ordering::Relaxed);
+        if !keep_baseline || !keep_refs {
+            self.state_resets.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     async fn refs_for_capture(&self, state: &MainFrameState) -> RefMap {
@@ -2421,6 +2628,44 @@ mod tests {
         assert_eq!(diff.removed, 0);
         assert!(diff.text.contains("+   button \"Cancel\" [ref=e2]"));
         assert!(!diff.text.contains("+   paragraph \"Intro\""));
+        Ok(())
+    }
+
+    /// Under the observer's byte budget the old baseline goes before the new one is cloned; a
+    /// tight budget drops only the baseline so next diff is whole while refs still resolve, and
+    /// a budget below the refs resets them too. Both paths count the reset.
+    #[tokio::test]
+    async fn observer_state_budget_drops_baseline_then_resets_refs() -> Result<(), CoreError> {
+        let state = harness_state(vec![root_with(&["2"]), ax_button("2", "A", 1)]);
+        let (_connection, observer) = observer_harness(state).await?;
+        let unlimited = observer.with_state_budget(0);
+        let first = unlimited.snapshot().await?;
+        assert_eq!(first.text, "- button \"A\" [ref=e1]");
+        let total = unlimited.retained_state_bytes();
+        assert!(total > 0);
+        assert_eq!(unlimited.state_resets_total(), 0);
+
+        let tight = unlimited.with_state_budget(total - 1);
+        let second = tight.snapshot().await?;
+        assert_eq!(second.text, first.text);
+        assert!(tight.retained_state_bytes() <= total - 1);
+        assert_eq!(tight.state_resets_total(), 1);
+        assert!(
+            !tight.last_refs().await.is_empty(),
+            "refs still fit without the baseline"
+        );
+        let diff = tight.diff().await?;
+        assert!(diff.changed, "no baseline kept, so the next diff is whole");
+        assert!(diff.added >= 1);
+
+        let state = harness_state(vec![root_with(&["2"]), ax_button("2", "A", 1)]);
+        let (_connection, tiny) = observer_harness(state).await?;
+        let tiny = tiny.with_state_budget(1);
+        let snapshot = tiny.snapshot().await?;
+        assert_eq!(snapshot.text, "- button \"A\" [ref=e1]");
+        assert_eq!(tiny.retained_state_bytes(), 0);
+        assert_eq!(tiny.state_resets_total(), 1);
+        assert!(tiny.last_refs().await.is_empty());
         Ok(())
     }
 }
