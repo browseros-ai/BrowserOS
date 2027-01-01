@@ -396,11 +396,12 @@ impl AppState {
         );
         sessions.set_target_bindings(targets.clone());
         let tab_registry = TabRegistry::new(session_tabs.clone(), sessions.ownership());
-        let browser = BrowserService::new(
+        let browser = BrowserService::new_with_accessibility(
             config.cdp_port,
             sessions.ownership(),
             tab_registry.clone(),
             config.native.capabilities,
+            config.behavior.accessibility.domain(),
         );
         let live_recordings = LiveRecordingBus::new();
         let recording_ingest = RecordingIngestService::new(

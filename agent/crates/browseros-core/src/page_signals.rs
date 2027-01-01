@@ -6,7 +6,7 @@ use browseros_cdp::CdpEvent;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, watch};
@@ -18,6 +18,18 @@ const SUMMARY_TEXT_MAX_CHARS: usize = 240;
 /// Slack between this process's clock and the browser's console timestamps when a
 /// [`ConsoleMark`] decides whether an entry was logged after the mark.
 const CONSOLE_MARK_SKEW_US: u64 = 50_000;
+/// Frame document rows kept per page (`NEO_PAGE_SIGNAL_FRAME_DOCS_CAP`; `0` disables the cap).
+const DEFAULT_FRAME_DOCUMENTS_CAP: usize = 1_024;
+
+fn frame_documents_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NEO_PAGE_SIGNAL_FRAME_DOCS_CAP")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_FRAME_DOCUMENTS_CAP)
+    })
+}
 
 /// Where an action started in a page's console history: entries pushed after `sequence` and,
 /// when the browser stamped them, logged after `logged_after_us` (microseconds since epoch).
@@ -169,6 +181,8 @@ struct PageSignalState {
     /// report on sessions of their own and never land here; same-process ones leave on
     /// `Page.frameDetached`.
     frame_documents: HashMap<String, FrameDocument>,
+    /// Insertion order for `frame_documents`, used to evict the oldest row at the cap.
+    frame_document_order: VecDeque<String>,
     /// The latest `Page.domContentEventFired`, which Chromium sends only for the root frame.
     content_loaded: Option<u64>,
     next_document_sequence: u64,
@@ -260,15 +274,23 @@ impl PageSignals {
             let Some(page_id) = state.sessions.remove(session_id) else {
                 return;
             };
-            state
-                .pages
-                .get_mut(&page_id)
-                .and_then(|page| page.pending_dialog.take())
-                .is_some()
+            match state.pages.get_mut(&page_id) {
+                Some(page) => {
+                    page.frame_documents.clear();
+                    page.frame_document_order.clear();
+                    page.pending_dialog.take().is_some()
+                }
+                None => false,
+            }
         };
         if cleared {
             self.notify_dialog_changed();
         }
+    }
+
+    /// The page a session currently maps to, before `detach_session` forgets it.
+    pub(crate) fn page_for_session(&self, session_id: &SessionId) -> Option<PageId> {
+        self.state().sessions.get(session_id).cloned()
     }
 
     pub fn forget_page(&self, page_id: &PageId) {
@@ -604,6 +626,7 @@ impl PageSignals {
                     event.params.get("frameId").and_then(Value::as_str),
                 ) {
                     page.frame_documents.remove(frame);
+                    page.frame_document_order.retain(|queued| queued != frame);
                 }
             }
             _ => {}
@@ -758,8 +781,21 @@ fn frame_document<'a>(page: &'a mut PageSignalState, event: &CdpEvent) -> &'a mu
         .get("frameId")
         .or_else(|| event.params.pointer("/frame/id"))
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    page.frame_documents.entry(frame.to_string()).or_default()
+        .unwrap_or_default()
+        .to_string();
+    if !page.frame_documents.contains_key(&frame) {
+        let cap = frame_documents_cap();
+        if cap > 0 {
+            while page.frame_documents.len() >= cap {
+                let Some(oldest) = page.frame_document_order.pop_front() else {
+                    break;
+                };
+                page.frame_documents.remove(&oldest);
+            }
+        }
+        page.frame_document_order.push_back(frame.clone());
+    }
+    page.frame_documents.entry(frame).or_default()
 }
 
 fn dialog_from_params(params: &Value) -> PageDialog {

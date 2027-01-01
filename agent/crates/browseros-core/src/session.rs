@@ -63,11 +63,13 @@ pub struct BrowserSession {
     pub page_signals: Arc<PageSignals>,
     pub windows: Arc<WindowManager>,
     frames: Arc<FrameRegistry>,
-    observers: Mutex<HashMap<PageId, Arc<Observer>>>,
+    observers: std::sync::Mutex<HashMap<PageId, Arc<Observer>>>,
     /// Per-profile single-flight gate for lazy normal-window creation across concurrent views.
-    profile_window_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
+    /// Weak so entries for profiles nobody is creating/loading drop at the next lookup.
+    profile_window_locks:
+        std::sync::Mutex<HashMap<crate::BrowserProfileId, Weak<Mutex<()>>>>,
     /// Per-profile single-flight gate for deferred Default loading across concurrent views.
-    profile_load_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
+    profile_load_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Weak<Mutex<()>>>>,
     /// Retained ordinary normal window per profile so focus changes do not bounce placement.
     profile_placements:
         std::sync::Mutex<HashMap<crate::BrowserProfileId, RetainedProfilePlacement>>,
@@ -111,6 +113,7 @@ impl BrowserSession {
                 hooks,
                 native,
                 accessibility,
+                session.clone(),
             )
         });
         Self::spawn_detach_listener(session.clone());
@@ -124,6 +127,7 @@ impl BrowserSession {
         hooks: BrowserSessionHooks,
         native: NativeCapabilities,
         accessibility: AccessibilityDomain,
+        session_weak: Weak<BrowserSession>,
     ) -> Self {
         let file_transfers = crate::file_transfers::TransferState::new(connection.clone());
         let frames = FrameRegistry::with_accessibility(connection.clone(), accessibility);
@@ -155,8 +159,16 @@ impl BrowserSession {
         };
         let detach_hook = {
             let page_signals = page_signals.clone();
+            let session_weak = session_weak.clone();
             let user_hook = hooks.page_manager.on_page_detached.clone();
             Arc::new(move |page_id: PageId, tab: TabId, target: TargetId| {
+                if let Some(session) = session_weak.upgrade() {
+                    session
+                        .observers
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .remove(&page_id);
+                }
                 page_signals.forget_page(&page_id);
                 if let Some(user_hook) = &user_hook {
                     user_hook(page_id, tab, target);
@@ -182,23 +194,27 @@ impl BrowserSession {
             page_signals,
             windows,
             frames,
-            observers: Mutex::new(HashMap::new()),
+            observers: std::sync::Mutex::new(HashMap::new()),
             profile_window_locks: std::sync::Mutex::new(HashMap::new()),
             profile_load_locks: std::sync::Mutex::new(HashMap::new()),
             profile_placements: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    /// Returns the shared single-flight lock for lazy window creation in `profile`.
+    /// Returns the shared single-flight lock for lazy window creation in `profile`. The map
+    /// holds weak references and prunes dead entries, so idle profiles do not accumulate.
     pub(crate) fn profile_window_lock(&self, profile: &crate::BrowserProfileId) -> Arc<Mutex<()>> {
         let mut locks = self
             .profile_window_locks
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        locks
-            .entry(profile.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(profile).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(profile.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Returns the shared single-flight lock for deferred Default loading of `profile`.
@@ -207,10 +223,13 @@ impl BrowserSession {
             .profile_load_locks
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        locks
-            .entry(profile.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(profile).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(profile.clone(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Returns the retained ordinary placement window for `profile` when it matches the live
@@ -221,14 +240,23 @@ impl BrowserSession {
         epoch: u64,
         context_id: &crate::BrowserContextId,
     ) -> Option<crate::WindowId> {
-        let placements = self
+        let mut placements = self
             .profile_placements
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        placements.get(profile).and_then(|retained| {
+        placements.retain(|_, retained| retained.epoch >= epoch);
+        let matched = placements.get(profile).and_then(|retained| {
             (retained.epoch == epoch && &retained.context_id == context_id)
                 .then_some(retained.window_id)
-        })
+        });
+        if matched.is_none()
+            && placements
+                .get(profile)
+                .is_some_and(|retained| retained.epoch == epoch)
+        {
+            placements.remove(profile);
+        }
+        matched
     }
 
     /// Records the ordinary placement window for `profile` at `epoch` and `context_id`.
@@ -243,6 +271,13 @@ impl BrowserSession {
             .profile_placements
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        placements.retain(|_, retained| retained.epoch >= epoch);
+        if placements
+            .get(profile)
+            .is_some_and(|retained| retained.epoch > epoch)
+        {
+            return;
+        }
         placements.insert(
             profile.clone(),
             RetainedProfilePlacement {
@@ -281,7 +316,10 @@ impl BrowserSession {
     }
 
     pub async fn observe(&self, page_id: PageId) -> Arc<Observer> {
-        let mut observers = self.observers.lock().await;
+        let mut observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Some(observer) = observers.get(&page_id) {
             return observer.clone();
         }
@@ -292,6 +330,42 @@ impl BrowserSession {
         ));
         observers.insert(page_id, observer.clone());
         observer
+    }
+
+    /// Number of cached per-page observers (for lifecycle tests and memory gauges).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cached_observer_count(&self) -> usize {
+        self.observers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+
+    /// Live weak profile single-flight locks still in the cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cached_profile_lock_count(&self, load: bool) -> usize {
+        let locks = if load {
+            &self.profile_load_locks
+        } else {
+            &self.profile_window_locks
+        };
+        let mut locks = locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        locks.len()
+    }
+
+    /// Retained ordinary profile placements (stale epochs are pruned on lookup/retain).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cached_profile_placement_count(&self) -> usize {
+        self.profile_placements
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
     }
 
     pub async fn input(&self, page_id: PageId) -> Input {
@@ -481,7 +555,15 @@ impl BrowserSession {
     /// signal and file-transfer registry locks, so no code may hold one of those locks across a
     /// send on this session's connection.
     pub(crate) async fn forget_session(&self, session_id: &SessionId) {
+        let page_id = self.page_signals.page_for_session(session_id);
         self.page_signals.detach_session(session_id);
+        if let Some(page_id) = page_id {
+            self.observers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&page_id);
+        }
+        crate::page_js::forget_session_cache(session_id);
         self.file_transfers.forget_session(session_id);
         self.pages.detach_session(session_id).await;
         self.frames.forget_session(session_id).await;
@@ -833,5 +915,74 @@ mod tests {
             assert_eq!(enabled, expected, "{name}");
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_session_releases_its_observer_and_page_js_caches()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([]);
+        connection.always(
+            "Browser.getTabs",
+            json!({ "tabs": [{
+                "tabId": 7, "targetId": "target-7", "url": "https://example.com",
+                "title": "Example", "isActive": true, "isLoading": false, "loadProgress": 1.0,
+                "isPinned": false, "isHidden": false, "windowId": 3
+            }] }),
+        )?;
+        for method in [
+            "Page.enable",
+            "DOM.enable",
+            "Target.setAutoAttach",
+            "Runtime.runIfWaitingForDebugger",
+        ] {
+            connection.always(method, json!({}))?;
+        }
+        let session = BrowserSession::new_with_accessibility(
+            connection.clone(),
+            BrowserSessionHooks::default(),
+            NativeCapabilities::default(),
+            AccessibilityDomain::Off,
+        );
+        let pages = session.pages.list().await?;
+        let page_id = pages.first().ok_or("no listed page")?.page_id.clone();
+        let page_session = session.pages.get_session(page_id.clone()).await?.session_id;
+        let _observer = session.observe(page_id.clone()).await;
+        assert_eq!(session.cached_observer_count(), 1);
+        session.forget_session(&page_session).await;
+        assert_eq!(session.cached_observer_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_locks_and_stale_placements_drop_dead_and_old_entries() {
+        let connection = TestConnection::new([]);
+        let session = BrowserSession::new(connection, BrowserSessionHooks::default());
+        let profile = crate::BrowserProfileId("eng".into());
+        let lock = session.profile_window_lock(&profile);
+        assert_eq!(session.cached_profile_lock_count(false), 1);
+        drop(lock);
+        // A new lookup prunes the dead weak entry before inserting its replacement.
+        let lock = session.profile_window_lock(&profile);
+        assert_eq!(session.cached_profile_lock_count(false), 1);
+        drop(lock);
+        let load = session.profile_load_lock(&profile);
+        assert_eq!(session.cached_profile_lock_count(true), 1);
+        drop(load);
+        assert_eq!(session.cached_profile_lock_count(true), 0);
+
+        let context = crate::BrowserContextId::from("ctx-1".to_string());
+        let window = crate::WindowId::from(1);
+        session.retain_profile_placement(&profile, 4, context.clone(), window);
+        assert_eq!(session.cached_profile_placement_count(), 1);
+        assert_eq!(
+            session.retained_profile_placement(&profile, 4, &context),
+            Some(window)
+        );
+        // A newer epoch prunes the stale placement.
+        assert_eq!(
+            session.retained_profile_placement(&profile, 5, &context),
+            None
+        );
+        assert_eq!(session.cached_profile_placement_count(), 0);
     }
 }

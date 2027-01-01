@@ -51,6 +51,7 @@ pub struct BrowserService {
     /// than this service keeping a second copy of that answer.
     client: Arc<RwLock<Option<CdpClient>>>,
     tab_registry: Arc<TabRegistry>,
+    accessibility: AccessibilityDomain,
     cancel: CancellationToken,
 }
 
@@ -61,6 +62,24 @@ impl BrowserService {
         ownership: Arc<PageOwnership>,
         tab_registry: Arc<TabRegistry>,
         native: NativeCapabilities,
+    ) -> Arc<Self> {
+        Self::new_with_accessibility(
+            cdp_port,
+            ownership,
+            tab_registry,
+            native,
+            AccessibilityDomain::Enabled,
+        )
+    }
+
+    /// Builds the service with the host's accessibility-domain policy (`[browser] accessibility`).
+    #[must_use]
+    pub fn new_with_accessibility(
+        cdp_port: u16,
+        ownership: Arc<PageOwnership>,
+        tab_registry: Arc<TabRegistry>,
+        native: NativeCapabilities,
+        accessibility: AccessibilityDomain,
     ) -> Arc<Self> {
         let (state_tx, _) = watch::channel(BrowserConnectionState {
             connected: false,
@@ -77,6 +96,7 @@ impl BrowserService {
             session: Arc::new(RwLock::new(None)),
             client: Arc::new(RwLock::new(None)),
             tab_registry,
+            accessibility,
             cancel: CancellationToken::new(),
         })
     }
@@ -193,7 +213,7 @@ impl BrowserService {
                 },
             },
             self.native,
-            AccessibilityDomain::Enabled,
+            self.accessibility,
         );
         if let Err(error) = self
             .tab_registry

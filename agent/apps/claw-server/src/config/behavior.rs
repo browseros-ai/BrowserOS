@@ -37,6 +37,11 @@ pub struct Behavior {
     /// How long a run may wait for a concurrency slot before failing with a typed
     /// `queue_timeout` and retry hint.
     pub run_queue_timeout: Duration,
+    /// Whether page/OOPIF sessions keep a live Blink accessibility tree
+    /// (`browseros_core::AccessibilityDomain`). `never` and `auto` attach with the domain off:
+    /// `Accessibility.getFullAXTree` still builds the tree on demand for snapshots/refs, while
+    /// skipping eager tree construction for pages that are never read. Rollback: `always`.
+    pub accessibility: AccessibilityMode,
 }
 
 impl Default for Behavior {
@@ -52,6 +57,45 @@ impl Default for Behavior {
             run_policy: browseros_mcp::RunPolicy::default(),
             run_max_concurrent: NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN),
             run_queue_timeout: Duration::from_secs(15),
+            accessibility: AccessibilityMode::default(),
+        }
+    }
+}
+
+/// When the desktop session enables Chromium's `Accessibility` domain (`[browser] accessibility`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessibilityMode {
+    /// Do not eagerly enable the domain; Blink answers `getFullAXTree` on demand. Default.
+    Auto,
+    /// Keep the accessibility tree live on every attached page and OOPIF (pre-policy behaviour).
+    Always,
+    /// Never enable the domain; tree reads still build and return it on demand.
+    Never,
+}
+
+impl Default for AccessibilityMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl AccessibilityMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// The domain setting handed to `browseros_core::BrowserSession`.
+    #[must_use]
+    pub fn domain(self) -> browseros_core::AccessibilityDomain {
+        match self {
+            Self::Always => browseros_core::AccessibilityDomain::Enabled,
+            Self::Auto | Self::Never => browseros_core::AccessibilityDomain::Off,
         }
     }
 }
@@ -204,6 +248,14 @@ const KNOBS: &[Knob] = &[
             Ok(())
         },
     },
+    Knob {
+        section: "browser",
+        key: "accessibility",
+        apply: |behavior, value| {
+            behavior.accessibility = named(value)?;
+            Ok(())
+        },
+    },
 ];
 
 /// Decodes a knob whose values are names. Decoding the enum straight from the value would also
@@ -318,6 +370,36 @@ mod tests {
             key: key.to_string(),
             reason: reason.to_string(),
         }
+    }
+
+    #[test]
+    fn browser_accessibility_is_configurable_and_keeps_get_full_ax_tree_working()
+    -> Result<(), toml::de::Error> {
+        use super::AccessibilityMode;
+        let defaults = Behavior::default();
+        assert_eq!(defaults.accessibility, AccessibilityMode::Auto);
+        assert_eq!(defaults.accessibility.domain(), browseros_core::AccessibilityDomain::Off);
+        for (raw, mode) in [
+            ("auto", AccessibilityMode::Auto),
+            ("always", AccessibilityMode::Always),
+            ("never", AccessibilityMode::Never),
+        ] {
+            let applied = read(
+                &format!("[browser]\naccessibility = \"{raw}\"\n"),
+                defaults,
+            )?;
+            assert!(applied.ignored.is_empty(), "{:?}", applied.ignored);
+            assert_eq!(applied.behavior.accessibility, mode);
+            assert_eq!(mode.as_str(), raw);
+        }
+        assert_eq!(
+            AccessibilityMode::Always.domain(),
+            browseros_core::AccessibilityDomain::Enabled
+        );
+        let invalid = read("[browser]\naccessibility = \"sometimes\"\n", defaults)?;
+        assert_eq!(invalid.behavior, defaults);
+        assert_eq!(invalid.ignored[0].key, "browser.accessibility");
+        Ok(())
     }
 
     #[test]
