@@ -228,7 +228,7 @@ fn parse_bytes(raw: &str) -> Option<usize> {
     if lower.is_empty() {
         return None;
     }
-    let suffixes: [(&str, usize); 12] = [
+    let suffixes: [(&str, usize); 11] = [
         ("gib", 1024 * 1024 * 1024),
         ("gb", 1024 * 1024 * 1024),
         ("g", 1024 * 1024 * 1024),
@@ -239,7 +239,6 @@ fn parse_bytes(raw: &str) -> Option<usize> {
         ("kb", 1024),
         ("k", 1024),
         ("b", 1),
-        ("", 1),
         ("", 1),
     ];
     for (suffix, multiplier) in suffixes {
@@ -415,8 +414,9 @@ fn bound_notes_ingress(notes: Vec<String>) -> (Vec<String>, u64) {
 /// `trace.valueBytes`).
 fn finalize_notes(notes: Vec<String>, overflow: u64) -> Vec<String> {
     let redactor = default_redactor();
-    let mut kept: Vec<String> = notes
-        .into_iter()
+    let mut lines = notes.into_iter();
+    let mut kept: Vec<String> = lines
+        .by_ref()
         .take(MAX_NOTE_LINES)
         .map(|line| {
             if line.len() > MAX_NOTE_LINE_BYTES {
@@ -430,6 +430,8 @@ fn finalize_notes(notes: Vec<String>, overflow: u64) -> Vec<String> {
             }
         })
         .collect();
+    let dropped = u64::try_from(lines.count()).unwrap_or(u64::MAX);
+    let overflow = overflow.saturating_add(dropped);
     if overflow > 0 {
         kept.push(format!("…[+{overflow} lines]"));
     }
@@ -2217,7 +2219,8 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::{
-        TraceRecordEvent, TraceSink, WriterConfig, parse_bytes, parse_count, spawn_writer,
+        TraceRecordEvent, TraceSink, WriterConfig, finalize_notes, parse_bytes, parse_count,
+        spawn_writer,
     };
     use crate::{
         Delivery, Effect, EpochMillis, OperationEnded, OperationId, OperationKind,
@@ -2802,6 +2805,49 @@ mod tests {
             row.result_truncated,
             "a value bounded only by the end redactor keeps its flag"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_notes_counts_lines_dropped_by_the_line_cap() {
+        let notes: Vec<String> = (0..70).map(|index| format!("line-{index}")).collect();
+        let kept = finalize_notes(notes, 0);
+        assert_eq!(kept.len(), 65, "64 kept lines and the overflow marker");
+        assert_eq!(kept[0], "line-0");
+        assert_eq!(kept[63], "line-63");
+        assert_eq!(kept[64], "…[+6 lines]");
+
+        let kept = finalize_notes((0..66).map(|index| format!("line-{index}")).collect(), 4);
+        assert_eq!(kept.len(), 65);
+        assert_eq!(kept[64], "…[+6 lines]");
+    }
+
+    #[tokio::test]
+    async fn notes_overflow_accumulates_across_calls_and_bounds_kept_lines()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, store, sink) = writer().await;
+        let run = RunId::new();
+        let op = OperationId::new(run, 1);
+        sink.run_started(started(run, "x".into(), None));
+        sink.op_started(op_start(op, "page.title", serde_json::Value::Null));
+        sink.op_notes(op, (0..50).map(|index| format!("first-{index}")).collect());
+        sink.op_notes(op, (0..50).map(|index| format!("second-{index}")).collect());
+        sink.op_ended(op_end(op, None));
+        sink.run_ended(RunEnded {
+            id: run,
+            status: RunStatus::Ok,
+            error: None,
+            result: None,
+            replay: None,
+            at: EpochMillis::from_millis(4),
+        });
+        sink.flush().await?;
+
+        let row = store.operation(op).await?.ok_or("operation missing")?;
+        assert_eq!(row.notes.len(), 65, "64 kept lines and the counted marker");
+        assert_eq!(row.notes[0], "first-0");
+        assert_eq!(row.notes[63], "second-13");
+        assert_eq!(row.notes[64], "…[+36 lines]");
         Ok(())
     }
 
