@@ -2736,6 +2736,39 @@ async fn unbound_creation_origin_uses_creation_epoch_after_an_earlier_reconnect(
     Ok(())
 }
 
+/// A root tab projection validates the scope once after its listing read: the listing's
+/// own `list_pages` pass is the post-dispatch check, not a second pass before it.
+#[tokio::test]
+async fn root_create_tab_projection_validates_once_after_listing() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let counts = |native: &Native| {
+        (
+            native.calls("Browser.getProfiles").len(),
+            native.calls("Browser.getWindows").len(),
+            native.calls("Browser.getTabs").len(),
+        )
+    };
+    let before = counts(&native);
+    let created = scoped
+        .cdp("Browser.createTab", json!({"url":"about:blank"}), None)
+        .await?;
+    assert_eq!(created["tab"]["targetId"], "target-5");
+    let after = counts(&native);
+    assert_eq!(
+        after.0 - before.0,
+        2,
+        "scope before dispatch and after listing"
+    );
+    assert_eq!(
+        after.1 - before.1,
+        2,
+        "scope before dispatch and after listing"
+    );
+    assert_eq!(after.2 - before.2, 1, "projection listing");
+    Ok(())
+}
+
 #[tokio::test]
 async fn bound_facade_close_uses_exclusive_native_target_selector() -> TestResult {
     let native = Native::new();

@@ -977,10 +977,18 @@ impl BrowserView {
 
     async fn finish_root_reply(&self, method: &str, result: Value) -> Result<Value, CoreError> {
         // Closing one's own strict pin is allowed, but all later calls must fail closed.
+        // Tab projections validate inside `project_reply` after the listing read, which is
+        // strictly later than this pass; still validate the empty reply path there.
         let live = if method != "Browser.closeWindow"
             && method != "Browser.closeTab"
             && method != "Browser.closeTabGroup"
-        {
+            && !matches!(
+                method,
+                "Browser.getTabInfo"
+                    | "Browser.getActiveTab"
+                    | "Browser.createTab"
+                    | "Browser.moveTab"
+            ) {
             self.validate_live().await?
         } else {
             None
@@ -1090,8 +1098,12 @@ impl BrowserView {
             | "Browser.createTab"
             | "Browser.moveTab" => {
                 if result["tab"].is_null() {
+                    self.validate_live().await?;
                     return Ok(result);
                 }
+                // `list_pages` validates live after reading the tab listing: that later scope
+                // read is this reply's post-dispatch admission check, so `finish_root_reply`
+                // does not spend another profile/window pass before it.
                 let listing = self.list_pages().await?;
                 let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
                 if !listing.pages.iter().any(|page| {
