@@ -4,14 +4,16 @@
 //! neo-bench can read the trace's per-operation durations (`GET /v1/runs/{id}`).
 //! Prints one JSON line once ready:
 //!   {"mcpUrl":"...","hostApi":"http://127.0.0.1:<port>","hostTokenFile":"...","memoryUrl":"http://127.0.0.1:<port>/memory"}
-//! Serves until SIGTERM or Ctrl-C. State lives in a temp dir removed at exit. `memoryUrl` serves
-//! the server-side memory window sampler (`GET /memory`, `POST /memory/reset`; see `memory.rs`).
+//! Serves until SIGTERM or Ctrl-C. State lives in a process-owned subdirectory of
+//! `NEO_BENCH_STATE_DIR` (or the system temp dir), removed at exit without touching any sibling
+//! files in the caller-selected base. `memoryUrl` serves the server-side memory window sampler
+//! (`GET /memory`, `POST /memory/reset`; see `memory.rs`).
 
 mod memory;
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,14 +26,47 @@ fn free_port() -> Result<u16, Box<dyn std::error::Error>> {
     Ok(listener.local_addr()?.port())
 }
 
+/// A process-owned directory under the caller-selected state base. Cleanup removes only this
+/// directory, so pointing `NEO_BENCH_STATE_DIR` at a directory that also holds unrelated files
+/// cannot delete them when the server exits.
+struct OwnedState {
+    path: PathBuf,
+}
+
+impl OwnedState {
+    fn create_in(base: &Path) -> std::io::Result<Self> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = base.join(format!(
+            "neo-bench-server-{}-{stamp:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn state_base() -> PathBuf {
+    std::env::var_os("NEO_BENCH_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let state = std::env::var_os("NEO_BENCH_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("neo-bench-server-{}", std::process::id()))
-        });
-    std::fs::create_dir_all(&state)?;
+    let owned_state = OwnedState::create_in(&state_base())?;
+    let state = owned_state.path().to_path_buf();
 
     // A throwaway host API token: 48 visible ASCII bytes, unique per process start.
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -93,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&state);
+    drop(owned_state);
     Ok(())
 }
 
@@ -108,4 +143,39 @@ async fn probe_ready(address: std::net::SocketAddr) -> bool {
     let mut body = String::new();
     let _ = stream.read_to_string(&mut body).await;
     body.starts_with("HTTP/1.1 200")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OwnedState;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cleanup_removes_only_the_benchmark_owned_subdirectory() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "neo-bench-cleanup-test-{}-{stamp:x}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).unwrap_or_else(|error| panic!("create base: {error}"));
+        let sentinel = base.join("caller-file");
+        fs::write(&sentinel, b"keep")
+            .unwrap_or_else(|error| panic!("write sentinel: {error}"));
+
+        let owned = OwnedState::create_in(&base)
+            .unwrap_or_else(|error| panic!("create owned state: {error}"));
+        assert_ne!(owned.path(), base.as_path());
+        assert!(owned.path().starts_with(&base));
+        let token = owned.path().join("host-token");
+        fs::write(&token, b"token").unwrap_or_else(|error| panic!("write token: {error}"));
+
+        drop(owned);
+        assert!(sentinel.exists(), "caller file must survive cleanup");
+        assert!(base.exists(), "caller-selected base directory must survive");
+        assert!(!token.exists(), "benchmark-owned state must be removed");
+        fs::remove_dir_all(&base).unwrap_or_else(|error| panic!("remove test base: {error}"));
+    }
 }
