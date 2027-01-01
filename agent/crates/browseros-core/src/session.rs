@@ -12,7 +12,7 @@ use crate::{
     },
     windows::WindowManager,
 };
-use browseros_cdp::{CdpError, CdpEvent, RawReply};
+use browseros_cdp::{CdpError, CdpEvent, RawReply, TargetedReceiver};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{
@@ -452,6 +452,21 @@ impl BrowserSession {
         self.connection.events_targeted(method)
     }
 
+    /// See [`crate::connection::CdpConnection::events_targeted_bounded`].
+    #[must_use]
+    pub fn cdp_events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        self.connection.events_targeted_bounded(method)
+    }
+
+    /// See [`crate::connection::CdpConnection::events_targeted_bounded_counted`].
+    #[must_use]
+    pub fn cdp_events_targeted_bounded_counted(
+        &self,
+        method: &str,
+    ) -> (TargetedReceiver, u64) {
+        self.connection.events_targeted_bounded_counted(method)
+    }
+
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connection.is_connected()
@@ -676,6 +691,14 @@ impl CdpConnection for EvictingConnection {
 
     fn events_targeted_delivered(&self, method: &str) -> u64 {
         self.inner.events_targeted_delivered(method)
+    }
+
+    fn events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        self.inner.events_targeted_bounded(method)
+    }
+
+    fn events_targeted_bounded_counted(&self, method: &str) -> (TargetedReceiver, u64) {
+        self.inner.events_targeted_bounded_counted(method)
     }
 
     fn is_connected(&self) -> bool {
