@@ -1094,6 +1094,7 @@ pub fn spawn_writer(
         config,
         runs: HashMap::new(),
         open_run_bytes: 0,
+        activity_clock: 0,
         stats,
         dropped,
         lost_since_flush: None,
@@ -1128,12 +1129,15 @@ struct OpenRun {
     pending: u32,
     /// Last event this run took; the TTL sweep compares it against wall time.
     last_activity: TimerInstant,
+    /// Writer-local tick of the last event, breaking `last_activity` ties when the host clock
+    /// is too coarse to tell two events apart.
+    activity_seq: u64,
 }
 
 impl OpenRun {
     /// A run the writer has seen no start of: no code and no host data to store.
-    fn unseen(task: Option<TaskId>) -> Self {
-        Self::new(task, None, false, None)
+    fn unseen(task: Option<TaskId>, activity_seq: u64) -> Self {
+        Self::new(task, None, false, None, activity_seq)
     }
 
     fn new(
@@ -1141,6 +1145,7 @@ impl OpenRun {
         code: Option<String>,
         code_cut: bool,
         host_data: Option<Value>,
+        activity_seq: u64,
     ) -> Self {
         Self {
             task,
@@ -1152,6 +1157,7 @@ impl OpenRun {
             tabs: TouchedTabs::default(),
             pending: 0,
             last_activity: TimerInstant::now(),
+            activity_seq,
         }
     }
 
@@ -1171,8 +1177,9 @@ impl OpenRun {
         )
     }
 
-    fn touch(&mut self) {
+    fn touch(&mut self, activity_seq: u64) {
         self.last_activity = TimerInstant::now();
+        self.activity_seq = activity_seq;
     }
 }
 
@@ -1226,6 +1233,8 @@ struct Writer {
     runs: HashMap<RunId, OpenRun>,
     /// Sum of `OpenRun::total_bytes` over `runs`, maintained on every mutation.
     open_run_bytes: usize,
+    /// Monotonic tick for run activity, so eviction stays deterministic with a coarse clock.
+    activity_clock: u64,
     stats: Arc<WriterStats>,
     dropped: Arc<DroppedEvents>,
     /// Why a batch failed since the last flush reply, so that flush reports the loss.
@@ -1298,6 +1307,11 @@ impl Writer {
                 sink.backlog_bytes.fetch_sub(bytes, Ordering::Relaxed);
             }
         }
+    }
+
+    fn next_activity(&mut self) -> u64 {
+        self.activity_clock = self.activity_clock.wrapping_add(1);
+        self.activity_clock
     }
 
     fn sync_open_stats(&self) {
@@ -1471,11 +1485,13 @@ impl Writer {
                 if let Some(old) = self.runs.remove(&event.id) {
                     self.open_run_bytes = self.open_run_bytes.saturating_sub(old.total_bytes());
                 }
+                let activity_seq = self.next_activity();
                 let run = OpenRun::new(
                     event.task_id.clone(),
                     Some(event.code),
                     code_cut,
                     event.host_data,
+                    activity_seq,
                 );
                 self.open_run_bytes = self.open_run_bytes.saturating_add(run.total_bytes());
                 self.runs.insert(event.id, run);
@@ -1496,8 +1512,9 @@ impl Writer {
             } => {
                 let incoming = u64::try_from(notes.len()).unwrap_or(u64::MAX);
                 let mut delta = 0isize;
+                let activity_seq = self.next_activity();
                 if let Some(run) = self.runs.get_mut(&id.run) {
-                    run.touch();
+                    run.touch(activity_seq);
                     if let Some(open) = run.operations.get_mut(&id.seq) {
                         let before = open.total_bytes();
                         let room = MAX_NOTE_LINES.saturating_sub(open.notes.len());
@@ -1558,7 +1575,8 @@ impl Writer {
                 access: None,
             })
             .await?;
-            let run = OpenRun::unseen(None);
+            let activity_seq = self.next_activity();
+            let run = OpenRun::unseen(None, activity_seq);
             self.open_run_bytes = self.open_run_bytes.saturating_add(run.total_bytes());
             self.runs.insert(event.id.run, run);
         }
@@ -1636,8 +1654,9 @@ impl Writer {
         };
         let op_bytes = open.total_bytes();
         let mut task = None;
+        let activity_seq = self.next_activity();
         if let Some(run) = self.runs.get_mut(&event.id.run) {
-            run.touch();
+            run.touch(activity_seq);
             // The run-end shots go to the run's tabs as its record names them (`link_tab`): Neo's
             // own subscriptions (`trace_store::SUBSCRIPTIONS`, its listeners and event pump) and
             // frame reads (`trace_store::NEO_READS`) name a
@@ -1669,9 +1688,10 @@ impl Writer {
         result_cut: bool,
     ) -> Result<Option<TraceRecordEvent>, TraceError> {
         let mut removed_bytes = 0usize;
+        let activity_seq = self.next_activity();
         let mut open = match self.runs.get_mut(&event.id.run) {
             Some(run) => {
-                run.touch();
+                run.touch(activity_seq);
                 match run.operations.remove(&event.id.seq) {
                     Some(open) => {
                         removed_bytes = open.total_bytes();
@@ -1943,7 +1963,7 @@ impl Writer {
             .runs
             .iter()
             .filter(|(id, _)| Some(**id) != keep)
-            .min_by_key(|(_, run)| run.last_activity)
+            .min_by_key(|(_, run)| (run.last_activity, run.activity_seq))
             .map(|(id, _)| *id);
         let Some(victim) = victim else {
             return Ok(false);
