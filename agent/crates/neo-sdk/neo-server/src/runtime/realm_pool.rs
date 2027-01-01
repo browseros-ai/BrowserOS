@@ -13,7 +13,10 @@
 //! The pool is opportunistic: a caller never waits for a background builder. When no realm is
 //! ready, `run_script_with_pool` builds one on a blocking thread rather than on its worker, while
 //! the builders top up the warm target for the next run. That keeps the cold and burst paths off
-//! the async workers and never stalls a request behind another realm's setup.
+//! the async workers and never stalls a request behind another realm's setup. Build concurrency is
+//! capped at the CPUs available to the process (at most `MAX_READY`), with one permit reserved for
+//! foreground pool-miss runs so a burst can keep every core building without queueing requests
+//! behind background refills.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
@@ -32,11 +35,12 @@ pub(crate) struct RealmPool {
 
 struct PoolInner {
     state: StdMutex<PoolState>,
-    /// Most builder tasks allowed to build at once, so a burst does not put every core on
-    /// JavaScript setup while runs that already have realms are still working.
+    /// Most background builder tasks allowed to build at once. Kept below the total build
+    /// capacity when there is more than one CPU, leaving a build permit for pool-miss runs.
     max_builders: usize,
-    /// The shared bound on realm builds: background builders and pool-miss runs both hold one
-    /// permit while their blocking thread evaluates the realm.
+    /// The shared bound on concurrent realm builds: background builders and pool-miss runs both
+    /// hold one permit while their blocking thread evaluates the realm. Sized to the available
+    /// CPUs (up to `MAX_READY`) so a burst uses its cores instead of serializing realm setup.
     build_permits: Arc<Semaphore>,
 }
 
@@ -81,13 +85,17 @@ impl RealmPool {
     #[must_use]
     pub(crate) fn new() -> Self {
         let cpus = available_cpus();
+        let build_capacity = cpus.clamp(1, MAX_READY);
         Self::with_targets(
             cpus.saturating_mul(2).clamp(2, MAX_READY),
-            (cpus / 2).clamp(1, MAX_READY),
+            build_capacity.saturating_sub(1).max(1),
+            build_capacity,
         )
     }
 
-    fn with_targets(target: usize, max_builders: usize) -> Self {
+    fn with_targets(target: usize, max_builders: usize, build_capacity: usize) -> Self {
+        let max_builders = max_builders.clamp(1, MAX_READY);
+        let build_capacity = build_capacity.clamp(1, MAX_READY);
         Self {
             inner: Arc::new(PoolInner {
                 state: StdMutex::new(PoolState {
@@ -97,8 +105,8 @@ impl RealmPool {
                     target: target.clamp(2, MAX_READY),
                     active: 0,
                 }),
-                max_builders: max_builders.clamp(1, MAX_READY),
-                build_permits: Arc::new(Semaphore::new(max_builders.clamp(1, MAX_READY))),
+                max_builders,
+                build_permits: Arc::new(Semaphore::new(build_capacity)),
             }),
         }
     }
@@ -185,7 +193,16 @@ impl RealmPool {
 
     #[cfg(test)]
     pub(super) fn with_target_for_test(target: usize, max_builders: usize) -> Self {
-        Self::with_targets(target, max_builders)
+        Self::with_targets(target, max_builders, max_builders)
+    }
+
+    /// `(background builder limit, available build permits)`, for capacity tests.
+    #[cfg(test)]
+    pub(super) fn build_capacity_for_test(&self) -> (usize, usize) {
+        (
+            self.inner.max_builders,
+            self.inner.build_permits.available_permits(),
+        )
     }
 
     /// `(ready, building, target, active)`, for pool state tests.

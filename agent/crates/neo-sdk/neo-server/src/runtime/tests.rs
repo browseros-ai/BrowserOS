@@ -3411,6 +3411,19 @@ async fn wait_pool_ready(pool: &RealmPool, target: usize) -> Result<(), TestErro
 }
 
 #[test]
+fn default_pool_build_capacity_tracks_available_cpus() {
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let capacity = cpus.clamp(1, 8);
+    let background = capacity.saturating_sub(1).max(1);
+    let pool = RealmPool::new();
+    assert_eq!(
+        pool.build_capacity_for_test(),
+        (background, capacity),
+        "realm builds must scale with the CPUs the process may use, not a fraction of them"
+    );
+}
+
+#[test]
 fn warmed_pool_replenishes_and_grows_to_concurrent_demand() -> Result<(), TestError> {
     on_neo_runtime(async {
         let pool = RealmPool::with_target_for_test(2, 2);
