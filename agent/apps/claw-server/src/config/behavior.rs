@@ -38,9 +38,10 @@ pub struct Behavior {
     /// `queue_timeout` and retry hint.
     pub run_queue_timeout: Duration,
     /// Whether page/OOPIF sessions keep a live Blink accessibility tree
-    /// (`browseros_core::AccessibilityDomain`). `never` and `auto` attach with the domain off:
-    /// `Accessibility.getFullAXTree` still builds the tree on demand for snapshots/refs, while
-    /// skipping eager tree construction for pages that are never read. Rollback: `always`.
+    /// (`browseros_core::AccessibilityDomain`). The default (`auto`) keeps the pre-policy
+    /// behaviour (domain enabled) until the product decision on eager versus on-demand trees;
+    /// `never` attaches with the domain off (`Accessibility.getFullAXTree` still builds the
+    /// tree on demand for snapshots/refs). Rollback: `always` or remove the key.
     pub accessibility: AccessibilityMode,
 }
 
@@ -66,7 +67,8 @@ impl Default for Behavior {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccessibilityMode {
-    /// Do not eagerly enable the domain; Blink answers `getFullAXTree` on demand. Default.
+    /// Default. Preserve the pre-policy session behaviour (domain enabled) until the product
+    /// decision on on-demand trees lands.
     Auto,
     /// Keep the accessibility tree live on every attached page and OOPIF (pre-policy behaviour).
     Always,
@@ -94,8 +96,8 @@ impl AccessibilityMode {
     #[must_use]
     pub fn domain(self) -> browseros_core::AccessibilityDomain {
         match self {
-            Self::Always => browseros_core::AccessibilityDomain::Enabled,
-            Self::Auto | Self::Never => browseros_core::AccessibilityDomain::Off,
+            Self::Auto | Self::Always => browseros_core::AccessibilityDomain::Enabled,
+            Self::Never => browseros_core::AccessibilityDomain::Off,
         }
     }
 }
@@ -378,7 +380,11 @@ mod tests {
         use super::AccessibilityMode;
         let defaults = Behavior::default();
         assert_eq!(defaults.accessibility, AccessibilityMode::Auto);
-        assert_eq!(defaults.accessibility.domain(), browseros_core::AccessibilityDomain::Off);
+        // The policy knob preserves the pre-policy desktop behaviour by default.
+        assert_eq!(
+            defaults.accessibility.domain(),
+            browseros_core::AccessibilityDomain::Enabled
+        );
         for (raw, mode) in [
             ("auto", AccessibilityMode::Auto),
             ("always", AccessibilityMode::Always),
@@ -395,6 +401,10 @@ mod tests {
         assert_eq!(
             AccessibilityMode::Always.domain(),
             browseros_core::AccessibilityDomain::Enabled
+        );
+        assert_eq!(
+            AccessibilityMode::Never.domain(),
+            browseros_core::AccessibilityDomain::Off
         );
         let invalid = read("[browser]\naccessibility = \"sometimes\"\n", defaults)?;
         assert_eq!(invalid.behavior, defaults);

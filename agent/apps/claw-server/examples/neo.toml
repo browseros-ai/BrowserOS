@@ -42,9 +42,9 @@
 
 # [browser]
 # Whether Chromium keeps each page's accessibility tree live for the whole
-# session. "always" matches the previous behaviour; "auto" and "never" leave
-# the Accessibility domain off and snapshots still build the tree on demand.
-# Restart Neo after changing this.
+# session. "auto" (default) and "always" match the previous behaviour; "never"
+# leaves the Accessibility domain off and snapshots still build the tree on
+# demand. Restart Neo after changing this.
 # accessibility = "auto"
 
 # [run]
