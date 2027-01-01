@@ -13,16 +13,22 @@ use crate::{
     },
     config::{Behavior, TabGrouping},
     db::entities::session_tabs,
+    identity::{ClientIdentity, ConversationIdentity},
+    ids::{ConvoId, SessionId},
     services::{
         cockpit::LiveActivityState,
         flow::compose::Mode,
-        neo::{Effects, RunOutcome, TestRun},
+        neo::{Effects, RunOutcome, TaskKey, TestRun},
+        sessions::Session,
     },
 };
 use browseros_core::BrowserSession;
 use neo_server::hosted::HostHandler;
 use rmcp::model::CallToolResult;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, atomic::Ordering},
+};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -722,6 +728,219 @@ async fn unconfirmed_replay_close_keeps_the_exclusion() -> anyhow::Result<()> {
     finish(&f.host(None), &[101, 103]).await?;
     assert!(f.activity().await.is_empty());
     assert!(f.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn four_concurrent_sessions_claim_only_their_own_tabs_and_groups() -> anyhow::Result<()> {
+    let call = tool_call_with_behavior(
+        "run",
+        json!({}),
+        Behavior {
+            tab_grouping: TabGrouping::Automatic,
+            ..Behavior::default()
+        },
+    )
+    .await?;
+    let identity = call
+        .identity
+        .ok_or_else(|| anyhow::anyhow!("missing identity"))?;
+    let mut state = call.state;
+    let mut requests = state.neo.intercept_runs();
+    let peer = ProfileConnection::new();
+    // Four agent tabs in one window; 102 remains the user's tab in window 2.
+    {
+        let mut tabs = peer.tabs.lock().unwrap_or_else(|p| p.into_inner());
+        tabs[2]["windowId"] = json!(1);
+        let base = tabs[0].clone();
+        for tab_id in [104, 105] {
+            let mut tab = base.clone();
+            tab["tabId"] = json!(tab_id);
+            tab["targetId"] = json!(format!("T{tab_id}"));
+            tab["url"] = json!(format!("https://synthetic.test/{tab_id}"));
+            tab["title"] = json!(format!("Tab {tab_id}"));
+            tabs.push(tab);
+        }
+    }
+    let browser = current_session(peer.clone());
+    browser.pages.list().await?;
+    state.browser.set_session_for_testing(browser.clone()).await;
+
+    let mut started = vec![StartedSession {
+        session: identity.session,
+        agent_label: identity.agent_label,
+    }];
+    let assignments = [("s1", 101), ("s2", 103), ("s3", 104), ("s4", 105)];
+    for ((session_id, _), label) in assignments
+        .iter()
+        .zip(["alpha", "beta", "gamma", "delta"])
+        .skip(1)
+    {
+        let session = Session::new(
+            SessionId::new(*session_id),
+            ClientIdentity::Ephemeral {
+                slug: "codex".to_string(),
+                label: "Codex".to_string(),
+            },
+            ConversationIdentity::new("codex", format!("agent-{label}")),
+            "Codex".to_string(),
+            tokio::time::Instant::now(),
+        );
+        state.sessions.insert_for_testing(session.clone()).await;
+        started.push(StartedSession {
+            session,
+            agent_label: format!("Codex ({label})"),
+        });
+    }
+    for session in &started {
+        state
+            .audit_log
+            .record_session_start(
+                session.session.id().as_str(),
+                session.session.convo_id().as_str(),
+                "codex",
+                "Codex",
+                "Codex",
+                "test",
+            )
+            .await?;
+    }
+    let tabs_by_session: HashMap<String, i64> = assignments
+        .iter()
+        .map(|(session, tab)| ((*session).to_owned(), *tab))
+        .collect();
+    let convo_by_session: HashMap<String, ConvoId> = started
+        .iter()
+        .map(|started| {
+            (
+                started.session.id().as_str().to_owned(),
+                started.session.convo_id().clone(),
+            )
+        })
+        .collect();
+    let service = Arc::new(ClawMcpService::new(state));
+
+    let handles: Vec<_> = started
+        .iter()
+        .cloned()
+        .map(|started| {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                run::call(
+                    &service,
+                    &started,
+                    Default::default(),
+                    CancellationToken::new(),
+                )
+                .await
+            })
+        })
+        .collect();
+
+    let mut initial: Vec<(String, i64, TaskKey)> = Vec::new();
+    let mut open_replies = Vec::new();
+    for _ in 0..4 {
+        let (call, reply) = timeout(WAIT, requests.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing initial SDK call"))?;
+        let session = call
+            .host_data
+            .get("session")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing session key: {:?}", call.host_data))?
+            .to_owned();
+        let tab = *tabs_by_session
+            .get(&session)
+            .ok_or_else(|| anyhow::anyhow!("unknown session {session}"))?;
+        let task = call
+            .task
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing seeded task"))?;
+        call.host
+            .ok_or_else(|| anyhow::anyhow!("missing host"))?
+            .tab_opened(TabId(tab));
+        open_replies.push(reply);
+        initial.push((session, tab, task));
+    }
+    initial.sort_by_key(|(_, tab, _)| *tab);
+    for reply in open_replies {
+        assert!(reply.send(outcome(RunStatus::Ok, Value::Null)).is_ok());
+    }
+    let census_tabs: Vec<Value> = initial
+        .iter()
+        .map(|(_, tab, task)| json!({"tabId": tab, "taskId": task}))
+        .collect();
+    for _ in 0..4 {
+        let (call, reply) = timeout(WAIT, requests.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing census call"))?;
+        assert!(call.host.is_none());
+        assert!(
+            reply
+                .send(outcome(RunStatus::Ok, Value::Array(census_tabs.clone())))
+                .is_ok()
+        );
+    }
+    for handle in handles {
+        let result = timeout(WAIT, handle).await??;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+
+    let writes: Vec<(String, Value)> = peer
+        .calls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(method, _)| {
+            matches!(
+                method.as_str(),
+                "Browser.createTabGroup" | "Browser.addTabsToGroup"
+            )
+        })
+        .cloned()
+        .collect();
+    let created: Vec<&(String, Value)> = writes
+        .iter()
+        .filter(|(method, _)| method == "Browser.createTabGroup")
+        .collect();
+    assert_eq!(created.len(), 4, "{writes:?}");
+    let mut grouped: Vec<i64> = created
+        .iter()
+        .flat_map(|(_, params)| {
+            params["tabIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+        })
+        .collect();
+    grouped.sort_unstable();
+    assert_eq!(grouped, [101, 103, 104, 105], "{writes:?}");
+    let titles: HashSet<String> = created
+        .iter()
+        .filter_map(|(_, params)| params["title"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(titles.len(), 4, "{writes:?}");
+
+    let ownership = service.state.sessions.ownership();
+    for (session, tab, _) in &initial {
+        let convo = convo_by_session
+            .get(session)
+            .ok_or_else(|| anyhow::anyhow!("missing convo for {session}"))?;
+        let pages = ownership.owned_pages(convo).await;
+        assert_eq!(pages.len(), 1, "{session} owns {pages:?}");
+        let page = pages
+            .iter()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{session} owns no page"))?;
+        let info = browser
+            .pages
+            .get_info(page)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("{session} page missing"))?;
+        assert_eq!(info.tab_id, TabId(*tab), "{session} owns {info:?}");
+    }
     Ok(())
 }
 

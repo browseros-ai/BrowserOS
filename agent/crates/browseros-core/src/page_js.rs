@@ -17,25 +17,38 @@
 //!
 //! ```text
 //! eval(expr)                          call(node, fn, args)
-//!   isolated: Page.createIsolatedWorld  isolated: Page.createIsolatedWorld
-//!             Runtime.evaluate            DOM.resolveNode {executionContextId}
-//!               {contextId}               Runtime.callFunctionOn, Runtime.releaseObject
+//!   isolated, new world:                isolated, new world:
+//!     Page.createIsolatedWorld            Page.createIsolatedWorld
+//!     Runtime.evaluate (installs token)   DOM.resolveNode {executionContextId}
+//!                                         Runtime.callFunctionOn (guards token)
+//!   isolated, cached world:             isolated, cached world:
+//!     Runtime.evaluate (checks token)     DOM.resolveNode {executionContextId}
+//!                                         Runtime.callFunctionOn (guards token)
 //!   page world: Runtime.evaluate        page world: the same calls without a context
 //! ```
+//!
+//! An isolated context id is a per-renderer counter, so reusing one blindly after a cross-process
+//! navigation can point at another world (possibly a page-controlled main world). The cache
+//! therefore pairs each context with a random token installed in that world. Every reused call
+//! checks the token inside the world and treats a missing or different token as a stale world,
+//! creating a fresh world before running page-facing code; a fresh `createIsolatedWorld` can
+//! install the token because Chromium just made that world for this frame. Node calls also pass
+//! the resolved node into a call whose receiver is the same world, so Chromium refuses a node
+//! from another world before the guarded function can run.
 
-use crate::{CoreError, FrameId, ProtocolSession, SessionId};
+use crate::{CdpConnection, CoreError, FrameId, ProtocolSession, SessionId};
 use browseros_cdp::CdpError;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    future::Future,
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
+use uuid::Uuid;
 
 /// Chromium reuses an isolated world by name, so every script in a document shares this one and
 /// state a script leaves there (the pointer, the settle counters) lasts as long as the document.
@@ -43,12 +56,48 @@ use std::{
 pub(crate) const WORLD_NAME: &str = "browseros";
 
 /// Returned by a guarded isolated call whose node is not in the document of the world it was
-/// resolved into. The call is then repeated in the page world. See [`guard_document`].
+/// resolved into. The call is then repeated in the page world.
 const OTHER_DOCUMENT: &str = "__browserosOtherDocument";
 
+/// Marker thrown by a guarded script when the cached context no longer holds the world token.
+/// The UUID inside the marker is unique to the world, so page output cannot collide with it.
+const WORLD_MISMATCH: &str = "__browserosWorldGone";
+
 /// Top-frame ids are a property of a session (a page target's main frame id is its target id),
-/// so they are looked up once per session. The cap only bounds a long-lived process.
-const TOP_FRAME_CACHE_LIMIT: usize = 4096;
+/// so they are looked up once per session. `NEO_PAGE_JS_TOP_FRAMES` (default 4096; `0`
+/// disables the cap); entries are also dropped when the session is forgotten.
+const DEFAULT_TOP_FRAME_CACHE_LIMIT: usize = 4096;
+
+/// Isolated contexts are cached per exact connection, session and frame.
+/// `NEO_PAGE_JS_WORLDS` (default 4096; `0` disables the cap); dead connection entries are
+/// pruned and sessions clean their entries when forgotten.
+const DEFAULT_ISOLATED_WORLD_CACHE_LIMIT: usize = 4096;
+
+static CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn next_cache_tick() -> u64 {
+    CACHE_CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+
+fn top_frame_cache_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NEO_PAGE_JS_TOP_FRAMES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_TOP_FRAME_CACHE_LIMIT)
+    })
+}
+
+fn isolated_world_cache_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NEO_PAGE_JS_WORLDS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_ISOLATED_WORLD_CACHE_LIMIT)
+    })
+}
 
 static ISOLATED_WORLD_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -159,15 +208,12 @@ impl<'a> PageJs<'a> {
     /// [`eval`](Self::eval) for callers that report results: keeps CDP's description of values
     /// that do not serialize.
     pub async fn eval_value(self, expression: &str) -> Result<RemoteValue, CoreError> {
-        if self.isolated
-            && let Some(result) = self
-                .with_isolated_context(|context| self.evaluate(Some(context), expression))
-                .await
-        {
-            return result;
-        }
-        if self.strict {
-            return Err(CoreError::IsolatedWorldUnavailable);
+        if self.isolated {
+            match self.eval_isolated(expression).await? {
+                Some(result) => return Ok(result),
+                None if self.strict => return Err(CoreError::IsolatedWorldUnavailable),
+                None => {}
+            }
         }
         match self.frame {
             Some(frame) if self.top_frame().await? != *frame => {
@@ -194,22 +240,12 @@ impl<'a> PageJs<'a> {
         if self.isolated {
             // The node might sit in another document than the frame whose world resolves it (a
             // same-process child frame), where `document` and `window` would be the wrong ones.
-            let guarded = guard_document(function);
-            let function = guarded.as_str();
-            let attempt = self
-                .with_isolated_context(|context| {
-                    self.call_node(Some(context), backend_node_id, function, args)
-                })
-                .await;
-            match attempt {
-                Some(Ok(Some(remote))) if !is_other_document(&remote) => {
-                    return decode(remote.value);
-                }
-                Some(Err(error)) => return Err(error),
-                Some(Ok(_)) | None if self.strict => {
+            match self.call_isolated(backend_node_id, function, args).await? {
+                IsolatedCall::Value(remote) => return decode(remote.value),
+                IsolatedCall::OtherDocument | IsolatedCall::Unavailable if self.strict => {
                     return Err(CoreError::IsolatedWorldUnavailable);
                 }
-                Some(Ok(_)) | None => {}
+                IsolatedCall::OtherDocument | IsolatedCall::Unavailable => {}
             }
         }
         let remote = self
@@ -292,63 +328,224 @@ impl<'a> PageJs<'a> {
         function: &str,
         args: &[Value],
     ) -> Result<Option<RemoteValue>, CoreError> {
+        let Some(object_id) = self.resolve_node(context, backend_node_id).await? else {
+            return Ok(None);
+        };
+        self.call_node_id(&object_id, function, args)
+            .await
+            .map(Some)
+    }
+
+    async fn resolve_node(
+        &self,
+        context: Option<i64>,
+        backend_node_id: i64,
+    ) -> Result<Option<String>, CoreError> {
         let mut params = json!({ "backendNodeId": backend_node_id });
         if let Some(context) = context {
             params["executionContextId"] = json!(context);
         }
         let resolved: Resolved = self.session.send("DOM.resolveNode", params).await?;
-        let Some(object_id) = resolved.object.and_then(|object| object.object_id) else {
-            return Ok(None);
-        };
-        let wrapper = NodeWrapper {
-            session: self.session,
-            object_id: Some(object_id),
-        };
-        let result = self.call_on_object(wrapper.id(), function, args).await;
-        wrapper.release().await;
-        result.map(Some)
+        Ok(resolved.object.and_then(|object| object.object_id))
     }
 
-    /// Runs `attempt` in this frame's isolated world. `None` means the page world should run the
+    async fn call_node_id(
+        &self,
+        object_id: &str,
+        function: &str,
+        args: &[Value],
+    ) -> Result<RemoteValue, CoreError> {
+        let wrapper = NodeWrapper {
+            session: self.session,
+            object_id: Some(object_id.to_owned()),
+        };
+        let result = self.call_on_object(wrapper.id(), function, args).await;
+        // Release runs concurrently: the wrapper is local to this call, and its reply must not
+        // hold the caller's result for another round trip. Drop spawns the release task.
+        drop(wrapper);
+        tokio::task::yield_now().await;
+        result
+    }
+
+    /// Evaluates in this frame's isolated world. `Ok(None)` means the page world should run the
     /// script instead: Chromium refused the world, or its context kept going stale (the document
-    /// was replaced twice in a row). A context goes stale when its document navigates away
-    /// between creating the world and using it.
-    async fn with_isolated_context<T, F, Fut>(&self, attempt: F) -> Option<Result<T, CoreError>>
-    where
-        F: Fn(i64) -> Fut,
-        Fut: Future<Output = Result<T, CoreError>>,
-    {
-        for _ in 0..2 {
-            let context = match self.isolated_context().await {
-                Ok(context) => context,
-                Err(error) if is_protocol_refusal(&error) => {
-                    tracing::debug!(%error, "isolated world unavailable; running in the page world");
-                    return None;
+    /// was replaced twice in a row).
+    async fn eval_isolated(&self, expression: &str) -> Result<Option<RemoteValue>, CoreError> {
+        let frame = self.target_frame().await?;
+        let (key, connection) = self.world_cache_key(&frame);
+        if let Some(token) = lookup_world(&key) {
+            match self.evaluate_world(&token, expression, false).await {
+                Ok(remote) => return Ok(Some(remote)),
+                Err(error) if is_world_mismatch_error(&error, &token) => {
+                    forget_world(&key, &token);
                 }
-                Err(error) => return Some(Err(error)),
+                Err(error) if self.retry_stale_context && is_stale_context(&error) => {
+                    forget_world(&key, &token);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for _ in 0..2 {
+            let Some(token) = self.create_isolated_world(&frame).await? else {
+                return Ok(None);
             };
-            match attempt(context).await {
-                Err(error) if self.retry_stale_context && is_stale_context(&error) => {}
-                result => return Some(result),
+            match self.evaluate_world(&token, expression, true).await {
+                Ok(remote) => {
+                    remember_world(key.clone(), token.clone(), connection.clone());
+                    return Ok(Some(remote));
+                }
+                Err(error) if is_world_mismatch_error(&error, &token) => continue,
+                Err(error) if is_stale_context(&error) => {
+                    if self.retry_stale_context {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => {
+                    // A throwing expression ran after the token was installed; keep the world.
+                    if matches!(error, CoreError::PageScript(_)) {
+                        remember_world(key.clone(), token.clone(), connection.clone());
+                    }
+                    return Err(error);
+                }
             }
         }
         tracing::debug!("isolated world context kept going stale; running in the page world");
-        None
+        Ok(None)
     }
 
-    async fn isolated_context(&self) -> Result<i64, CoreError> {
-        let frame = match self.frame {
-            Some(frame) => frame.clone(),
-            None => self.top_frame().await?,
-        };
-        let world: CreatedWorld = self
+    /// Calls in this frame's isolated world, reusing its cached context when its token confirms
+    /// the world, and otherwise creating a fresh world. See [`eval_isolated`](Self::eval_isolated).
+    async fn call_isolated(
+        &self,
+        backend_node_id: i64,
+        function: &str,
+        args: &[Value],
+    ) -> Result<IsolatedCall, CoreError> {
+        let frame = self.target_frame().await?;
+        let (key, connection) = self.world_cache_key(&frame);
+        if let Some(token) = lookup_world(&key) {
+            let guarded = world_guard_call(function, &token, false)?;
+            // Resolving the node comes before the guarded function can run, so a stale cached
+            // context here is safe to replace even for `call_once`: nothing was dispatched yet.
+            match self
+                .resolve_node(Some(token.context_id), backend_node_id)
+                .await
+            {
+                Ok(Some(object_id)) => match self.call_node_id(&object_id, &guarded, args).await {
+                    Ok(remote) if is_other_document(&remote) => {
+                        return Ok(IsolatedCall::OtherDocument);
+                    }
+                    Ok(remote) => return Ok(IsolatedCall::Value(remote)),
+                    Err(error) if is_world_mismatch_error(&error, &token) => {
+                        forget_world(&key, &token);
+                    }
+                    Err(error) if self.retry_stale_context && is_stale_context(&error) => {
+                        forget_world(&key, &token);
+                    }
+                    Err(error) => return Err(error),
+                },
+                // A cached id that cannot resolve the node might name another world: retry in a
+                // fresh world before deciding the page world should run it.
+                Ok(None) => forget_world(&key, &token),
+                Err(error) if is_stale_context(&error) => forget_world(&key, &token),
+                Err(error) => return Err(error),
+            }
+        }
+        for _ in 0..2 {
+            let Some(token) = self.create_isolated_world(&frame).await? else {
+                return Ok(IsolatedCall::Unavailable);
+            };
+            let guarded = world_guard_call(function, &token, true)?;
+            let resolved = match self
+                .resolve_node(Some(token.context_id), backend_node_id)
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(error) if is_stale_context(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(object_id) = resolved else {
+                return Ok(IsolatedCall::Unavailable);
+            };
+            match self.call_node_id(&object_id, &guarded, args).await {
+                Ok(remote) => {
+                    remember_world(key.clone(), token.clone(), connection.clone());
+                    return Ok(if is_other_document(&remote) {
+                        IsolatedCall::OtherDocument
+                    } else {
+                        IsolatedCall::Value(remote)
+                    });
+                }
+                Err(error) if is_world_mismatch_error(&error, &token) => continue,
+                Err(error) if is_stale_context(&error) => {
+                    if self.retry_stale_context {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => {
+                    if matches!(error, CoreError::PageScript(_)) {
+                        remember_world(key.clone(), token.clone(), connection.clone());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        tracing::debug!("isolated world context kept going stale; running in the page world");
+        Ok(IsolatedCall::Unavailable)
+    }
+
+    async fn evaluate_world(
+        &self,
+        token: &WorldToken,
+        expression: &str,
+        install: bool,
+    ) -> Result<RemoteValue, CoreError> {
+        let guarded = world_guard_expression(expression, token, install)?;
+        self.evaluate(Some(token.context_id), &guarded).await
+    }
+
+    async fn create_isolated_world(
+        &self,
+        frame: &FrameId,
+    ) -> Result<Option<Arc<WorldToken>>, CoreError> {
+        let world: CreatedWorld = match self
             .session
             .send(
                 "Page.createIsolatedWorld",
                 json!({ "frameId": frame.as_str(), "worldName": WORLD_NAME }),
             )
-            .await?;
-        Ok(world.execution_context_id)
+            .await
+        {
+            Ok(world) => world,
+            Err(error) if is_protocol_refusal(&error) => {
+                tracing::debug!(%error, "isolated world unavailable; running in the page world");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Some(Arc::new(WorldToken::new(world.execution_context_id))))
+    }
+
+    async fn target_frame(&self) -> Result<FrameId, CoreError> {
+        match self.frame {
+            Some(frame) => Ok(frame.clone()),
+            None => self.top_frame().await,
+        }
+    }
+
+    fn world_cache_key(&self, frame: &FrameId) -> (WorldKey, Weak<dyn CdpConnection>) {
+        let (connection, weak) = self.session.cache_connection();
+        (
+            WorldKey {
+                connection,
+                epoch: self.session.connection_epoch(),
+                session: self.session.session_id().cloned(),
+                frame: frame.clone(),
+            },
+            weak,
+        )
     }
 
     async fn top_frame(&self) -> Result<FrameId, CoreError> {
@@ -398,12 +595,6 @@ impl NodeWrapper<'_> {
     fn id(&self) -> &str {
         self.object_id.as_deref().unwrap_or_default()
     }
-
-    async fn release(mut self) {
-        if let Some(object_id) = self.object_id.take() {
-            release_object(self.session, object_id).await;
-        }
-    }
 }
 
 impl Drop for NodeWrapper<'_> {
@@ -425,12 +616,177 @@ async fn release_object(session: &ProtocolSession, object_id: String) {
         .await;
 }
 
-/// Wraps `function` so it reports [`OTHER_DOCUMENT`] instead of running when its node belongs to
-/// another document than the one whose world is calling it. The trailing newline keeps a line
+/// One isolated world's execution context and the random token installed in its global.
+struct WorldToken {
+    context_id: i64,
+    key: String,
+    value: String,
+    marker: String,
+}
+
+impl WorldToken {
+    fn new(context_id: i64) -> Self {
+        Self {
+            context_id,
+            key: format!("__browseros_world_{}", Uuid::new_v4().simple()),
+            value: Uuid::new_v4().to_string(),
+            marker: Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+struct CachedWorld {
+    connection: Weak<dyn CdpConnection>,
+    token: Arc<WorldToken>,
+    last_used: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WorldKey {
+    connection: usize,
+    epoch: u64,
+    session: Option<SessionId>,
+    frame: FrameId,
+}
+
+enum IsolatedCall {
+    Value(RemoteValue),
+    OtherDocument,
+    Unavailable,
+}
+
+fn isolated_worlds() -> &'static Mutex<HashMap<WorldKey, CachedWorld>> {
+    static WORLDS: OnceLock<Mutex<HashMap<WorldKey, CachedWorld>>> = OnceLock::new();
+    WORLDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_world(key: &WorldKey) -> Option<Arc<WorldToken>> {
+    let mut worlds = isolated_worlds().lock().ok()?;
+    let entry = worlds.get_mut(key)?;
+    if entry.connection.strong_count() == 0 {
+        worlds.remove(key);
+        return None;
+    }
+    entry.last_used = next_cache_tick();
+    Some(entry.token.clone())
+}
+
+fn remember_world(key: WorldKey, token: Arc<WorldToken>, connection: Weak<dyn CdpConnection>) {
+    let Ok(mut worlds) = isolated_worlds().lock() else {
+        return;
+    };
+    let limit = isolated_world_cache_limit();
+    if limit > 0 && worlds.len() >= limit {
+        worlds.retain(|_, entry| entry.connection.strong_count() > 0);
+        while worlds.len() >= limit {
+            let Some(oldest) = worlds
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            worlds.remove(&oldest);
+        }
+    }
+    worlds.insert(
+        key,
+        CachedWorld {
+            connection,
+            token,
+            last_used: next_cache_tick(),
+        },
+    );
+}
+
+/// Drops cached worlds and top-frame ids for a forgotten session. Called from
+/// `BrowserSession::forget_session` so closed sessions do not linger until the cap evicts them.
+pub(crate) fn forget_session_cache(session: &SessionId) {
+    if let Ok(mut worlds) = isolated_worlds().lock() {
+        worlds.retain(|key, _| key.session.as_ref() != Some(session));
+    }
+    if let Ok(mut frames) = top_frames().lock() {
+        frames.remove(session);
+    }
+}
+
+/// Cached isolated-world and top-frame entry counts (for lifecycle tests and memory gauges).
+#[doc(hidden)]
+#[must_use]
+pub fn cache_entry_counts() -> (usize, usize) {
+    let worlds = isolated_worlds().lock().map_or(0, |worlds| worlds.len());
+    let frames = top_frames().lock().map_or(0, |frames| frames.len());
+    (worlds, frames)
+}
+
+fn forget_world(key: &WorldKey, token: &WorldToken) {
+    let Ok(mut worlds) = isolated_worlds().lock() else {
+        return;
+    };
+    if worlds.get(key).is_some_and(|entry| {
+        entry.token.context_id == token.context_id && entry.token.key == token.key
+    }) {
+        worlds.remove(key);
+    }
+}
+
+fn json_literal(value: &str) -> Result<String, CoreError> {
+    serde_json::to_string(value).map_err(|error| CoreError::Message(error.to_string()))
+}
+
+fn token_guard_prefix(token: &WorldToken, install: bool) -> Result<String, CoreError> {
+    let key = json_literal(&token.key)?;
+    let value = json_literal(&token.value)?;
+    // Throwing a string literal needs no page-reachable globals even if a stale context id
+    // happens to point at the page's main world, and keeps the marker in the exception value.
+    let marker = json_literal(&format!("{WORLD_MISMATCH}:{}", token.marker))?;
+    let on_missing = if install {
+        format!("if(t!==undefined)throw {marker};Object.defineProperty(g,{key},{{value:{value}}});")
+    } else {
+        format!("throw {marker};")
+    };
+    Ok(format!(
+        "const g=globalThis,t=g[{key}];if(t!=={value}){{{on_missing}}}"
+    ))
+}
+
+/// Wraps an isolated expression so a cached context first proves it holds this world's token.
+/// `(0, eval)` keeps `Runtime.evaluate`'s global-script semantics (directives, statements,
+/// completion value, global declarations) while running only after the token check; `install` is
+/// true only on a context Chromium just created for this frame.
+fn world_guard_expression(
+    expression: &str,
+    token: &WorldToken,
+    install: bool,
+) -> Result<String, CoreError> {
+    let check = token_guard_prefix(token, install)?;
+    let expression = json_literal(expression)?;
+    Ok(format!("(()=>{{{check}return (0,eval)({expression});}})()"))
+}
+
+/// Wraps `function` with the world-token check and the other-document guard. The token check runs
+/// before touching the node or running page-facing code, so a context that now names another
+/// world returns [`WORLD_MISMATCH`] instead of executing there. The trailing newline keeps a line
 /// comment at the end of `function` from swallowing the call.
-fn guard_document(function: &str) -> String {
-    format!(
-        "function(...args){{if((this.ownerDocument||this)!==document)return {{{OTHER_DOCUMENT}:true}};return (\n{function}\n).apply(this,args);}}"
+fn world_guard_call(
+    function: &str,
+    token: &WorldToken,
+    install: bool,
+) -> Result<String, CoreError> {
+    let check = token_guard_prefix(token, install)?;
+    Ok(format!(
+        "function(...args){{{check}if((this.ownerDocument||this)!==document)return {{{OTHER_DOCUMENT}:true}};return (\n{function}\n).apply(this,args);}}"
+    ))
+}
+
+fn is_world_mismatch_error(error: &CoreError, token: &WorldToken) -> bool {
+    matches!(
+        error,
+        CoreError::PageScript(message)
+            if message
+                .strip_prefix(WORLD_MISMATCH)
+                .and_then(|rest| rest.strip_prefix(':'))
+                == Some(token.marker.as_str())
     )
 }
 
@@ -476,21 +832,45 @@ fn decode<T: DeserializeOwned>(value: Option<Value>) -> Result<T, CoreError> {
     })
 }
 
-fn top_frames() -> &'static Mutex<HashMap<SessionId, FrameId>> {
-    static TOP_FRAMES: OnceLock<Mutex<HashMap<SessionId, FrameId>>> = OnceLock::new();
+struct TopFrameEntry {
+    frame: FrameId,
+    last_used: u64,
+}
+
+fn top_frames() -> &'static Mutex<HashMap<SessionId, TopFrameEntry>> {
+    static TOP_FRAMES: OnceLock<Mutex<HashMap<SessionId, TopFrameEntry>>> = OnceLock::new();
     TOP_FRAMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn cached_top_frame(session: &SessionId) -> Option<FrameId> {
-    top_frames().lock().ok()?.get(session).cloned()
+    let mut frames = top_frames().lock().ok()?;
+    let entry = frames.get_mut(session)?;
+    entry.last_used = next_cache_tick();
+    Some(entry.frame.clone())
 }
 
 fn remember_top_frame(session: &SessionId, frame: &FrameId) {
     if let Ok(mut frames) = top_frames().lock() {
-        if frames.len() >= TOP_FRAME_CACHE_LIMIT {
-            frames.clear();
+        let limit = top_frame_cache_limit();
+        if limit > 0 && frames.len() >= limit {
+            while frames.len() >= limit {
+                let Some(oldest) = frames
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                frames.remove(&oldest);
+            }
         }
-        frames.insert(session.clone(), frame.clone());
+        frames.insert(
+            session.clone(),
+            TopFrameEntry {
+                frame: frame.clone(),
+                last_used: next_cache_tick(),
+            },
+        );
     }
 }
 
@@ -504,12 +884,17 @@ struct Reply {
 impl Reply {
     fn into_result(self) -> Result<RemoteValue, CoreError> {
         if let Some(details) = self.exception_details {
-            return Err(CoreError::PageScript(
-                details
-                    .exception
-                    .and_then(|exception| exception.description)
-                    .unwrap_or(details.text),
-            ));
+            let message = details
+                .exception
+                .and_then(|exception| {
+                    exception.description.or_else(|| {
+                        exception
+                            .value
+                            .and_then(|value| value.as_str().map(str::to_owned))
+                    })
+                })
+                .unwrap_or(details.text);
+            return Err(CoreError::PageScript(message));
         }
         Ok(self.result.unwrap_or_default())
     }
@@ -525,6 +910,7 @@ struct ExceptionDetails {
 #[derive(Deserialize)]
 struct ExceptionObject {
     description: Option<String>,
+    value: Option<Value>,
 }
 
 #[derive(Deserialize)]

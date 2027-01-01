@@ -12,8 +12,9 @@ use toml_edit::{DocumentMut, Value};
 use url::Url;
 
 use super::{
+    cache::{PathOrigin, ReconcileCache},
     emitter::{Emitter, split_bom, transform_key, with_bom},
-    io::{FsOp, Plan, apply_plan, read_state},
+    io::{FsOp, Plan, apply_plan, read_state, read_state_with_manifest},
     paths::resolve_agent_surface,
     planner::plan_link,
     types::{
@@ -26,7 +27,15 @@ use crate::{ConfigFormat, Error};
 pub(super) fn reconcile(
     workspace: &Path,
     input: ReconcileInput,
+    cache: &ReconcileCache,
 ) -> Result<ReconcileSummary, Error> {
+    if cache.lookup(workspace, &input) {
+        return Ok(ReconcileSummary {
+            connected: true,
+            ..ReconcileSummary::default()
+        });
+    }
+    cache.invalidate(&input);
     let initial = read_state(workspace, &[], AgentScope::System, &BTreeMap::new())?;
     let names = std::iter::once(input.server.name.as_str())
         .chain(input.aliases.iter().map(String::as_str))
@@ -39,12 +48,25 @@ pub(super) fn reconcile(
             .and_then(|server| server.links.get(&input.agent))
             .map(|link| link.config_path.clone())
     });
+    let path_origin = if input.config_path.is_some() {
+        PathOrigin::Explicit
+    } else if recorded.is_some() {
+        PathOrigin::Recorded
+    } else {
+        PathOrigin::Catalog
+    };
     let path = input.config_path.clone().or(recorded);
     let overrides = path
         .clone()
         .map(|path| BTreeMap::from([(input.agent, path)]))
         .unwrap_or_default();
-    let state = read_state(workspace, &[input.agent], AgentScope::System, &overrides)?;
+    let state = read_state_with_manifest(
+        workspace,
+        initial.manifest,
+        &[input.agent],
+        AgentScope::System,
+        &overrides,
+    )?;
     let file = &state.agents[0];
     let surface = resolve_agent_surface(input.agent, AgentScope::System)?;
     let target = target_url(&input.server.spec)?;
@@ -66,12 +88,13 @@ pub(super) fn reconcile(
             .is_some_and(|link| link.config_path == file.config_path)
     });
     if !created && !updated && linked {
+        cache.store(workspace, &input, &file.config_path, path_origin);
         return Ok(ReconcileSummary {
             connected: true,
             ..ReconcileSummary::default()
         });
     }
-    let mut link = LinkInput::new(input.server, input.agent);
+    let mut link = LinkInput::new(input.server.clone(), input.agent);
     link.config_path = path;
     // Only a recognized endpoint reaches adoption. Unknown entries never reach
     // the overwrite-capable planner; explicit connection still has its own rules.
@@ -111,6 +134,7 @@ pub(super) fn reconcile(
         );
     }
     apply_plan(&plan)?;
+    cache.store(workspace, &input, &file.config_path, path_origin);
     Ok(ReconcileSummary {
         connected: true,
         created,

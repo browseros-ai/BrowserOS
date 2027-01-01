@@ -5,11 +5,15 @@
 
 use std::io;
 
-use rquickjs::context::EvalOptions;
 use rquickjs::function::Func;
 use rquickjs::{Ctx, Error, Function, Object, Value};
 use serde::{Serialize, Serializer};
 use url::{Url, form_urlencoded, quirks};
+
+use super::run_script::BytecodeCache;
+
+static WEB_GLOBALS_CACHE: BytecodeCache = BytecodeCache::new();
+static ABORT_GLOBALS_CACHE: BytecodeCache = BytecodeCache::new();
 
 /// Installs once per fresh realm, before the bootstrap and every prelude. The factory captures
 /// its natives so only the standard interface objects remain on the global object.
@@ -37,17 +41,16 @@ pub(super) fn install_web_globals(ctx: &Ctx<'_>, memory_bytes: usize) -> rquickj
         Func::from(move |name: String, value: String| form_serialize(&name, &value, budget)),
     )?;
     // Own its evaluation settings as well as its natives: component-test realms include this
-    // same installer without depending on the server's bridge or orchestration module.
-    let mut options = EvalOptions::default();
-    options.global = true;
-    options.strict = true;
-    options.filename = Some("web_globals.js".to_owned());
+    // same installer without depending on the server's bridge or orchestration module. Both
+    // factories are static files, so realms after the first read compiled bytecode.
     let factory: Function<'_> =
-        ctx.eval_with_options(include_str!("js/web_globals.js"), options)?;
+        WEB_GLOBALS_CACHE.eval(ctx, "web_globals.js", include_str!("js/web_globals.js"))?;
     factory.call::<_, ()>((natives,))?;
     // Cancellation is a realm interface, rather than an agent function parameter, so
     // standard scripts and libraries can construct signals before calling an SDK wait.
-    let factory: Function<'_> = ctx.eval(include_str!("js/abort_globals.js"))?;
+    // The source evaluation this replaces used the default filename `eval_script`.
+    let factory: Function<'_> =
+        ABORT_GLOBALS_CACHE.eval(ctx, "eval_script", include_str!("js/abort_globals.js"))?;
     let sleep: Value<'_> = ctx.globals().get("__neo_sleep")?;
     factory.call((sleep,))
 }
@@ -336,7 +339,59 @@ fn json(value: &impl Serialize, budget: NativeBudget) -> rquickjs::Result<String
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, NativeBudget, form_parse, form_serialize, parse};
+    use std::io;
+
+    use rquickjs::{AsyncContext, AsyncRuntime};
+
+    use super::{
+        ABORT_GLOBALS_CACHE, Error, NativeBudget, WEB_GLOBALS_CACHE, form_parse, form_serialize,
+        install_web_globals, parse,
+    };
+    use crate::config::Defaults;
+    use crate::test_rig::{TestError, on_neo_runtime};
+
+    async fn globals_realm() -> Result<bool, TestError> {
+        let runtime = AsyncRuntime::new()?;
+        let context = AsyncContext::full(&runtime).await?;
+        Ok(context
+            .async_with(async |ctx| {
+                ctx.eval::<(), _>("globalThis.__neo_sleep = async () => {}")?;
+                install_web_globals(&ctx, Defaults::JS_MEMORY_BYTES)?;
+                ctx.eval::<bool, _>(
+                    "typeof URL === 'function' && typeof URLSearchParams === 'function' \
+                     && typeof AbortController === 'function' && typeof AbortSignal === 'function' \
+                     && new URL('https://a.test/x?y=1').searchParams.get('y') === '1'",
+                )
+            })
+            .await
+            .map_err(io::Error::other)?)
+    }
+
+    #[test]
+    fn factory_bytecode_is_compiled_once_and_reused_by_later_realms() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            assert!(globals_realm().await?);
+            let web_before = WEB_GLOBALS_CACHE.counters();
+            let abort_before = ABORT_GLOBALS_CACHE.counters();
+            assert!(globals_realm().await?);
+            let web_after = WEB_GLOBALS_CACHE.counters();
+            let abort_after = ABORT_GLOBALS_CACHE.counters();
+            assert_eq!(
+                web_after.0, web_before.0,
+                "a second realm must not recompile web_globals.js"
+            );
+            assert_eq!(
+                abort_after.0, abort_before.0,
+                "a second realm must not recompile abort_globals.js"
+            );
+            assert!(web_after.1 > web_before.1, "second realm read web bytecode");
+            assert!(
+                abort_after.1 > abort_before.1,
+                "second realm read abort bytecode"
+            );
+            Ok(())
+        })
+    }
 
     #[test]
     fn dense_pairs_are_rejected_with_a_bounded_native_allowance() -> rquickjs::Result<()> {

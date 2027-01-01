@@ -17,6 +17,8 @@ mod app_config;
 mod defaults;
 mod env_config;
 mod launch_config;
+mod memory_config;
+mod replay_config;
 
 pub use app_config::{AppConfig, ConfigError};
 pub(crate) use defaults::Defaults;
@@ -26,3 +28,5 @@ pub(crate) use env_config::{EnvConfig, HostedMode, NeoHome};
 #[cfg(unix)]
 pub(crate) use env_config::{JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 pub(crate) use launch_config::LaunchConfig;
+pub(crate) use memory_config::{MemoryConfig, MemoryPolicy};
+pub(crate) use replay_config::{ReplayBudgetConfig, ReplayBudgetMode};

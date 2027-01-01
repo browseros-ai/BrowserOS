@@ -896,8 +896,982 @@
         }
       }
     }
+    // Speed macros: one-call shortcuts built only from the page/locator API, so a whole
+    // look-act-look pattern costs one MCP round trip instead of several. They add no new
+    // dispatch methods. Runtime action failures are reported in the returned object (`ok`,
+    // `error`) so the agent can recover in the same call; malformed inputs are refused
+    // before any action runs.
+
+    function macroErrorMessage(error) {
+      return error && error.message ? String(error.message) : String(error)
+    }
+
+    function macroPage(call, options) {
+      const page =
+        options.page === undefined || options.page === null
+          ? runPage
+          : options.page
+      requirePage(call, page)
+      return page
+    }
+
+    function macroPageUrl(page) {
+      try {
+        return typeof page.url === 'function' ? String(page.url()) : ''
+      } catch {
+        return ''
+      }
+    }
+
+    function macroPageTitle(page) {
+      return typeof page._title === 'string' ? page._title : ''
+    }
+
+    function macroGotoOptions(call, options) {
+      const out = {}
+      if (options.timeout !== undefined) {
+        out.timeout = parseTimeout(call, options, undefined)
+      }
+      if (options.waitUntil !== undefined) {
+        const allowed = {
+          load: true,
+          domcontentloaded: true,
+          networkidle: true,
+          commit: true,
+        }
+        if (
+          typeof options.waitUntil !== 'string' ||
+          allowed[options.waitUntil] !== true
+        ) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: options.waitUntil must be load, domcontentloaded, networkidle or commit`,
+          )
+        }
+        out.waitUntil = options.waitUntil
+      }
+      return out
+    }
+
+    // Returns null when the caller turned the snapshot off, else the options object to pass
+    // to ariaSnapshot. `undefined` and `true` mean the default snapshot.
+    function macroSnapshotOptions(call, options) {
+      const snapshot = options.snapshot
+      if (snapshot === false) return null
+      if (snapshot === undefined || snapshot === true || snapshot === null) {
+        return {}
+      }
+      if (typeof snapshot !== 'object' || isArray(snapshot)) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: options.snapshot must be a boolean or an ariaSnapshot options object`,
+        )
+      }
+      return snapshot
+    }
+
+    async function macroTakeSnapshot(page, snapshotOptions) {
+      if (snapshotOptions === null) return null
+      return String(await page.ariaSnapshot(snapshotOptions))
+    }
+
+    function macroExact(call, spec, fieldName) {
+      if (spec.exact === undefined) return undefined
+      if (typeof spec.exact !== 'boolean') {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${fieldName}.exact must be a boolean`,
+        )
+      }
+      return spec.exact
+    }
+
+    // Validates a target description without touching the page: a Locator object, a selector
+    // string, or exactly one of ref, selector, role (+ optional name), label, placeholder, text
+    // or testId (exact where the locator takes it). Resolving happens in macroLocatorFromPlan.
+    function macroTargetPlan(call, spec, fieldName) {
+      if (
+        spec !== null &&
+        typeof spec === 'object' &&
+        !isArray(spec) &&
+        typeof spec.evaluateAll === 'function'
+      ) {
+        return { kind: 'locator', locator: spec }
+      }
+      if (typeof spec === 'string') {
+        requireText(call, fieldName, spec)
+        return { kind: 'selector', value: spec }
+      }
+      const target = parseOptionsObject(call, spec)
+      const kinds = []
+      if (target.ref !== undefined) kinds.push('ref')
+      if (target.selector !== undefined) kinds.push('selector')
+      if (target.role !== undefined) kinds.push('role')
+      if (target.label !== undefined) kinds.push('label')
+      if (target.placeholder !== undefined) kinds.push('placeholder')
+      if (target.text !== undefined) kinds.push('text')
+      if (target.testId !== undefined) kinds.push('testId')
+      if (kinds.length !== 1) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${fieldName} needs exactly one of ref, selector, role, label, placeholder, text or testId, got ${kinds.length}`,
+        )
+      }
+      const kind = kinds[0]
+      const value = target[kind]
+      if (kind === 'role') {
+        requireText(call, `${fieldName}.role`, value)
+        const roleOptions = {}
+        if (target.name !== undefined) {
+          requireText(call, `${fieldName}.name`, target.name)
+          roleOptions.name = target.name
+        }
+        const exact = macroExact(call, target, fieldName)
+        if (exact !== undefined) roleOptions.exact = exact
+        return { kind, value, roleOptions }
+      }
+      requireText(call, `${fieldName}.${kind}`, value)
+      const exact = macroExact(call, target, fieldName)
+      return { kind, value, exact }
+    }
+
+    function macroLocatorFromPlan(page, plan) {
+      if (plan.kind === 'locator') return plan.locator
+      if (plan.kind === 'selector') return page.locator(plan.value)
+      if (plan.kind === 'role') return page.getByRole(plan.value, plan.roleOptions)
+      if (plan.kind === 'ref') return page.getByRef(plan.value)
+      if (plan.kind === 'label') {
+        return plan.exact === undefined
+          ? page.getByLabel(plan.value)
+          : page.getByLabel(plan.value, { exact: plan.exact })
+      }
+      if (plan.kind === 'placeholder') {
+        return plan.exact === undefined
+          ? page.getByPlaceholder(plan.value)
+          : page.getByPlaceholder(plan.value, { exact: plan.exact })
+      }
+      if (plan.kind === 'text') {
+        return plan.exact === undefined
+          ? page.getByText(plan.value)
+          : page.getByText(plan.value, { exact: plan.exact })
+      }
+      return page.getByTestId(plan.value)
+    }
+
+    function macroLocator(call, page, spec, fieldName) {
+      return macroLocatorFromPlan(page, macroTargetPlan(call, spec, fieldName))
+    }
+
+    function macroActionOptions(call, spec) {
+      const out = {}
+      if (spec.timeout !== undefined) {
+        out.timeout = parseTimeout(call, spec, undefined)
+      }
+      return out
+    }
+
+    const BATCH_ACTIONS = {
+      click: true,
+      dblclick: true,
+      hover: true,
+      fill: true,
+      press: true,
+      check: true,
+      uncheck: true,
+      select: true,
+      setChecked: true,
+      focus: true,
+      clear: true,
+    }
+
+    const FORM_FIELD_KINDS = {
+      fill: true,
+      select: true,
+      check: true,
+      uncheck: true,
+      radio: true,
+      press: true,
+      click: true,
+      clear: true,
+    }
+
+    function macroRequireSelectValue(call, fieldName, value) {
+      if (typeof value === 'string' || typeof value === 'number') {
+        if (typeof value === 'string' && value.length === 0) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: ${fieldName}.value must be a non-empty string, number or array`,
+          )
+        }
+        return
+      }
+      if (isArray(value) && value.length > 0) return
+      throw refuse(
+        call,
+        'invalid_input',
+        `${call}: ${fieldName}.value must be a non-empty string, number or array`,
+      )
+    }
+
+    function macroRequireFillValue(call, fieldName, value) {
+      if (value === undefined || value === null) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${fieldName}.value is required for fill`,
+        )
+      }
+      if (typeof value !== 'string' && typeof value !== 'number') {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${fieldName}.value must be a string or number for fill`,
+        )
+      }
+    }
+
+    function macroRequireKey(call, fieldName, value) {
+      if (typeof value !== 'string' || value.length === 0) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${fieldName}.value must be a non-empty key string for press`,
+        )
+      }
+    }
+
+    function macroRequireBoolean(call, fieldName, value, what) {
+      if (typeof value !== 'boolean') {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${fieldName}.value must be a boolean for ${what}`,
+        )
+      }
+    }
+
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+
+    // Opens a page through `newPage`, navigates and snapshots; closes it if either fails so a
+    // failed open never leaks a half-opened tab.
+    async function macroOpen(call, newPage, url, options) {
+      requireText(call, 'url', url)
+      const opts = parseOptionsObject(call, options)
+      const gotoOptions = macroGotoOptions(call, opts)
+      const snapshotOptions = macroSnapshotOptions(call, opts)
+      const page = await newPage()
+      try {
+        await page.goto(url, gotoOptions)
+        const snapshot = await macroTakeSnapshot(page, snapshotOptions)
+        return {
+          tabId: typeof page.tabId === 'number' ? page.tabId : null,
+          page,
+          url: macroPageUrl(page),
+          title: macroPageTitle(page),
+          snapshot,
+        }
+      } catch (error) {
+        try {
+          await page.close()
+        } catch {
+          // The page may already be closed.
+        }
+        throw error
+      }
+    }
+
+    // A branch's view of the shared context, scoped to its own task: new tabs join the task and
+    // pages() lists only its tabs; everything else delegates to the real context.
+    function macroBranchContext(base, task) {
+      return new Proxy(base, {
+        get(target, property) {
+          if (property === 'newPage') return () => task.newPage()
+          if (property === 'pages') return () => task.pages()
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    }
+
+    // A branch's view of neo: its own page opens and findPage stay inside the branch's task.
+    function macroBranchNeo(task, branchContext) {
+      const branch = {
+        ...neo,
+        open: (url, options) =>
+          macroOpen('neo.open', () => branchContext.newPage(), url, options),
+        findPage: (query, options) => {
+          const opts = parseOptionsObject('neo.findPage', options)
+          return neo.findPage(query, { ...opts, taskId: task.id })
+        },
+      }
+      // Spread omits neo's non-enumerable unavailable-host stubs; keep them on the branch too.
+      for (const name of unavailable) {
+        Object.defineProperty(branch, name.slice('neo.'.length), {
+          value: async () => invoke(name, { pages: [], input: null }),
+        })
+      }
+      return Object.freeze(branch)
+    }
+
+    function macroIsStopped(error) {
+      return (
+        error !== null &&
+        typeof error === 'object' &&
+        (error.code === 'stopped' || error.stop !== undefined)
+      )
+    }
+
+    function macroBranchFailure(index, error, taskId, tabId) {
+      const result = {
+        index,
+        ok: false,
+        error: macroErrorMessage(error),
+        taskId,
+        tabId,
+      }
+      if (error !== null && typeof error === 'object') {
+        if (typeof error.code === 'string') result.code = error.code
+        if (typeof error.owner === 'string') result.owner = error.owner
+        if (typeof error.delivery === 'string') result.delivery = error.delivery
+        if (typeof error.retryable === 'boolean') result.retryable = error.retryable
+        if (typeof error.operationId === 'string')
+          result.operationId = error.operationId
+      }
+      return result
+    }
+
+    async function macroRunParallelBranch(plan, isolate, sharedPage) {
+      let task = null
+      let page = sharedPage
+      try {
+        if (isolate) {
+          task = await neo.createTask()
+          page = await task.newPage()
+        }
+      } catch (error) {
+        if (macroIsStopped(error)) throw error
+        return macroBranchFailure(
+          plan.index,
+          error,
+          task === null ? null : task.id,
+          null,
+        )
+      }
+      const branchContext =
+        task === null ? context : macroBranchContext(context, task)
+      const branchNeo =
+        task === null ? neo : macroBranchNeo(task, branchContext)
+      const taskId =
+        task !== null
+          ? task.id
+          : page !== null &&
+              page !== undefined &&
+              typeof page.taskId === 'string'
+            ? page.taskId
+            : null
+      const tabId =
+        page !== null &&
+        page !== undefined &&
+        typeof page.tabId === 'number'
+          ? page.tabId
+          : null
+      const branch = {
+        index: plan.index,
+        page,
+        task,
+        neo: branchNeo,
+        context: branchContext,
+      }
+      try {
+        const value = await plan.run(branch)
+        return { index: plan.index, ok: true, value, taskId, tabId }
+      } catch (error) {
+        if (macroIsStopped(error)) throw error
+        return macroBranchFailure(plan.index, error, taskId, tabId)
+      }
+    }
+
     const neo = {
       ...host,
+      // One-call shortcuts. Each returns the end state (snapshot by default) so the next step
+      // needs no separate look round trip.
+      go: async (url, options) => {
+        const call = 'neo.go'
+        requireText(call, 'url', url)
+        const opts = parseOptionsObject(call, options)
+        const page = macroPage(call, opts)
+        const gotoOptions = macroGotoOptions(call, opts)
+        const snapshotOptions = macroSnapshotOptions(call, opts)
+        await page.goto(url, gotoOptions)
+        const snapshot = await macroTakeSnapshot(page, snapshotOptions)
+        return {
+          url: macroPageUrl(page),
+          title: macroPageTitle(page),
+          tabId: typeof page.tabId === 'number' ? page.tabId : null,
+          snapshot,
+        }
+      },
+      open: (url, options) =>
+        macroOpen('neo.open', () => context.newPage(), url, options),
+      // Runs several script branches concurrently with bounded concurrency and returns their
+      // results in input order. Each branch gets its own task and tab by default; pass
+      // `isolate: false` (or `page`) to share one page. A failing branch is recorded in its
+      // slot instead of rejecting the whole macro.
+      parallel: async (scripts, options) => {
+        const call = 'neo.parallel'
+        if (!isArray(scripts) || scripts.length === 0) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: scripts must be a non-empty array`,
+          )
+        }
+        const opts = parseOptionsObject(call, options)
+        let concurrency = Math.min(4, scripts.length)
+        if (opts.concurrency !== undefined) {
+          if (
+            !Number.isInteger(opts.concurrency) ||
+            opts.concurrency < 1
+          ) {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: options.concurrency must be a positive integer`,
+            )
+          }
+          concurrency = Math.min(opts.concurrency, scripts.length)
+        }
+        const hasPage = opts.page !== undefined && opts.page !== null
+        if (hasPage) requirePage(call, opts.page)
+        let isolate = !hasPage
+        if (opts.isolate !== undefined) {
+          if (typeof opts.isolate !== 'boolean') {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: options.isolate must be a boolean`,
+            )
+          }
+          isolate = opts.isolate
+        }
+        if (isolate && hasPage) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: options.page is for shared pages; pass isolate: false to share it`,
+          )
+        }
+        const sharedPage = hasPage ? opts.page : runPage
+        // Validate and compile every branch before any task or tab is created.
+        const plans = []
+        for (let i = 0; i < scripts.length; i++) {
+          const item = scripts[i]
+          if (typeof item === 'function') {
+            plans.push({ index: i, run: (branch) => item(branch) })
+          } else if (typeof item === 'string') {
+            if (item.trim().length === 0) {
+              throw refuse(
+                call,
+                'invalid_input',
+                `${call}: scripts[${i}] must be a non-empty string or async function`,
+              )
+            }
+            let fn
+            try {
+              fn = new AsyncFunction(
+                'neo',
+                'page',
+                'context',
+                'task',
+                'branch',
+                item,
+              )
+            } catch (error) {
+              throw refuse(
+                call,
+                'invalid_input',
+                `${call}: scripts[${i}] did not compile: ${macroErrorMessage(error)}`,
+              )
+            }
+            plans.push({
+              index: i,
+              run: (branch) =>
+                fn.call(
+                  undefined,
+                  branch.neo,
+                  branch.page,
+                  branch.context,
+                  branch.task,
+                  branch,
+                ),
+            })
+          } else {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: scripts[${i}] must be a non-empty string or async function`,
+            )
+          }
+        }
+        const results = new Array(plans.length)
+        let next = 0
+        let stopped = false
+        const worker = async () => {
+          for (;;) {
+            if (stopped) return
+            const index = next
+            next += 1
+            if (index >= plans.length) return
+            try {
+              results[index] = await macroRunParallelBranch(
+                plans[index],
+                isolate,
+                sharedPage,
+              )
+            } catch (error) {
+              stopped = true
+              throw error
+            }
+          }
+        }
+        const workers = []
+        for (let i = 0; i < concurrency; i++) workers.push(worker())
+        await Promise.all(workers)
+        let failed = 0
+        for (const result of results) {
+          if (!result.ok) failed += 1
+        }
+        return {
+          ok: failed === 0,
+          total: results.length,
+          failed,
+          results,
+        }
+      },
+      batch: async (actions, options) => {
+        const call = 'neo.batch'
+        if (!isArray(actions) || actions.length === 0) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: actions must be a non-empty array`,
+          )
+        }
+        const opts = parseOptionsObject(call, options)
+        const page = macroPage(call, opts)
+        const snapshotOptions = macroSnapshotOptions(call, opts)
+        let stopOnError = true
+        if (opts.stopOnError !== undefined) {
+          if (typeof opts.stopOnError !== 'boolean') {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: options.stopOnError must be a boolean`,
+            )
+          }
+          stopOnError = opts.stopOnError
+        }
+        // Validate every action before the first side effect can run, then resolve targets.
+        const plans = []
+        for (let i = 0; i < actions.length; i++) {
+          const raw = parseOptionsObject(call, actions[i])
+          const rawAction = raw.action
+          const action = rawAction === 'selectOption' ? 'select' : rawAction
+          if (typeof action !== 'string' || BATCH_ACTIONS[action] !== true) {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: actions[${i}].action must be one of click, dblclick, hover, fill, press, check, uncheck, select, selectOption, setChecked, focus, clear`,
+            )
+          }
+          const targetPlan = macroTargetPlan(call, raw, `actions[${i}]`)
+          const plan = {
+            index: i,
+            action,
+            targetPlan,
+            options: macroActionOptions(call, raw),
+          }
+          if (action === 'fill') {
+            macroRequireFillValue(call, `actions[${i}]`, raw.value)
+            plan.value = String(raw.value)
+          } else if (action === 'press') {
+            const key = raw.key !== undefined ? raw.key : raw.value
+            macroRequireKey(call, `actions[${i}]`, key)
+            plan.key = key
+          } else if (action === 'select') {
+            macroRequireSelectValue(call, `actions[${i}]`, raw.value)
+            plan.value = raw.value
+          } else if (action === 'setChecked') {
+            macroRequireBoolean(call, `actions[${i}]`, raw.value, 'setChecked')
+            plan.checked = raw.value
+          }
+          plans.push(plan)
+        }
+        for (const plan of plans) {
+          plan.locator = macroLocatorFromPlan(page, plan.targetPlan)
+        }
+        const results = []
+        let done = 0
+        let failed = null
+        for (const plan of plans) {
+          try {
+            if (plan.action === 'click') {
+              await plan.locator.click(plan.options)
+            } else if (plan.action === 'dblclick') {
+              await plan.locator.dblclick(plan.options)
+            } else if (plan.action === 'hover') {
+              await plan.locator.hover(plan.options)
+            } else if (plan.action === 'fill') {
+              await plan.locator.fill(plan.value, plan.options)
+            } else if (plan.action === 'press') {
+              await plan.locator.press(plan.key, plan.options)
+            } else if (plan.action === 'check') {
+              await plan.locator.check(plan.options)
+            } else if (plan.action === 'uncheck') {
+              await plan.locator.uncheck(plan.options)
+            } else if (plan.action === 'select') {
+              await plan.locator.selectOption(plan.value, plan.options)
+            } else if (plan.action === 'setChecked') {
+              await plan.locator.setChecked(plan.checked, plan.options)
+            } else if (plan.action === 'focus') {
+              await plan.locator.focus(plan.options)
+            } else if (plan.action === 'clear') {
+              await plan.locator.clear(plan.options)
+            }
+            done += 1
+            results.push({ index: plan.index, action: plan.action, ok: true })
+          } catch (error) {
+            const message = macroErrorMessage(error)
+            results.push({
+              index: plan.index,
+              action: plan.action,
+              ok: false,
+              error: message,
+            })
+            if (failed === null) {
+              failed = { index: plan.index, action: plan.action, error: message }
+            }
+            if (stopOnError) break
+          }
+        }
+        let snapshot = null
+        let snapshotError = null
+        if (snapshotOptions !== null) {
+          try {
+            snapshot = await macroTakeSnapshot(page, snapshotOptions)
+          } catch (error) {
+            snapshotError = macroErrorMessage(error)
+          }
+        }
+        const result = {
+          ok: failed === null && snapshotError === null,
+          done,
+          total: plans.length,
+          results,
+          snapshot,
+        }
+        if (failed !== null) {
+          result.failedAt = failed.index
+          result.error = failed.error
+        }
+        if (snapshotError !== null) result.snapshotError = snapshotError
+        return result
+      },
+      fillForm: async (fields, options) => {
+        const call = 'neo.fillForm'
+        if (!isArray(fields) || fields.length === 0) {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: fields must be a non-empty array`,
+          )
+        }
+        const opts = parseOptionsObject(call, options)
+        const page = macroPage(call, opts)
+        const snapshotOptions = macroSnapshotOptions(call, opts)
+        const defaultTimeout =
+          opts.timeout !== undefined
+            ? parseTimeout(call, opts, undefined)
+            : undefined
+        // Validate every field and the submit target before touching the page.
+        const plans = []
+        for (let i = 0; i < fields.length; i++) {
+          const raw = parseOptionsObject(call, fields[i])
+          const fieldName = `fields[${i}]`
+          requireText(call, `${fieldName}.label`, raw.label)
+          let kind = raw.kind
+          if (kind === undefined) {
+            kind = typeof raw.value === 'boolean' ? 'check' : 'fill'
+          }
+          if (typeof kind !== 'string' || FORM_FIELD_KINDS[kind] !== true) {
+            throw refuse(
+              call,
+              'invalid_input',
+              `${call}: ${fieldName}.kind must be one of fill, select, check, uncheck, radio, press, click, clear`,
+            )
+          }
+          const exact = macroExact(call, raw, fieldName)
+          const actionOptions = macroActionOptions(call, raw)
+          if (actionOptions.timeout === undefined && defaultTimeout !== undefined) {
+            actionOptions.timeout = defaultTimeout
+          }
+          const plan = {
+            index: i,
+            label: raw.label,
+            kind,
+            exact,
+            actionOptions,
+          }
+          if (kind === 'fill') {
+            macroRequireFillValue(call, fieldName, raw.value)
+            plan.value = String(raw.value)
+          } else if (kind === 'select') {
+            macroRequireSelectValue(call, fieldName, raw.value)
+            plan.value = raw.value
+          } else if (kind === 'check' || kind === 'uncheck') {
+            macroRequireBoolean(call, fieldName, raw.value, kind)
+            plan.checked = kind === 'check' ? raw.value : false
+          } else if (kind === 'press') {
+            macroRequireKey(call, fieldName, raw.value)
+            plan.value = raw.value
+          } else if (kind === 'radio') {
+            if (raw.value !== undefined && raw.value !== true) {
+              throw refuse(
+                call,
+                'invalid_input',
+                `${call}: ${fieldName}.value must be true for radio when given`,
+              )
+            }
+          }
+          plans.push(plan)
+        }
+        let submitPlan = null
+        if (opts.submit !== undefined && opts.submit !== null) {
+          submitPlan = macroTargetPlan(call, opts.submit, 'options.submit')
+        }
+        for (const plan of plans) {
+          plan.locator =
+            plan.exact === undefined
+              ? page.getByLabel(plan.label)
+              : page.getByLabel(plan.label, { exact: plan.exact })
+        }
+        const submitLocator =
+          submitPlan === null ? null : macroLocatorFromPlan(page, submitPlan)
+        const submitOptions = {}
+        if (defaultTimeout !== undefined) submitOptions.timeout = defaultTimeout
+        let filled = 0
+        let submitted = false
+        let failed = null
+        for (const plan of plans) {
+          try {
+            if (plan.kind === 'fill') {
+              await plan.locator.fill(plan.value, plan.actionOptions)
+            } else if (plan.kind === 'select') {
+              await plan.locator.selectOption(plan.value, plan.actionOptions)
+            } else if (plan.kind === 'check' || plan.kind === 'uncheck') {
+              if (plan.checked) await plan.locator.check(plan.actionOptions)
+              else await plan.locator.uncheck(plan.actionOptions)
+            } else if (plan.kind === 'radio') {
+              await plan.locator.check(plan.actionOptions)
+            } else if (plan.kind === 'press') {
+              await plan.locator.press(plan.value, plan.actionOptions)
+            } else if (plan.kind === 'click') {
+              await plan.locator.click(plan.actionOptions)
+            } else if (plan.kind === 'clear') {
+              await plan.locator.clear(plan.actionOptions)
+            }
+            filled += 1
+          } catch (error) {
+            failed = {
+              label: plan.label,
+              index: plan.index,
+              error: macroErrorMessage(error),
+            }
+            break
+          }
+        }
+        if (failed === null && submitLocator !== null) {
+          try {
+            await submitLocator.click(submitOptions)
+            submitted = true
+          } catch (error) {
+            failed = {
+              action: 'submit',
+              error: macroErrorMessage(error),
+            }
+          }
+        }
+        let snapshot = null
+        let snapshotError = null
+        if (snapshotOptions !== null) {
+          try {
+            snapshot = await macroTakeSnapshot(page, snapshotOptions)
+          } catch (error) {
+            snapshotError = macroErrorMessage(error)
+          }
+        }
+        const result = {
+          ok: failed === null && snapshotError === null,
+          filled,
+          submitted,
+          snapshot,
+        }
+        if (failed !== null) {
+          if (failed.label !== undefined) result.failedLabel = failed.label
+          if (failed.index !== undefined) result.failedAt = failed.index
+          result.error = failed.error
+        }
+        if (snapshotError !== null) result.snapshotError = snapshotError
+        return result
+      },
+      extractTable: async (target, options) => {
+        const call = 'neo.extractTable'
+        const opts = parseOptionsObject(call, options)
+        const page = macroPage(call, opts)
+        const locator = macroLocator(call, page, target, 'target')
+        const tables = await locator.evaluateAll((els) => {
+          const out = []
+          for (const el of els) {
+            if (!el || typeof el.querySelectorAll !== 'function') continue
+            const rows = []
+            const trs = el.querySelectorAll('tr')
+            for (let i = 0; i < trs.length; i++) {
+              const cells = []
+              let headers = 0
+              let data = 0
+              const cellEls = trs[i].querySelectorAll('th,td')
+              for (let j = 0; j < cellEls.length; j++) {
+                const cell = cellEls[j]
+                const tag = String(cell.tagName || '').toUpperCase()
+                if (tag === 'TH') headers += 1
+                else data += 1
+                cells.push(String(cell.innerText || cell.textContent || '').trim())
+              }
+              if (cells.length === 0) continue
+              rows.push({ header: headers > 0 && data === 0, cells })
+            }
+            if (rows.length > 0) out.push(rows)
+          }
+          return out
+        })
+        const first =
+          isArray(tables)
+            ? tables.find((table) => isArray(table) && table.length > 0)
+            : undefined
+        if (!isArray(first)) return { headers: [], rows: [] }
+        const headers = []
+        const rows = []
+        for (const row of first) {
+          if (row.header && rows.length === 0) {
+            for (const cell of row.cells) headers.push(cell)
+          } else {
+            rows.push(row.cells)
+          }
+        }
+        return { headers, rows }
+      },
+      extractLinks: async (target, options) => {
+        const call = 'neo.extractLinks'
+        const opts = parseOptionsObject(call, options)
+        const page = macroPage(call, opts)
+        const locator = macroLocator(call, page, target, 'target')
+        const links = await locator.evaluateAll((els) => {
+          const out = []
+          const seen = new Set()
+          const add = (anchor) => {
+            if (!anchor) return
+            const href = String(
+              anchor.href || anchor.getAttribute('href') || '',
+            )
+            if (!href) return
+            const text = String(
+              anchor.innerText ||
+                anchor.textContent ||
+                anchor.getAttribute('aria-label') ||
+                anchor.getAttribute('title') ||
+                '',
+            ).trim()
+            const key = text + '\n' + href
+            if (seen.has(key)) return
+            seen.add(key)
+            out.push([text, href])
+          }
+          for (const el of els) {
+            if (!el) continue
+            const tag = String(el.tagName || '').toUpperCase()
+            if (tag === 'A') add(el)
+            if (typeof el.querySelectorAll === 'function') {
+              const anchors = el.querySelectorAll('a[href]')
+              for (let i = 0; i < anchors.length; i++) add(anchors[i])
+            }
+          }
+          return out
+        })
+        return isArray(links) ? links : []
+      },
+      findPage: (query, options) => {
+        const call = 'neo.findPage'
+        const isRegex =
+          query !== null &&
+          typeof query === 'object' &&
+          Object.prototype.toString.call(query) === '[object RegExp]'
+        if (!isRegex) requireText(call, 'query', query)
+        const opts = parseOptionsObject(call, options)
+        if (opts.taskId !== undefined) {
+          requireText(call, 'options.taskId', opts.taskId)
+        }
+        if (opts.includeClosed !== undefined && typeof opts.includeClosed !== 'boolean') {
+          throw refuse(
+            call,
+            'invalid_input',
+            `${call}: options.includeClosed must be a boolean`,
+          )
+        }
+        let pages
+        try {
+          pages =
+            typeof context.pages === 'function'
+              ? context.pages()
+              : context._knownPages()
+        } catch {
+          pages = context._knownPages()
+        }
+        if (!isArray(pages)) pages = []
+        const needle = isRegex ? '' : query.toLowerCase()
+        for (const candidate of pages) {
+          if (!candidate || typeof candidate.url !== 'function') continue
+          if (
+            opts.includeClosed !== true &&
+            typeof candidate.isClosed === 'function' &&
+            candidate.isClosed()
+          ) {
+            continue
+          }
+          if (
+            opts.taskId !== undefined &&
+            candidate.taskId !== opts.taskId
+          ) {
+            continue
+          }
+          const url = macroPageUrl(candidate)
+          const title = macroPageTitle(candidate)
+          if (isRegex) {
+            if (query.global || query.sticky) query.lastIndex = 0
+            if (query.test(url) || query.test(title)) return candidate
+          } else if (
+            url.toLowerCase().indexOf(needle) >= 0 ||
+            title.toLowerCase().indexOf(needle) >= 0
+          ) {
+            return candidate
+          }
+        }
+        return null
+      },
       createTask: async (name) =>
         Task._from(
           await invoke('neo.createTask', name === undefined ? {} : { name }),

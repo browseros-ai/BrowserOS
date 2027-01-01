@@ -6,6 +6,8 @@ use std::str::FromStr;
 use neo_takeover::Xvnc;
 use neo_telemetry::{TelemetryConfig, TelemetryError};
 
+use super::memory_config::MemoryConfig;
+use super::replay_config::ReplayBudgetConfig;
 use super::{ConfigError, Defaults};
 
 /// Opt-in flag for the Jev helpers (`neo.jevFind`, `neo.jevFindAll`, `neo.jevCheck`, `neo.jevChoose`,
@@ -18,7 +20,7 @@ pub(crate) const JEV_KEY_FILE_ENV: &str = "NEO_JEV_KEY_FILE";
 
 /// The process environment, read once at start. A plain data bag: `from_lookup` validated every
 /// field, and nothing else in the crate reads an env var.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EnvConfig {
     /// `BROWSERCLAW_DIR` (trimmed, non-empty), else `.browserclaw` under `home`. Logs, the trace
     /// store and the default host socket live under it.
@@ -65,6 +67,11 @@ pub(crate) struct EnvConfig {
     /// handle from it. Startup-only: no `/v1/settings` key changes it. Its `Debug` never prints
     /// an exporter header's value, which can carry a collector's credential.
     pub(crate) telemetry: TelemetryConfig,
+    /// `NEO_MEMORY_*`, `NEO_RUN_*`, `NEO_JS_*`, `NEO_REALM_*` (P0-1).
+    pub(crate) memory: MemoryConfig,
+    /// `NEO_REPLAY_*`, `NEO_CONFIRM_QUEUE_MAX`, `NEO_KEPT_OUTPUT_BYTES`, `NEO_TRACE_SQLITE_POOL_MAX`
+    /// (P1-1).
+    pub(crate) replay: ReplayBudgetConfig,
 }
 
 /// Whether Chromium runs in hosted mode, where popups open as tabs Neo can drive.
@@ -169,8 +176,12 @@ impl EnvConfig {
         // Through the same `read`, so a test's map reaches the telemetry variables too, and a
         // blank one is unset like every other here.
         let telemetry = TelemetryConfig::from_env(&read).map_err(telemetry_error)?;
+        let memory = MemoryConfig::from_lookup(&read)?;
+        let replay = ReplayBudgetConfig::from_lookup(&read)?;
         Ok(Self {
             telemetry,
+            memory,
+            replay,
             ignored_trace_value_bytes: read("CLAW_TRACE_VALUE_BYTES").is_some(),
             log_filter: read("CLAW_LOG").unwrap_or_else(|| Defaults::LOG_FILTER.to_owned()),
             hosted_mode,
@@ -300,6 +311,8 @@ mod tests {
                 },
                 ignored_trace_value_bytes: false,
                 telemetry: TelemetryConfig::default(),
+                memory: crate::config::MemoryConfig::default(),
+                replay: crate::config::ReplayBudgetConfig::default(),
             },
             "an image that sets nothing gets the documented defaults"
         );

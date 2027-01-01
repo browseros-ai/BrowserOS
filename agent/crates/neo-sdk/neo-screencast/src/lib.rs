@@ -233,6 +233,15 @@ impl CaptureHub {
         Ok(lease)
     }
 
+    /// Aggregate screencast frame-queue depth (frames, bytes) and dropped frames for the
+    /// current capture link, or zeros before one opens.
+    #[doc(hidden)]
+    pub async fn screencast_frame_queue_stats(&self) -> (usize, usize, u64) {
+        let link = self.link.lock().await;
+        link.as_ref()
+            .map_or((0, 0, 0), |link| link.frame_queue_stats())
+    }
+
     /// The capture connection, reopened after it broke.
     async fn link(&self) -> Result<Arc<Link>, CaptureError> {
         let mut link = self.link.lock().await;

@@ -228,7 +228,10 @@ impl ErrorCode {
                 | CdpError::Timeout { .. }
                 | CdpError::Transport(_)
                 | CdpError::Discovery(_) => Self::BrowserDisconnected,
-                CdpError::Protocol { .. } | CdpError::Json(_) => Self::Internal,
+                CdpError::Protocol { .. }
+                | CdpError::TooLarge { .. }
+                | CdpError::TooManyPending
+                | CdpError::Json(_) => Self::Internal,
             },
             CoreError::UnknownPage(_)
             | CoreError::UnknownPageShort(_)

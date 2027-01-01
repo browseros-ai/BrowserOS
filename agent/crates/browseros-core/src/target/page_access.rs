@@ -39,24 +39,116 @@ impl PageAccess {
         self: &Arc<Self>,
         additional: Option<&dyn PageAdmission>,
     ) -> Result<PageSession, CoreError> {
-        let live = self.view.validate_live().await?;
+        // An already attached ordinary page validates its scope first and then reads the tab
+        // after that scope pass. Cached attachment awaits nothing native, so that single tab
+        // read is the post-scope admission snapshot and no second read is needed.
+        let cached = self.view.expected_created_page.is_none()
+            && self
+                .view
+                .session
+                .pages
+                .get_attached_session(self.page.clone())
+                .await
+                .is_some();
+        let mut session = if cached {
+            let live = self.view.validate_live_with(None).await?;
+            let guard = self.view.epoch_guard()?;
+            let fresh = self
+                .view
+                .session
+                .pages
+                .refresh_with_epoch(self.page.clone(), guard.clone())
+                .await?
+                .ok_or_else(|| CoreError::UnknownPage(self.page.clone()))?;
+            let admission = Admission {
+                access: self,
+                scope: live.as_ref().map(|live| &live.scope),
+                windows: live.as_ref().map_or(&[], |live| live.windows.as_slice()),
+                additional,
+            };
+            self.view
+                .session
+                .pages
+                .get_session_admitted_prefetched_with_epoch(
+                    self.page.clone(),
+                    Some(fresh),
+                    &admission,
+                    guard,
+                    false,
+                )
+                .await?
+        } else {
+            // Read the tab first so scope validation can reuse that reply for the creation
+            // receipt check, then hand the already admitted incarnation to attachment
+            // acquisition instead of reading the same tab again before the attach.
+            let guard = self.view.epoch_guard()?;
+            let fresh = self
+                .view
+                .session
+                .pages
+                .refresh_with_epoch(self.page.clone(), guard.clone())
+                .await?
+                .ok_or_else(|| CoreError::UnknownPage(self.page.clone()))?;
+            let live = self.view.validate_live_with(Some(&fresh)).await?;
+            let admission = Admission {
+                access: self,
+                scope: live.as_ref().map(|live| &live.scope),
+                windows: live.as_ref().map_or(&[], |live| live.windows.as_slice()),
+                additional,
+            };
+            self.view
+                .session
+                .pages
+                .get_session_admitted_prefetched_with_epoch(
+                    self.page.clone(),
+                    Some(fresh),
+                    &admission,
+                    guard,
+                    true,
+                )
+                .await?
+        };
+        // `get_session_admitted_prefetched_with_epoch` already refreshed and admitted the
+        // returned incarnation after attachment; a second fresh here spent four CDP calls
+        // re-asking the same tab before the caller's first send (which checks admission itself).
+        session.session = session.session.with_admission(Arc::new(PageProtocol {
+            access: self.clone(),
+            root_session: session.session_id.clone(),
+        }));
+        Ok(session)
+    }
+
+    /// Acquires the session with the page incarnation and live scope that the caller just
+    /// refreshed and validated for this exact view. Reusing the admission pass removes the
+    /// duplicate scope reads and pre-attachment tab read of the un-merged acquisition path.
+    pub(super) async fn session_admitted_prefetched(
+        self: &Arc<Self>,
+        additional: Option<&dyn PageAdmission>,
+        fresh: PageInfo,
+        live: Option<super::LiveScope>,
+    ) -> Result<PageSession, CoreError> {
         let admission = Admission {
             access: self,
             scope: live.as_ref().map(|live| &live.scope),
             windows: live.as_ref().map_or(&[], |live| live.windows.as_slice()),
             additional,
         };
+        // The page refresh and live scope have already been admitted; an ordinary cached
+        // attachment awaits no native work, so its post-attach tab read is redundant. A
+        // creating view keeps the recheck because its receipt must bracket attachment.
+        let recheck_cached = self.view.expected_created_page.is_some();
         let mut session = self
             .view
             .session
             .pages
-            .get_session_admitted_with_epoch(
+            .get_session_admitted_prefetched_with_epoch(
                 self.page.clone(),
+                Some(fresh),
                 &admission,
                 self.view.epoch_guard()?,
+                recheck_cached,
             )
             .await?;
-        self.fresh().await?;
         session.session = session.session.with_admission(Arc::new(PageProtocol {
             access: self.clone(),
             root_session: session.session_id.clone(),

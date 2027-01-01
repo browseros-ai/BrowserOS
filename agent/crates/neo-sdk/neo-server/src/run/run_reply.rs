@@ -114,6 +114,33 @@ pub(crate) enum ReplyDelivery {
     Unknown,
 }
 
+/// Which part of a run a failure belongs to, for stage-aware diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunStage {
+    /// The call's arguments or `_meta` were refused before admission.
+    Request,
+    /// `requestId` admission or replay lookup refused the call.
+    Admission,
+    /// Capturing the view, restored holders or default page failed or timed out.
+    Prepare,
+    /// The run started and its script, teardown or output persistence failed or stopped.
+    Script,
+}
+
+impl RunStage {
+    /// The wire and log name.
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Admission => "admission",
+            Self::Prepare => "prepare",
+            Self::Script => "script",
+        }
+    }
+}
+
 /// The run's error, in the shape of the trace's `ErrorRecord`. A plain data bag.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +167,14 @@ pub(crate) struct ReplyError {
     /// For an op's error that escaped the script: whether its write reached the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) delivery: Option<ReplyDelivery>,
+    /// Optional stage attribution for a failure. Gated and optional so ordinary replies keep
+    /// their exact bytes and older stored replays remain readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stage: Option<RunStage>,
+    /// Optional hint, in milliseconds, for a retryable transient failure. Never a promise the
+    /// repeat will succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_after_ms: Option<u64>,
 }
 
 /// One op in the reply's lines. A plain data bag.
@@ -218,6 +253,7 @@ impl RunReply {
             access: run.access(),
             tips: Vec::new(),
         }
+        .with_stage(RunStage::Script)
     }
 
     /// Whether the caller was given `text` whole: inside one string of the returned value, or
@@ -253,10 +289,20 @@ impl RunReply {
         self
     }
 
+    /// Attributes a failure to `stage`; a successful reply has no error to attribute.
+    #[must_use]
+    pub(crate) fn with_stage(mut self, stage: RunStage) -> Self {
+        if let Some(error) = &mut self.error {
+            error.stage = Some(stage);
+        }
+        self
+    }
+
     /// A call refused before it ran: nothing happened, so repeating it is safe.
     #[must_use]
     pub(crate) fn refused(id: RunId, error: &OperationError) -> Self {
         Self::failed(id, ReplyEffects::None, ReplyError::from_error(error, true))
+            .with_stage(RunStage::Request)
     }
 
     /// A call stopped by its deadline, caller departure, or shutdown during pre-start capture or
@@ -272,6 +318,7 @@ impl RunReply {
                 ReplyError::from_error(&reason.error(), true),
             )
         }
+        .with_stage(RunStage::Prepare)
     }
 
     /// The run's own task ended without a reply (it panicked). Its ops may have sent anything.
@@ -286,6 +333,7 @@ impl RunReply {
             ReplyEffects::Unknown,
             ReplyError::from_error(&error, false),
         )
+        .with_stage(RunStage::Script)
     }
 
     /// A repeat of a `requestId` whose replay window has passed, as call `id` (D14). It is this
@@ -305,21 +353,28 @@ impl RunReply {
             delivery: Some(ReplyDelivery::NotSent),
             ..ReplyError::from_error(&error, false)
         };
-        Self::failed(id, ReplyEffects::None, error)
+        Self::failed(id, ReplyEffects::None, error).with_stage(RunStage::Admission)
     }
 
     /// The trace's end record, with this reply as the replay when a repeat of `request` could
     /// ask for it.
     #[must_use]
     pub(crate) fn trace_end(&self, request: Option<&RequestId>) -> RunEnd {
+        // Serialize the reply once; when a replay is kept, its value is the result's copy.
+        let replay = request.and_then(|_| serde_json::to_value(self).ok());
+        let result = match self.status {
+            ReplyStatus::Ok => replay
+                .as_ref()
+                .and_then(|reply| reply.get("value"))
+                .cloned()
+                .or_else(|| Some(self.value.clone())),
+            ReplyStatus::Error | ReplyStatus::Cancelled | ReplyStatus::Timeout => None,
+        };
         RunEnd {
             status: self.status.trace_status(),
             error: self.error.as_ref().map(ReplyError::record),
-            result: match self.status {
-                ReplyStatus::Ok => Some(self.value.clone()),
-                ReplyStatus::Error | ReplyStatus::Cancelled | ReplyStatus::Timeout => None,
-            },
-            replay: request.and_then(|_| serde_json::to_value(self).ok()),
+            result,
+            replay,
         }
     }
 
@@ -400,16 +455,40 @@ impl From<Delivery> for ReplyDelivery {
     }
 }
 
+/// A backoff hint for a retryable transient failure; `None` when repeating is unsafe, the cause
+/// is not transient, or the caller is the one that left.
+fn retry_after_ms(code: ErrorCode, retryable: bool) -> Option<u64> {
+    if !retryable {
+        return None;
+    }
+    if code == ErrorCode::TRACE_UNAVAILABLE {
+        return Some(500);
+    }
+    if code == ErrorCode::BROWSER_UNAVAILABLE
+        || code == ErrorCode::BROWSER_DISCONNECTED
+        || code == ErrorCode::RUN_TIMEOUT
+        || code == ErrorCode::CDP_TIMEOUT
+        || code == ErrorCode::PAGE_BUSY
+        || code == ErrorCode::SHUTTING_DOWN
+    {
+        return Some(1000);
+    }
+    None
+}
+
 impl ReplyError {
     fn from_error(error: &OperationError, retryable: bool) -> Self {
+        let code = error.code();
         Self {
             owner: error.owner(),
-            code: error.code().as_str().to_owned(),
+            code: code.as_str().to_owned(),
             diagnostic_code: error.diagnostic_code(),
             message: error.message().to_owned(),
             retryable,
             operation_id: None,
             delivery: None,
+            stage: None,
+            retry_after_ms: retry_after_ms(code, retryable),
         }
     }
 

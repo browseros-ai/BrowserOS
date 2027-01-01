@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{io, mem};
 
+#[cfg(any(feature = "hosted-run", test))]
+use browseros_core::WithheldFeatures;
 use browseros_core::{BrowserView, CoreError, TabId};
 use neo_http::Settings;
 use neo_playwright::RunState;
-use neo_telemetry::{RunFacts, RunSpan, Telemetry, TraceContext};
+use neo_telemetry::{AdmissionResult, RunFacts, RunSpan, Telemetry, TraceContext};
 use neo_trace::{
     EpochMillis, RunEnded, RunId, RunOutputs, RunStarted, RunTabsScope, TaskId, TraceSink,
     TraceStore, Values,
@@ -22,14 +24,19 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::memory_governor::{
+    ADMISSION_RETRY_AFTER_MS, AdmissionDenial, AdmissionGrant, MemoryGovernor,
+};
 use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
-use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest};
+use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest, RunStage};
+#[cfg(any(feature = "hosted-run", test))]
+use crate::browser::RunTarget;
 use crate::browser::{
     BrowserLink, NeoTab, PageRef, RunScope, RunView, Sight, TabRegistry, TabsScope, TaskPage,
 };
 use crate::builtins;
-use crate::config::Defaults;
+use crate::config::{Defaults, MemoryConfig, ReplayBudgetConfig};
 #[cfg(feature = "hosted-run")]
 use crate::dispatch::FrameVersion;
 use crate::dispatch::{
@@ -37,13 +44,15 @@ use crate::dispatch::{
     telemetry_verdict,
 };
 use crate::host::TabHolders;
-use crate::runtime::{Script, ScriptEnd, ScriptOutcome, run_script};
+use crate::runtime::{RealmPool, Script, ScriptEnd, ScriptOutcome, run_script_with_pool};
 
 /// Runs `run` calls. One per process, shared by every request. There is no concurrency limit
 /// (design D6): every admitted run executes at once, and a waiting run costs about 0.3 MB and
 /// no thread.
 pub(crate) struct RunService {
     dispatcher: Arc<Dispatcher>,
+    /// Fresh realms whose fixed setup was evaluated before a run asks for one.
+    realms: RealmPool,
     browser: Arc<BrowserLink>,
     tabs: Arc<TabRegistry>,
     store: TraceStore,
@@ -66,6 +75,8 @@ pub(crate) struct RunService {
     /// The process's telemetry: each admitted run starts its `RunSpan` here, which its
     /// `RunGuard` then owns; a call refused before it became a run is counted here too.
     telemetry: Telemetry,
+    /// Process-wide memory budget and admission queue (`P0-1`).
+    governor: Arc<MemoryGovernor>,
     /// Makes the next run's task panic right after its start record, so tests can watch the
     /// panic boundary hold.
     #[cfg(test)]
@@ -126,9 +137,79 @@ impl RunService {
         self.dispatcher.listed_frame_versions(run, pages)
     }
 
-    /// The service.
+    /// The unbound tab census a host reads after a run: every tab an unbound script would see,
+    /// with the task holding it now. This is the same listing and ownership `open_pages` puts in
+    /// a fresh run's init (`context.pages()`), without building a realm or running a script for
+    /// an internal read.
+    #[cfg(any(feature = "hosted-run", test))]
+    pub(crate) async fn hosted_tab_census(
+        &self,
+    ) -> Result<Vec<(TabId, Option<TaskId>)>, OperationError> {
+        let view = self
+            .browser
+            .capture_view(&RunTarget::Unbound, WithheldFeatures::none())
+            .await
+            .ok_or_else(|| {
+                OperationError::neo(
+                    ErrorCode::BROWSER_UNAVAILABLE,
+                    "the browser is not connected yet; retry in a few seconds",
+                )
+            })?;
+        if let Some(holders) = &self.holders {
+            holders.ready().await;
+        }
+        let listing = match view.view.list_pages().await {
+            Ok(listing) => listing,
+            Err(error) => {
+                tracing::debug!(%error, "could not list the tabs for the census");
+                return Ok(Vec::new());
+            }
+        };
+        if let Some(blank_tab) = &self.blank_tab {
+            let listed: Vec<(TabId, &str)> = listing
+                .pages
+                .iter()
+                .map(|page| (page.tab_id, page.url.as_str()))
+                .collect();
+            blank_tab.settle(&listed).await;
+        }
+        self.tabs.wait_host_reserves().await;
+        let scope = RunScope::decide(self.settings.tabs_scope(), None);
+        let held = listing
+            .pages
+            .iter()
+            .map(PageRef::from)
+            .filter(|page| self.tabs.sight(&scope, page.tab) == Sight::Shown)
+            .map(|page| (page.tab, self.tabs.owner(page.tab)))
+            .collect();
+        Ok(held)
+    }
+
+    /// Starts building pre-warmed realms in the background. Hosts call this when the service
+    /// starts so the first request does not pay realm setup; without it every run builds its
+    /// own realm inline.
+    pub(crate) fn warm_realms(&self) {
+        self.realms.warm();
+    }
+
+    /// The service, with the default memory policy (`observe`) and replay bounds.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(parts: RunServiceParts) -> Arc<Self> {
+        Self::new_with_config(
+            parts,
+            MemoryConfig::default(),
+            ReplayBudgetConfig::default(),
+        )
+    }
+
+    /// The service with process-wide memory and replay-budget configuration.
+    #[must_use]
+    pub(crate) fn new_with_config(
+        parts: RunServiceParts,
+        memory: MemoryConfig,
+        replay: ReplayBudgetConfig,
+    ) -> Arc<Self> {
         let RunServiceParts {
             dispatcher,
             browser,
@@ -142,10 +223,35 @@ impl RunService {
             holders,
             telemetry,
         } = parts;
+        let realms = RealmPool::new_with_config(&memory);
+        let governor = MemoryGovernor::new(memory);
+        {
+            let realms = realms.clone();
+            let telemetry = telemetry.clone();
+            let enforces = governor.budget().enforces();
+            governor.on_pressure(move |transition| {
+                tracing::info!(
+                    from = transition.from.as_str(),
+                    to = transition.to.as_str(),
+                    "memory pressure state changed"
+                );
+                telemetry.pressure_transition(transition.from, transition.to);
+                if enforces {
+                    realms.set_pressure(transition.to);
+                }
+            });
+        }
+        let ledger = RequestLedger::new_with_budget(
+            store.clone(),
+            trace.clone(),
+            LedgerLimits::default(),
+            replay,
+        );
         Arc::new(Self {
             executions: TaskTracker::new(),
-            ledger: RequestLedger::new(store.clone(), trace.clone(), LedgerLimits::default()),
+            ledger,
             dispatcher,
+            realms,
             browser,
             tabs,
             store,
@@ -157,9 +263,28 @@ impl RunService {
             blank_tab,
             holders,
             telemetry,
+            governor,
             #[cfg(test)]
             crash_next_run: AtomicBool::new(false),
         })
+    }
+
+    /// The process-wide memory governor, for the sampler and host integration.
+    #[must_use]
+    pub(crate) fn governor(&self) -> Arc<MemoryGovernor> {
+        Arc::clone(&self.governor)
+    }
+
+    /// The realm pool, for gauges and tests.
+    #[must_use]
+    pub(crate) fn realms(&self) -> &RealmPool {
+        &self.realms
+    }
+
+    /// The request ledger, for the sampler and housekeeping prune.
+    #[must_use]
+    pub(crate) fn ledger(&self) -> &Arc<RequestLedger> {
+        &self.ledger
     }
 
     /// Runs one call to its reply. Awaiting this is waiting for the run; dropping the future is
@@ -186,9 +311,11 @@ impl RunService {
         match self.ledger.admit(&request.meta, &handle, setting).await {
             Admission::Fresh(ticket) => {
                 // No await between the claim and the spawn, so a caller that leaves now still
-                // leaves a run that publishes through its ticket.
-                self.executions
-                    .spawn(Arc::clone(self).execute(request, handle, ticket, setting));
+                // leaves a run that publishes through its ticket. The spawned task waits for a
+                // memory permit before preparing or leasing any realm.
+                self.executions.spawn(
+                    Arc::clone(self).admit_and_execute(request, handle, ticket, setting, would_be),
+                );
                 waiter.reply().await
             }
             Admission::Join(first) => first.reply().await,
@@ -197,9 +324,14 @@ impl RunService {
                 let reply = RunReply::duplicate(handle.id(), first).with_tabs_scope(would_be);
                 self.record_refused(request.code, request.meta, reply)
             }
-            Admission::Unavailable(error) => {
-                self.refuse_as(handle.id(), request.code, request.meta, &error, would_be)
-            }
+            Admission::Unavailable(error) => self.refuse_as(
+                handle.id(),
+                request.code,
+                request.meta,
+                &error,
+                would_be,
+                RunStage::Admission,
+            ),
         }
     }
 
@@ -211,7 +343,7 @@ impl RunService {
         error: &OperationError,
     ) -> Arc<RunReply> {
         let would_be = RunScope::would_be(self.settings.tabs_scope(), meta.task_id.as_ref());
-        self.refuse_as(RunId::new(), code, meta, error, would_be)
+        self.refuse_as(RunId::new(), code, meta, error, would_be, RunStage::Request)
     }
 
     /// Refuses a call as run `id`, recorded, saying the tabs it would have seen (`scope`).
@@ -222,12 +354,22 @@ impl RunService {
         meta: RunMeta,
         error: &OperationError,
         scope: RunTabsScope,
+        stage: RunStage,
     ) -> Arc<RunReply> {
-        self.record_refused(
-            code,
-            meta,
-            RunReply::refused(id, error).with_tabs_scope(scope),
-        )
+        let mut reply = RunReply::refused(id, error)
+            .with_tabs_scope(scope)
+            .with_stage(stage);
+        // Busy/resource-exhausted refusals are transient: repeating later is safe, so carry
+        // the same retry hint as governor admission refusals.
+        if matches!(
+            error.code(),
+            ErrorCode::BUSY | ErrorCode::RESOURCE_EXHAUSTED
+        ) && let Some(error) = &mut reply.error
+        {
+            error.retryable = true;
+            error.retry_after_ms = Some(ADMISSION_RETRY_AFTER_MS);
+        }
+        self.record_refused(code, meta, reply)
     }
 
     /// Records a refused call as a run that ended at once, so the reply's `id` resolves in the
@@ -241,6 +383,18 @@ impl RunService {
         // metadata without overlaying a retry's access on the original run's answer.
         let reply = reply.with_access(meta.access);
         let id = reply.id;
+        if let Some(error) = &reply.error {
+            tracing::debug!(
+                run = %id,
+                stage = error.stage.map(RunStage::as_str),
+                code = %error.code,
+                retryable = error.retryable,
+                retry_after_ms = error.retry_after_ms,
+                request_id = meta.request_id.as_ref().map(|id| id.as_str()),
+                task_id = meta.task_id.as_ref().map(|id| id.as_str()),
+                "run refused"
+            );
+        }
         self.trace.run_started(RunStarted {
             id,
             code,
@@ -267,6 +421,92 @@ impl RunService {
         Arc::new(reply)
     }
 
+    /// Waits for a memory-governor permit, then runs the call. No realm is leased or built and
+    /// no `RunCtx` starts while the call is queued. A caller that leaves while queued and does
+    /// not return within the orphan grace gives up its place and frees its `requestId` so a
+    /// retry can run cleanly.
+    async fn admit_and_execute(
+        self: Arc<Self>,
+        request: RunRequest,
+        handle: Arc<RunHandle>,
+        ticket: RunTicket,
+        setting: TabsScope,
+        would_be: RunTabsScope,
+    ) {
+        let timeout = self.governor.config().queue_timeout;
+        let acquired = tokio::select! {
+            biased;
+            result = self.governor.acquire(timeout) => result,
+            () = handle.orphaned() => {
+                let reply = RunReply::stopped_before_start(handle.id(), StopReason::CallerLeft)
+                    .with_tabs_scope(would_be)
+                    .with_stage(RunStage::Admission);
+                ticket.release(self.record_refused(
+                    request.code,
+                    request.meta,
+                    reply,
+                ));
+                return;
+            }
+        };
+        let grant = match acquired {
+            Ok(grant) => {
+                self.telemetry.run_admitted(if grant.queued {
+                    AdmissionResult::Queued
+                } else {
+                    AdmissionResult::Admitted
+                });
+                if let Some(waited) = grant.waited {
+                    self.telemetry.run_queue_wait(waited);
+                }
+                grant
+            }
+            Err(denial) => {
+                self.telemetry.run_admitted(denial.result());
+                let reply = self.refuse_admission(
+                    handle.id(),
+                    request.code,
+                    request.meta,
+                    denial,
+                    would_be,
+                );
+                ticket.release(Arc::clone(&reply));
+                return;
+            }
+        };
+        self.execute(request, handle, ticket, setting, grant).await;
+    }
+
+    /// A typed retryable refusal for a call that could not get a memory permit in time.
+    fn refuse_admission(
+        &self,
+        id: RunId,
+        code: String,
+        meta: RunMeta,
+        denial: AdmissionDenial,
+        scope: RunTabsScope,
+    ) -> Arc<RunReply> {
+        let (error_code, message) = match denial {
+            AdmissionDenial::Busy => (
+                ErrorCode::BUSY,
+                "Neo's run admission queue stayed full past its timeout; repeat the call after retryAfterMs",
+            ),
+            AdmissionDenial::ResourceExhausted => (
+                ErrorCode::RESOURCE_EXHAUSTED,
+                "Neo refused the run because process memory was critical; repeat the call after retryAfterMs",
+            ),
+        };
+        let error = OperationError::neo(error_code, message);
+        let mut reply = RunReply::refused(id, &error)
+            .with_tabs_scope(scope)
+            .with_stage(RunStage::Admission);
+        if let Some(error) = &mut reply.error {
+            error.retryable = true;
+            error.retry_after_ms = Some(ADMISSION_RETRY_AFTER_MS);
+        }
+        self.record_refused(code, meta, reply)
+    }
+
     /// The run task's body. Every return publishes through the ticket, and a panic anywhere
     /// in it unwinds through the guard (`run_ended` as a crash) and the ticket (a crashed
     /// reply for every waiter), so a caller always gets an answer; no `catch_unwind` (G16).
@@ -276,7 +516,11 @@ impl RunService {
         handle: Arc<RunHandle>,
         ticket: RunTicket,
         setting: TabsScope,
+        grant: AdmissionGrant,
     ) {
+        // Held for the run's whole life; dropping it (normal end, refusal or panic) releases
+        // the concurrency slot and wakes the head of the admission queue.
+        let _permit = grant.permit;
         let RunRequest {
             #[cfg(feature = "hosted-run")]
             host,
@@ -291,7 +535,14 @@ impl RunService {
             Prestart::Ready(view, page) => (*view, page),
             Prestart::Refused(error) => {
                 let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-                ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
+                ticket.release(self.refuse_as(
+                    handle.id(),
+                    code,
+                    meta,
+                    &error,
+                    would_be,
+                    RunStage::Prepare,
+                ));
                 return;
             }
             Prestart::Stopped(reason) => {
@@ -328,7 +579,8 @@ impl RunService {
         self.crash_if_asked();
         let script = async {
             let facts = self.open_pages(&run).await;
-            run_script(
+            run_script_with_pool(
+                &self.realms,
                 &run,
                 &self.dispatcher,
                 Script {
@@ -449,6 +701,17 @@ impl RunService {
             &playwright.full_snapshot_repeats(),
             &self.tabs,
         );
+        if let Some(error) = &reply.error {
+            tracing::debug!(
+                run = %run.id(),
+                stage = error.stage.map(RunStage::as_str),
+                code = %error.code,
+                retryable = error.retryable,
+                retry_after_ms = error.retry_after_ms,
+                task_id = run.task_id().map(|id| id.as_str()),
+                "run ended with an error"
+            );
+        }
         Arc::new(reply)
     }
 
@@ -814,6 +1077,41 @@ mod observation_tests {
                 wire.get("taskId"),
                 Some(&Value::Null),
                 "null must be serialized, not omitted"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn hosted_tab_census_matches_the_unbound_run_init() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let rig = TestRig::new().await?;
+            let owned = rig.owner_tab("https://census-task.example/").await?;
+            let user = rig.owner_tab("https://census-user.example/").await?;
+            let task = rig.tabs.create_task(None)?;
+            rig.tabs.touched(&owned, rig.tabs.seen());
+            rig.tabs.own(&owned, &task.id)?;
+            let service = rig.run_service(Duration::ZERO);
+            let (run, _guard) = rig.run(Duration::from_secs(30), None)?;
+            let facts = service.open_pages(&run).await;
+            let census = service.hosted_tab_census().await?;
+            let expected: Vec<_> = facts
+                .pages
+                .iter()
+                .map(|fact| (fact.tab, fact.task_id.clone()))
+                .collect();
+            let actual: Vec<_> = census
+                .into_iter()
+                .map(|(tab, holder)| (tab, holder.map(|id| id.to_string())))
+                .collect();
+            assert_eq!(actual, expected);
+            assert!(actual.iter().any(|(tab, holder)| {
+                *tab == owned.tab && holder.as_deref() == Some(task.id.as_str())
+            }));
+            assert!(
+                actual
+                    .iter()
+                    .any(|(tab, holder)| *tab == user.tab && holder.is_none())
             );
             Ok(())
         })

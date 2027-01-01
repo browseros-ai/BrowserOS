@@ -101,6 +101,19 @@ impl TestConnection {
         })
     }
 
+    /// Appends one reply to `method`'s queue, for a test whose next fake reply depends on a
+    /// token or context id learned from an earlier call.
+    pub fn push(&self, method: &str, reply: Value) -> Result<(), CdpError> {
+        self.script
+            .lock()
+            .map_err(|_| test_state_error())?
+            .queued
+            .entry(method.to_string())
+            .or_default()
+            .push_back(reply);
+        Ok(())
+    }
+
     /// Answers every later `method` call with `reply` once its queued replies are used, until
     /// the next `always` for the same method replaces it.
     pub fn always(&self, method: &str, reply: Value) -> Result<(), CdpError> {

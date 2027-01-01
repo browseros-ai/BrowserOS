@@ -235,6 +235,8 @@ mod tests {
                 xvnc: CLOSED_XVNC,
                 ignored_trace_value_bytes: false,
                 telemetry: TelemetryConfig::default(),
+                memory: crate::config::MemoryConfig::default(),
+                replay: crate::config::ReplayBudgetConfig::default(),
             },
             captcha: CaptchaConfig::default(),
             jev: None,

@@ -7,7 +7,10 @@
 //!  past LOG_CAPACITY in one ring   its oldest record goes
 //!  past LOG_TOTAL in all rings     1. the earliest-closed ring is cut to its `Closed`
 //!                                  2. only then, the fullest open ring's oldest record goes
-//!  past CLOSED_RINGS closed rings  the earliest-closed ring goes, folded into one watermark
+//!  past LOG_TOTAL_BYTES in all      the same order as LOG_TOTAL: closed rings cut first, then
+//!  rings                           the open ring holding the most bytes loses its oldest
+//!  a record over LOG_RECORD_BYTES  not retained: counted loss in its ring and metric
+//!  past CLOSED_RINGS closed rings  the earliest-closed-ring goes, folded into one watermark
 //!
 //!  read_tab_after(tab)  that tab's ring + the no-tab ring; loss from those two only
 //!  read_after           every ring, merged by seq; loss from all of them
@@ -21,7 +24,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::{iter, mem};
 
 use browseros_core::{FrameId, TabId, TargetId};
@@ -54,10 +57,150 @@ pub(crate) const LOG_TOTAL: usize = 16 * LOG_CAPACITY;
 /// `EventLog::folded`, so a long session's closed tabs cannot grow the log or crowd open tabs.
 pub(crate) const CLOSED_RINGS: usize = 1024;
 
+/// All rings' estimated retained bytes together (`NEO_EVENT_HUB_TOTAL_BYTES`; `0` disables
+/// the byte budget and keeps only the record count). About the payloads the old count cap
+/// estimated at 8 to 24 MB on typical events; large events push it up without this bound.
+pub(crate) const LOG_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// One event's estimated retained bytes above which it is not kept in a ring
+/// (`NEO_EVENT_HUB_RECORD_BYTES`; `0` disables the per-record cap). Its seq is still spent, so
+/// its ring reports the skipped record as loss, and the hub counts it.
+pub(crate) const LOG_RECORD_BYTES: usize = 1024 * 1024;
+
+fn configured_total_bytes() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_env_bytes("NEO_EVENT_HUB_TOTAL_BYTES", LOG_TOTAL_BYTES))
+}
+
+fn configured_record_bytes() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_env_bytes("NEO_EVENT_HUB_RECORD_BYTES", LOG_RECORD_BYTES))
+}
+
+fn parse_env_bytes(name: &str, default: usize) -> usize {
+    let Ok(raw) = std::env::var(name) else {
+        return default;
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let parsed = [
+        ("gib", 1024 * 1024 * 1024),
+        ("gb", 1024 * 1024 * 1024),
+        ("g", 1024 * 1024 * 1024),
+        ("mib", 1024 * 1024),
+        ("mb", 1024 * 1024),
+        ("m", 1024 * 1024),
+        ("kib", 1024),
+        ("kb", 1024),
+        ("k", 1024),
+        ("", 1),
+    ]
+    .into_iter()
+    .find_map(|(suffix, multiplier)| {
+        trimmed.strip_suffix(suffix).and_then(|digits| {
+            digits
+                .trim_end()
+                .parse::<usize>()
+                .ok()
+                .map(|value| (value, multiplier))
+        })
+    })
+    .and_then(|(value, multiplier)| value.checked_mul(multiplier));
+    match parsed {
+        Some(value) => value,
+        None => default,
+    }
+}
+
+/// The fixed Rust-side bytes of a retained record (enum, seq, stamp, string headers), before
+/// its heap payload. `>= 1` so tests can calibrate byte limits.
+const RECORD_BASE_BYTES: usize = size_of::<EventRecord>();
+
+fn frame_len(frame: &EventFrame) -> usize {
+    frame.name.len()
+        + frame.url.len()
+        + frame.url_fragment.len()
+        + frame.loader_id.as_ref().map_or(0, String::len)
+}
+
+fn value_len(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(text) => text.len() + 16,
+        Value::Array(items) => 16 + items.iter().map(value_len).sum::<usize>(),
+        Value::Object(map) => {
+            16 + map
+                .iter()
+                .map(|(key, value)| key.len() + 16 + value_len(value))
+                .sum::<usize>()
+        }
+    }
+}
+
+/// Estimated bytes one record retains: its fixed struct plus the heap strings and argument
+/// values it owns. Approximate by design (no serializer walk per written event), and monotone
+/// in every payload so a record over the per-record cap is really a large payload.
+fn record_bytes(record: &EventRecord) -> usize {
+    let event = &record.event;
+    let heap = match event {
+        PageEvent::Navigation(nav) => {
+            nav.url.len()
+                + nav.loader.as_ref().map_or(0, String::len)
+                + nav.unreachable.as_ref().map_or(0, String::len)
+        }
+        PageEvent::Worker { target, worker, .. } => {
+            target.0.len() + worker.id.len() + worker.url.len()
+        }
+        PageEvent::FrameLifecycle(frame) => frame.target.0.len() + frame_len(&frame.frame),
+        PageEvent::Load { target, frame, .. } => target.0.len() + frame_len(frame),
+        PageEvent::FrameDetached(frame) | PageEvent::FrameSwapped(frame) => frame.0.len(),
+        PageEvent::Opened(opened) => {
+            opened.target.0.len()
+                + opened.url.len()
+                + opened.opener.as_ref().map_or(0, |target| target.0.len())
+        }
+        PageEvent::Closed(target) | PageEvent::Crashed(target) => target.0.len(),
+        PageEvent::Dialog(dialog) | PageEvent::DialogClosed(dialog) => {
+            dialog.target.0.len() + dialog.message.len() + dialog.default_value.len()
+        }
+        PageEvent::Console(message) => {
+            let worker = message
+                .worker
+                .as_ref()
+                .map_or(0, |worker| worker.id.len() + worker.url.len());
+            let args: usize = message
+                .args
+                .iter()
+                .map(|arg| arg.preview.len() + arg.value.as_ref().map_or(0, value_len))
+                .sum();
+            worker
+                + message.target.0.len()
+                + message.kind.len()
+                + message.text.len()
+                + message.location.url.len()
+                + args
+        }
+        PageEvent::PageError(error) => {
+            error.target.0.len() + error.name.len() + error.message.len() + error.stack.len()
+        }
+        PageEvent::Download(download) => {
+            download.page.as_ref().map_or(0, |target| target.0.len())
+                + download.frame.0.len()
+                + download.guid.len()
+                + download.url.len()
+                + download.suggested_filename.len()
+        }
+        PageEvent::FileChooser(chooser) => {
+            chooser.target.0.len() + chooser.session.0.len() + chooser.frame.0.len()
+        }
+    };
+    RECORD_BASE_BYTES + heap
+}
+
 /// The log of page events since the `Playwright` started, the runs that read it, the dialogs
 /// held for them, and each download's progress. Shared by the facade (readers) and the target
 /// watcher (the writer).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct EventHub {
     /// A std mutex: every holder copies or appends and lets go, never across an await.
     log: Mutex<EventLog>,
@@ -76,6 +219,24 @@ pub(crate) struct EventHub {
     /// `Log` on the sessions whose console a run listens to (pages and their frames) and where
     /// `addScriptTag` reads CSP reports; the watcher reads each span's replay floor from it.
     log_leases: LogLeases,
+}
+
+impl Default for EventHub {
+    fn default() -> Self {
+        Self {
+            log: Mutex::new(EventLog::with_limits(
+                configured_total_bytes(),
+                configured_record_bytes(),
+            )),
+            workers: Default::default(),
+            changed: Notify::new(),
+            runs: Mutex::new(Vec::new()),
+            dialogs: Mutex::new(Default::default()),
+            downloads: Default::default(),
+            bindings: Mutex::new(HashMap::new()),
+            log_leases: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +267,14 @@ struct EventLog {
     folded_order: VecDeque<TargetId>,
     /// Records held across every ring, against [`LOG_TOTAL`].
     total: usize,
+    /// Estimated bytes held across every ring, against `max_total_bytes`.
+    total_bytes: usize,
+    /// Byte budget across all rings (`0` disables the byte budget).
+    max_total_bytes: usize,
+    /// Largest single record kept (`0` disables the per-record cap).
+    max_record_bytes: usize,
+    /// Records refused by `max_record_bytes` since the hub was made.
+    oversized_dropped: u64,
     /// The seq the last record got; seqs start at 1, so 0 reads "from the start".
     last_seq: u64,
     /// Each open tab's newest main-frame navigation, kept apart from the rings so a bounded ring
@@ -190,6 +359,8 @@ struct Ring {
     /// The newest record it dropped: a reader whose place is older lost something here.
     newest_dropped: Mark,
     state: RingState,
+    /// Estimated bytes of `records`.
+    bytes: usize,
 }
 
 /// Where a ring stands in [`EventLog::shed`]'s order.
@@ -273,28 +444,31 @@ impl Ring {
         }
     }
 
-    /// Drops the oldest record; whether there was one.
-    fn drop_oldest(&mut self) -> bool {
-        let Some(record) = self.records.pop_front() else {
-            return false;
-        };
+    /// Drops the oldest record and returns its estimated bytes; `None` when there was none.
+    fn drop_oldest(&mut self) -> Option<usize> {
+        let record = self.records.pop_front()?;
+        let bytes = record_bytes(&record);
+        self.bytes = self.bytes.saturating_sub(bytes);
         self.note_dropped(&record);
-        true
+        Some(bytes)
     }
 
     /// Keeps only its `Closed` records, which the host's close lookup and a reader's close
-    /// both need, and returns how many records went.
-    fn cut(&mut self) -> usize {
+    /// both need, and returns how many records went and the bytes they freed.
+    fn cut(&mut self) -> (usize, usize) {
         let before = self.records.len();
+        let mut freed = 0usize;
         for record in mem::take(&mut self.records) {
             if matches!(record.event, PageEvent::Closed(_)) {
                 self.records.push_back(record);
             } else {
+                freed = freed.saturating_add(record_bytes(&record));
                 self.note_dropped(&record);
             }
         }
+        self.bytes = self.bytes.saturating_sub(freed);
         self.state = RingState::Cut;
-        before - self.records.len()
+        (before - self.records.len(), freed)
     }
 
     /// The newest record this ring knows of, held or dropped: what removing it folds.
@@ -322,6 +496,15 @@ impl Ring {
 }
 
 impl EventLog {
+    /// A log with explicit byte limits, for tests (`0` disables a cap).
+    fn with_limits(max_total_bytes: usize, max_record_bytes: usize) -> Self {
+        Self {
+            max_total_bytes,
+            max_record_bytes,
+            ..Self::default()
+        }
+    }
+
     /// Every ring, open and closed, the no-tab ring first.
     fn rings(&self) -> impl Iterator<Item = &Ring> {
         iter::once(&self.no_tab)
@@ -389,8 +572,12 @@ impl EventLog {
         records
     }
 
-    /// Files `record` in `tab`'s ring (the no-tab ring for `None`), within [`LOG_CAPACITY`].
+    /// Files `record` in `tab`'s ring (the no-tab ring for `None`), within [`LOG_CAPACITY`]
+    /// and the byte caps. A record over `max_record_bytes` still spends its seq and is counted
+    /// as dropped in its ring, so readers learn of the gap without the payload being retained.
     fn push(&mut self, tab: Option<TargetId>, record: EventRecord) {
+        let bytes = record_bytes(&record);
+        let oversized = self.max_record_bytes > 0 && bytes > self.max_record_bytes;
         let ring = match tab {
             None => &mut self.no_tab,
             Some(target) => match self.closed.get_mut(&target) {
@@ -401,6 +588,9 @@ impl EventLog {
                         fold.count += 1;
                         self.folded = self.folded.max_seq(Mark::of(&record));
                         self.folded_count += 1;
+                        if oversized {
+                            self.oversized_dropped += 1;
+                        }
                         return;
                     }
                     None => self.open.entry(target).or_default(),
@@ -410,14 +600,22 @@ impl EventLog {
         // A record replayed into a cut ring (a held event of a tab already closed and trimmed)
         // goes at once: its tab's history is already cut, and keeping it would let an open
         // tab lose a record while this ring still held more than its close.
-        if ring.state == RingState::Cut {
+        if ring.state == RingState::Cut || oversized {
+            if oversized {
+                self.oversized_dropped += 1;
+            }
             ring.note_dropped(&record);
             return;
         }
         ring.records.push_back(record);
+        ring.bytes = ring.bytes.saturating_add(bytes);
         self.total += 1;
-        if ring.records.len() > LOG_CAPACITY && ring.drop_oldest() {
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if ring.records.len() > LOG_CAPACITY
+            && let Some(bytes) = ring.drop_oldest()
+        {
             self.total -= 1;
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
         }
     }
 
@@ -440,6 +638,7 @@ impl EventLog {
             if let Some(ring) = self.closed.remove(&gone) {
                 let held = ring.records.len();
                 self.total -= held;
+                self.total_bytes = self.total_bytes.saturating_sub(ring.bytes);
                 fold = Fold {
                     newest: ring.newest(),
                     count: ring.dropped + u64::try_from(held).unwrap_or(u64::MAX),
@@ -465,33 +664,57 @@ impl EventLog {
         self.frames.closed(target);
     }
 
-    /// Brings the total back under [`LOG_TOTAL`]. Closed tabs give way first, earliest close
-    /// first, each cut to its `Closed`; only when none is left to cut does the open ring holding
-    /// the most lose its oldest record (ties: the ring whose oldest record is oldest). So closed
-    /// tabs never crowd a live one, and a live tab is cut only past its share of the open rings.
-    /// The scan in the second step covers the open rings only: live tabs plus the no-tab ring.
+    /// Whether the log is over its record or byte cap.
+    fn over_budget(&self) -> bool {
+        self.total > LOG_TOTAL
+            || (self.max_total_bytes > 0 && self.total_bytes > self.max_total_bytes)
+    }
+
+    /// Brings the total and bytes back under [`LOG_TOTAL`] and the byte budget. Closed tabs
+    /// give way first, earliest close first, each cut to its `Closed`; only when none is left to
+    /// cut does the fullest open ring lose its oldest record (ties: the ring whose oldest record
+    /// is oldest). Under byte pressure alone the open ring holding the most bytes gives way
+    /// instead. So closed tabs never crowd a live one, and a live tab is cut only past its share
+    /// of the open rings. The scan in the second step covers the open rings only: live tabs plus
+    /// the no-tab ring.
     fn shed(&mut self) {
-        while self.total > LOG_TOTAL {
+        while self.over_budget() {
             if let Some(target) = self.closing_order.get(self.cut) {
                 if let Some(ring) = self.closed.get_mut(target) {
-                    self.total -= ring.cut();
+                    let (count, freed_bytes) = ring.cut();
+                    self.total -= count;
+                    self.total_bytes = self.total_bytes.saturating_sub(freed_bytes);
                 }
                 self.cut += 1;
                 continue;
             }
-            let fullest = iter::once(&mut self.no_tab)
-                .chain(self.open.values_mut())
-                .filter(|ring| !ring.records.is_empty())
-                .max_by_key(|ring| {
-                    let oldest = ring.records.front().map_or(0, |record| record.seq);
-                    (ring.records.len(), Reverse(oldest))
-                });
+            let bytes_pressure_only = self.total <= LOG_TOTAL
+                && self.max_total_bytes > 0
+                && self.total_bytes > self.max_total_bytes;
+            let fullest = if bytes_pressure_only {
+                iter::once(&mut self.no_tab)
+                    .chain(self.open.values_mut())
+                    .filter(|ring| !ring.records.is_empty())
+                    .max_by_key(|ring| {
+                        let oldest = ring.records.front().map_or(0, |record| record.seq);
+                        (ring.bytes, Reverse(oldest))
+                    })
+            } else {
+                iter::once(&mut self.no_tab)
+                    .chain(self.open.values_mut())
+                    .filter(|ring| !ring.records.is_empty())
+                    .max_by_key(|ring| {
+                        let oldest = ring.records.front().map_or(0, |record| record.seq);
+                        (ring.records.len(), Reverse(oldest))
+                    })
+            };
             // None: only cut rings hold records, at most `CLOSED_RINGS` of them.
             let Some(ring) = fullest else {
                 break;
             };
-            if ring.drop_oldest() {
+            if let Some(bytes) = ring.drop_oldest() {
                 self.total -= 1;
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
             }
         }
     }
@@ -554,6 +777,45 @@ impl EventHub {
             hub: Arc::clone(&hub),
         };
         (hub, writer)
+    }
+
+    /// A hub with explicit byte limits and its one writer, for tests (`0` disables a cap).
+    fn new_with_limits(
+        max_total_bytes: usize,
+        max_record_bytes: usize,
+    ) -> (Arc<Self>, EventWriter) {
+        let mut hub = Self::default();
+        hub.log = Mutex::new(EventLog::with_limits(max_total_bytes, max_record_bytes));
+        let hub = Arc::new(hub);
+        let writer = EventWriter {
+            hub: Arc::clone(&hub),
+        };
+        (hub, writer)
+    }
+
+    /// Estimated bytes currently retained across every ring.
+    #[must_use]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.lock_log().total_bytes
+    }
+
+    /// Records currently retained across every ring.
+    #[must_use]
+    pub(crate) fn retained_records(&self) -> usize {
+        self.lock_log().total
+    }
+
+    /// Records refused by the per-record byte cap since the hub was made.
+    #[must_use]
+    pub(crate) fn oversized_dropped_total(&self) -> u64 {
+        self.lock_log().oversized_dropped
+    }
+
+    /// This hub's `(total byte budget, per-record cap)`; `0` means disabled.
+    #[must_use]
+    pub(crate) fn byte_limits(&self) -> (usize, usize) {
+        let log = self.lock_log();
+        (log.max_total_bytes, log.max_record_bytes)
     }
 
     /// A wake-up for the next change. A reader enables it before reading, so a record that
@@ -1704,5 +1966,77 @@ mod tests {
         assert_eq!(read.lost, 0, "the copied response still reports no loss");
         assert!(hub.read_after(0).lost > 0, "a new read sees the eviction");
         Ok(())
+    }
+
+    /// The byte budget bounds retained records even while the count cap has room, and closed
+    /// rings are cut before an open ring loses anything.
+    #[test]
+    fn tests_that_the_byte_budget_bounds_retained_records_and_sheds_closed_rings_first() {
+        let (probe_hub, mut probe_writer) = EventHub::new();
+        probe_writer.record(crashed("AA"));
+        let unit = probe_hub.retained_bytes();
+        assert!(unit > 0);
+
+        let (hub, mut writer) = EventHub::new_with_limits(unit * 4, 0);
+        for _ in 0..30 {
+            writer.record(crashed("AA"));
+        }
+        assert!(hub.retained_bytes() <= unit * 4);
+        assert_eq!(hub.retained_records(), 4);
+        let read = hub.read_after(0);
+        assert_eq!(read.records.len(), 4);
+        assert_eq!(read.lost, 26);
+        assert_eq!(hub.byte_limits(), (unit * 4, 0));
+
+        let (hub, mut writer) = EventHub::new_with_limits(unit * 25, 0);
+        for _ in 0..20 {
+            writer.record(crashed("BB"));
+        }
+        writer.record(closed("BB"));
+        for _ in 0..10 {
+            writer.record(crashed("AA"));
+        }
+        assert!(hub.retained_bytes() <= unit * 25);
+        let open = hub.read_tab_after(&target("AA"), 0);
+        assert_eq!(open.records.len(), 10, "the open tab kept all its records");
+        assert_eq!(open.lost, 0);
+        let gone = hub.read_tab_after(&target("BB"), 0);
+        assert_eq!(gone.records.len(), 1, "the cut ring kept only its close");
+        assert_eq!(gone.lost, 20, "the 20 dropped records are counted loss");
+        assert!(hub.closed_at(&target("BB")).is_some());
+    }
+
+    /// A record larger than the per-record cap is not retained, still spends its seq, and is
+    /// reported to its tab's readers as loss without changing the rest of the log.
+    #[test]
+    fn tests_that_an_oversized_record_is_dropped_with_a_loss_marker_and_metric() {
+        let (probe_hub, mut probe_writer) = EventHub::new();
+        probe_writer.record(crashed("AA"));
+        let unit = probe_hub.retained_bytes();
+
+        let (hub, mut writer) = EventHub::new_with_limits(0, unit * 4);
+        let small = writer.record(crashed("AA"));
+        let big = writer.record(PageEvent::Opened(OpenedPage {
+            target: target("AA"),
+            opener: None,
+            url: "u".repeat(unit * 5),
+            window: WindowKind::Tab,
+            tab: None,
+        }));
+        assert_eq!(big, small + 1, "the dropped record still spent its seq");
+        assert_eq!(hub.oversized_dropped_total(), 1);
+        assert_eq!(hub.retained_records(), 1);
+        assert_eq!(hub.head(), big);
+        let held = hub.read_tab_after(&target("AA"), 0);
+        assert_eq!(seqs(&held), [small]);
+        assert_eq!(held.lost, 1);
+        let after = hub.read_tab_after(&target("AA"), small);
+        assert!(after.records.is_empty());
+        assert_eq!(
+            after.lost, 1,
+            "a reader past the small record learns of the gap"
+        );
+        assert_eq!(hub.read_after(0).lost, 1);
+        assert_eq!(hub.byte_limits(), (0, unit * 4));
     }
 }

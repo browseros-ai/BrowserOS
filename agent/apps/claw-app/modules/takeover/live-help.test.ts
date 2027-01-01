@@ -4,7 +4,7 @@ import {
   SessionStatus,
   type SessionSummary,
 } from '@browseros/claw-api'
-import { takeoverForTab } from './live-help'
+import { takeoverContextsByTab, takeoverForTab } from './live-help'
 
 function session(over: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -78,5 +78,31 @@ describe('takeoverForTab', () => {
       }),
     ]
     expect(takeoverForTab(sessions, 77)?.site).toBe('Security check')
+  })
+})
+
+describe('takeoverContextsByTab', () => {
+  it('indexes every blocked tab once, matching takeoverForTab', () => {
+    const sessions = [
+      session({
+        live: { state: 'idle', browserTabs: [], helpRequest: help() },
+      }),
+      session({
+        sessionId: 'session-2',
+        label: 'Codex',
+        live: {
+          state: 'idle',
+          browserTabs: [],
+          helpRequest: help({ browserTabId: 12, reason: 'Enter the code' }),
+        },
+      }),
+      session({ sessionId: 'session-3' }),
+    ]
+
+    const contexts = takeoverContextsByTab(sessions)
+
+    expect([...contexts.keys()]).toEqual([77, 12])
+    expect(contexts.get(77)).toEqual(takeoverForTab(sessions, 77) ?? undefined)
+    expect(contexts.get(12)?.reason).toBe('Enter the code')
   })
 })

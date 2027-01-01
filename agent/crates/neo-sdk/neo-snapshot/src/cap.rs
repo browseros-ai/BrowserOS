@@ -123,17 +123,25 @@ pub(crate) fn cap(
             .map(String::as_str)
             .chain(lines.iter().map(|line| line.text.as_str()))
     };
-    let whole = join(
-        head.iter()
-            .chain(pinned)
-            .map(String::as_str)
-            .chain(lines.iter().map(|line| line.text.as_str())),
-    );
-    // What the limit measures: the whole text without the pinned lines and their newlines.
+    let whole = || {
+        join(
+            head.iter()
+                .chain(pinned)
+                .map(String::as_str)
+                .chain(lines.iter().map(|line| line.text.as_str())),
+        )
+    };
+    // What the limit measures: the whole text without the pinned lines and their newlines. Summed
+    // from the parts, so a text the cap cuts never builds the whole of itself first.
+    let head_units: usize = head.iter().map(|line| js::units(line)).sum();
+    let pinned_text_units: usize = pinned.iter().map(|line| js::units(line)).sum();
+    let line_units: usize = lines.iter().map(|line| js::units(&line.text)).sum();
+    let parts = head.len() + pinned.len() + lines.len();
+    let whole_units = head_units + pinned_text_units + line_units + parts.saturating_sub(1);
     let pinned_units: usize = pinned.iter().map(|line| js::units(line) + 1).sum();
-    let measured = as_number(js::units(&whole)) - as_number(pinned_units);
+    let measured = as_number(whole_units) - as_number(pinned_units);
     if measured <= limit {
-        return whole;
+        return whole();
     }
     // Whole lines from the top while they fit; `used` counts the newline before each but the
     // first, so it starts at -1.
@@ -185,7 +193,7 @@ pub(crate) fn cap(
     // Every line past the limit sits in a kept block, which prints whole anyway: nothing is cut,
     // so the text stays as it was, each block in its place.
     if more == 0 {
-        return whole;
+        return whole();
     }
     let size = format!(
         "the whole snapshot is about {} tokens",

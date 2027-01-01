@@ -1,0 +1,2650 @@
+{
+  "tool": "neo-bench",
+  "version": "0.1.0",
+  "timestamp": "2026-12-31T19:45:56.143Z",
+  "url": "http://127.0.0.1:36855/mcp",
+  "protocol": "legacy",
+  "mode": {
+    "runs": 25,
+    "warmup": 5,
+    "cold": false,
+    "noBrowser": true,
+    "concurrency": 1
+  },
+  "handshake": {
+    "initializeMs": 4.207,
+    "initializedMs": 0,
+    "toolsListMs": 1.57,
+    "serverVersion": "0.1.0",
+    "protocolVersion": "2025-11-25",
+    "toolName": "run",
+    "toolDescriptionChars": 6583
+  },
+  "scenarios": [
+    {
+      "id": "transport.noop",
+      "group": "transport",
+      "title": "Empty script",
+      "description": "`return 1`: one full run round trip with no SDK call. The floor cost of a run.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.057,
+      "clientInitMs": 0.869,
+      "latency": {
+        "n": 25,
+        "min": 67.994,
+        "p50": 72.397,
+        "p90": 84.789,
+        "p95": 121.485,
+        "p99": 150.92,
+        "max": 157.497,
+        "mean": 78.957,
+        "stdev": 20.321
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 67.994,
+        "p50": 72.397,
+        "p90": 84.789,
+        "p95": 121.485,
+        "p99": 150.92,
+        "max": 157.497,
+        "mean": 78.957,
+        "stdev": 20.321
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 67.994,
+        "p50": 72.397,
+        "p90": 84.789,
+        "p95": 121.485,
+        "p99": 150.92,
+        "max": 157.497,
+        "mean": 78.957,
+        "stdev": 20.321
+      },
+      "steps": [
+        {
+          "label": "noop",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 67.994,
+            "p50": 72.397,
+            "p90": 84.789,
+            "p95": 121.485,
+            "p99": 150.92,
+            "max": 157.497,
+            "mean": 78.957,
+            "stdev": 20.321
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.779,
+          "p50": 2.15,
+          "p90": 3.377,
+          "p95": 4.176,
+          "p99": 4.316,
+          "max": 4.33,
+          "mean": 1.971,
+          "stdev": 1.074
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 67.169,
+          "p50": 70.508,
+          "p90": 80.939,
+          "p95": 118.946,
+          "p99": 149.669,
+          "max": 156.545,
+          "mean": 76.93,
+          "stdev": 20.353
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.042,
+          "p50": 0.051,
+          "p90": 0.076,
+          "p95": 0.091,
+          "p99": 0.095,
+          "max": 0.095,
+          "mean": 0.056,
+          "stdev": 0.015
+        }
+      },
+      "tokens": {
+        "meanTextChars": 1,
+        "meanValueChars": 1,
+        "meanBytes": 287.88
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "1",
+        "valueChars": 1
+      },
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-0441-7032-9dd5-8019cc561f6d"
+        ],
+        "runs": 1,
+        "durationMs": 140,
+        "operationMs": 0,
+        "ops": [],
+        "serverVsClient": {
+          "serverRunMs": 140,
+          "clientCallMs": 157.497,
+          "overheadMs": 17.497,
+          "overheadPct": 11.1
+        }
+      }
+    },
+    {
+      "id": "transport.result_1k",
+      "group": "transport",
+      "title": "Return ~1 KB JSON",
+      "description": "Serialise a 100-row array: reply encoding and transfer cost.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.01,
+      "clientInitMs": 6.666,
+      "latency": {
+        "n": 25,
+        "min": 71.422,
+        "p50": 73.697,
+        "p90": 114.248,
+        "p95": 118.149,
+        "p99": 120.264,
+        "max": 120.639,
+        "mean": 83.115,
+        "stdev": 17.752
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 71.422,
+        "p50": 73.697,
+        "p90": 114.248,
+        "p95": 118.149,
+        "p99": 120.264,
+        "max": 120.639,
+        "mean": 83.115,
+        "stdev": 17.752
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 71.422,
+        "p50": 73.697,
+        "p90": 114.248,
+        "p95": 118.149,
+        "p99": 120.264,
+        "max": 120.639,
+        "mean": 83.115,
+        "stdev": 17.752
+      },
+      "steps": [
+        {
+          "label": "result_1k",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 71.422,
+            "p50": 73.697,
+            "p90": 114.248,
+            "p95": 118.149,
+            "p99": 120.264,
+            "max": 120.639,
+            "mean": 83.115,
+            "stdev": 17.752
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.743,
+          "p50": 2.131,
+          "p90": 3.532,
+          "p95": 4.918,
+          "p99": 5.233,
+          "max": 5.236,
+          "mean": 2.304,
+          "stdev": 1.266
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 70.23,
+          "p50": 71.075,
+          "p90": 111.094,
+          "p95": 114.214,
+          "p99": 116.484,
+          "max": 117.002,
+          "mean": 80.681,
+          "stdev": 17.139
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.079,
+          "p50": 0.096,
+          "p90": 0.19,
+          "p95": 0.326,
+          "p99": 0.51,
+          "max": 0.561,
+          "mean": 0.13,
+          "stdev": 0.107
+        }
+      },
+      "tokens": {
+        "meanTextChars": 3681,
+        "meanValueChars": 3681,
+        "meanBytes": 8447.88
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "[{\"id\":0,\"ok\":true,\"title\":\"row 0\"},{\"id\":1,\"ok\":true,\"title\":\"row 1\"},{\"id\":2,\"ok\":true,\"title\":\"row 2\"},{\"id\":3,\"ok\":true,\"title\":\"row 3\"},{\"id\":4,\"ok\":true,\"title\":\"row 4\"},{\"id\":5,\"ok\":true,\"title\":\"row 5\"},{\"id\":6,\"ok\":true,\"title\":...",
+        "valueChars": 3681
+      },
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-0f6d-7712-88a2-eea79d4b1c3d"
+        ],
+        "runs": 1,
+        "durationMs": 68,
+        "operationMs": 0,
+        "ops": [],
+        "serverVsClient": {
+          "serverRunMs": 68,
+          "clientCallMs": 73.933,
+          "overheadMs": 5.933,
+          "overheadPct": 8
+        }
+      }
+    },
+    {
+      "id": "transport.console_50",
+      "group": "transport",
+      "title": "50 console lines",
+      "description": "Log capture and reply assembling.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.008,
+      "clientInitMs": 1.445,
+      "latency": {
+        "n": 25,
+        "min": 67.61,
+        "p50": 70.302,
+        "p90": 71.756,
+        "p95": 71.851,
+        "p99": 71.86,
+        "max": 71.86,
+        "mean": 70.142,
+        "stdev": 1.331
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 67.61,
+        "p50": 70.302,
+        "p90": 71.756,
+        "p95": 71.851,
+        "p99": 71.86,
+        "max": 71.86,
+        "mean": 70.142,
+        "stdev": 1.331
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 67.61,
+        "p50": 70.302,
+        "p90": 71.756,
+        "p95": 71.851,
+        "p99": 71.86,
+        "max": 71.86,
+        "mean": 70.142,
+        "stdev": 1.331
+      },
+      "steps": [
+        {
+          "label": "console_50",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 67.61,
+            "p50": 70.302,
+            "p90": 71.756,
+            "p95": 71.851,
+            "p99": 71.86,
+            "max": 71.86,
+            "mean": 70.142,
+            "stdev": 1.331
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.805,
+          "p50": 2.029,
+          "p90": 2.876,
+          "p95": 3.065,
+          "p99": 3.1,
+          "max": 3.1,
+          "mean": 1.892,
+          "stdev": 0.781
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 65.865,
+          "p50": 68.221,
+          "p90": 69.558,
+          "p95": 69.693,
+          "p99": 69.738,
+          "max": 69.751,
+          "mean": 68.196,
+          "stdev": 1.112
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.046,
+          "p50": 0.052,
+          "p90": 0.064,
+          "p95": 0.069,
+          "p99": 0.073,
+          "max": 0.074,
+          "mean": 0.054,
+          "stdev": 0.007
+        }
+      },
+      "tokens": {
+        "meanTextChars": 403,
+        "meanValueChars": 4,
+        "meanBytes": 745.88
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "\"ok\"",
+        "valueChars": 4
+      },
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-17a9-72e3-9e0d-144d04e89055"
+        ],
+        "runs": 1,
+        "durationMs": 76,
+        "operationMs": 0,
+        "ops": [],
+        "serverVsClient": {
+          "serverRunMs": 76,
+          "clientCallMs": 71.091,
+          "overheadMs": 0,
+          "overheadPct": 0
+        }
+      }
+    },
+    {
+      "id": "transport.error",
+      "group": "transport",
+      "title": "Script throws",
+      "description": "Error path: NeoError wrapping, error text, isError reply.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.009,
+      "clientInitMs": 1.775,
+      "latency": {
+        "n": 25,
+        "min": 67.005,
+        "p50": 69.637,
+        "p90": 71.263,
+        "p95": 72.059,
+        "p99": 72.333,
+        "max": 72.357,
+        "mean": 69.647,
+        "stdev": 1.389
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 67.005,
+        "p50": 69.637,
+        "p90": 71.263,
+        "p95": 72.059,
+        "p99": 72.333,
+        "max": 72.357,
+        "mean": 69.647,
+        "stdev": 1.389
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 67.005,
+        "p50": 69.637,
+        "p90": 71.263,
+        "p95": 72.059,
+        "p99": 72.333,
+        "max": 72.357,
+        "mean": 69.647,
+        "stdev": 1.389
+      },
+      "steps": [
+        {
+          "label": "throw",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 67.005,
+            "p50": 69.637,
+            "p90": 71.263,
+            "p95": 72.059,
+            "p99": 72.333,
+            "max": 72.357,
+            "mean": 69.647,
+            "stdev": 1.389
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.803,
+          "p50": 2.15,
+          "p90": 2.848,
+          "p95": 3.045,
+          "p99": 3.173,
+          "max": 3.203,
+          "mean": 1.958,
+          "stdev": 0.834
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 66.157,
+          "p50": 67.453,
+          "p90": 68.847,
+          "p95": 69.736,
+          "p99": 70.043,
+          "max": 70.074,
+          "mean": 67.637,
+          "stdev": 1.012
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.044,
+          "p50": 0.048,
+          "p90": 0.06,
+          "p95": 0.079,
+          "p99": 0.089,
+          "max": 0.091,
+          "mean": 0.052,
+          "stdev": 0.012
+        }
+      },
+      "tokens": {
+        "meanTextChars": 58,
+        "meanValueChars": 0,
+        "meanBytes": 564.88
+      },
+      "errors": 0,
+      "expectedErrors": 25,
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-1ff1-7343-8d4b-e2971f52a64c"
+        ],
+        "runs": 1,
+        "durationMs": 52,
+        "operationMs": 0,
+        "ops": [],
+        "serverVsClient": {
+          "serverRunMs": 52,
+          "clientCallMs": 69.574,
+          "overheadMs": 17.574,
+          "overheadPct": 25.3
+        }
+      }
+    },
+    {
+      "id": "transport.tools_list",
+      "group": "transport",
+      "title": "tools/list",
+      "description": "One tools/list round trip; bytes are the run tool description a host reads.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.005,
+      "clientInitMs": 1.36,
+      "latency": {
+        "n": 25,
+        "min": 0.523,
+        "p50": 0.551,
+        "p90": 0.604,
+        "p95": 0.935,
+        "p99": 1.033,
+        "max": 1.038,
+        "mean": 0.59,
+        "stdev": 0.133
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 0.523,
+        "p50": 0.551,
+        "p90": 0.604,
+        "p95": 0.935,
+        "p99": 1.033,
+        "max": 1.038,
+        "mean": 0.59,
+        "stdev": 0.133
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 0.523,
+        "p50": 0.551,
+        "p90": 0.604,
+        "p95": 0.935,
+        "p99": 1.033,
+        "max": 1.038,
+        "mean": 0.59,
+        "stdev": 0.133
+      },
+      "steps": [
+        {
+          "label": "tools_list",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 0.523,
+            "p50": 0.551,
+            "p90": 0.604,
+            "p95": 0.935,
+            "p99": 1.033,
+            "max": 1.038,
+            "mean": 0.59,
+            "stdev": 0.133
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.235,
+          "p50": 0.265,
+          "p90": 0.324,
+          "p95": 0.655,
+          "p99": 0.756,
+          "max": 0.763,
+          "mean": 0.302,
+          "stdev": 0.137
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 0.238,
+          "p50": 0.274,
+          "p90": 0.292,
+          "p95": 0.296,
+          "p99": 0.302,
+          "max": 0.303,
+          "mean": 0.274,
+          "stdev": 0.015
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.008,
+          "p50": 0.014,
+          "p90": 0.021,
+          "p95": 0.022,
+          "p99": 0.022,
+          "max": 0.022,
+          "mean": 0.015,
+          "stdev": 0.004
+        }
+      },
+      "tokens": {
+        "meanTextChars": 6583,
+        "meanValueChars": 6583,
+        "meanBytes": 7517.88
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "run: 6583 description chars",
+        "valueChars": 6583
+      }
+    },
+    {
+      "id": "tabs.context_pages",
+      "group": "tabs",
+      "title": "context.pages()",
+      "description": "List the pages this run may use (sync, from seeded facts).",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.004,
+      "clientInitMs": 1.072,
+      "latency": {
+        "n": 25,
+        "min": 67.025,
+        "p50": 68.856,
+        "p90": 70.051,
+        "p95": 70.723,
+        "p99": 71.628,
+        "max": 71.874,
+        "mean": 68.951,
+        "stdev": 1.082
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 67.025,
+        "p50": 68.856,
+        "p90": 70.051,
+        "p95": 70.723,
+        "p99": 71.628,
+        "max": 71.874,
+        "mean": 68.951,
+        "stdev": 1.082
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 67.025,
+        "p50": 68.856,
+        "p90": 70.051,
+        "p95": 70.723,
+        "p99": 71.628,
+        "max": 71.874,
+        "mean": 68.951,
+        "stdev": 1.082
+      },
+      "steps": [
+        {
+          "label": "pages",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 67.025,
+            "p50": 68.856,
+            "p90": 70.051,
+            "p95": 70.723,
+            "p99": 71.628,
+            "max": 71.874,
+            "mean": 68.951,
+            "stdev": 1.082
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.848,
+          "p50": 2.064,
+          "p90": 2.69,
+          "p95": 2.964,
+          "p99": 3.217,
+          "max": 3.278,
+          "mean": 1.806,
+          "stdev": 0.875
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 66.023,
+          "p50": 67.022,
+          "p90": 67.669,
+          "p95": 67.794,
+          "p99": 68.926,
+          "max": 69.274,
+          "mean": 67.099,
+          "stdev": 0.672
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.034,
+          "p50": 0.042,
+          "p90": 0.059,
+          "p95": 0.062,
+          "p99": 0.066,
+          "max": 0.067,
+          "mean": 0.045,
+          "stdev": 0.008
+        }
+      },
+      "tokens": {
+        "meanTextChars": 2,
+        "meanValueChars": 2,
+        "meanBytes": 289.88
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "[]",
+        "valueChars": 2
+      },
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-2821-71b0-a264-e5018240fcbd"
+        ],
+        "runs": 1,
+        "durationMs": 52,
+        "operationMs": 0,
+        "ops": [],
+        "serverVsClient": {
+          "serverRunMs": 52,
+          "clientCallMs": 69.086,
+          "overheadMs": 17.086,
+          "overheadPct": 24.7
+        }
+      }
+    },
+    {
+      "id": "tabs.open_close",
+      "group": "tabs",
+      "title": "Open and close a tab",
+      "description": "context.newPage() + close in one run.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "task.create_close",
+      "group": "tabs",
+      "title": "Create and close a task",
+      "description": "neo.createTask() + task.close() with no tab.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 0.012,
+      "clientInitMs": 1.284,
+      "latency": {
+        "n": 25,
+        "min": 68.518,
+        "p50": 71.199,
+        "p90": 73.666,
+        "p95": 74.176,
+        "p99": 74.875,
+        "max": 75.058,
+        "mean": 71.47,
+        "stdev": 1.617
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 68.518,
+        "p50": 71.199,
+        "p90": 73.666,
+        "p95": 74.176,
+        "p99": 74.875,
+        "max": 75.058,
+        "mean": 71.47,
+        "stdev": 1.617
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 68.518,
+        "p50": 71.199,
+        "p90": 73.666,
+        "p95": 74.176,
+        "p99": 74.875,
+        "max": 75.058,
+        "mean": 71.47,
+        "stdev": 1.617
+      },
+      "steps": [
+        {
+          "label": "create_close",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 68.518,
+            "p50": 71.199,
+            "p90": 73.666,
+            "p95": 74.176,
+            "p99": 74.875,
+            "max": 75.058,
+            "mean": 71.47,
+            "stdev": 1.617
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.691,
+          "p50": 2.894,
+          "p90": 3.266,
+          "p95": 4.111,
+          "p99": 4.54,
+          "max": 4.61,
+          "mean": 2.641,
+          "stdev": 1.066
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 67.374,
+          "p50": 68.407,
+          "p90": 70.51,
+          "p95": 70.629,
+          "p99": 70.963,
+          "max": 71.065,
+          "mean": 68.782,
+          "stdev": 1.092
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.032,
+          "p50": 0.044,
+          "p90": 0.053,
+          "p95": 0.066,
+          "p99": 0.078,
+          "max": 0.081,
+          "mean": 0.047,
+          "stdev": 0.01
+        }
+      },
+      "tokens": {
+        "meanTextChars": 2,
+        "meanValueChars": 2,
+        "meanBytes": 363.88
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "17",
+        "valueChars": 2
+      },
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-3075-7fd3-9c7b-4177352bcd79"
+        ],
+        "runs": 1,
+        "durationMs": 80,
+        "operationMs": 0,
+        "ops": [
+          {
+            "name": "neo.createTask",
+            "count": 1,
+            "totalMs": 0,
+            "meanMs": 0,
+            "maxMs": 0
+          },
+          {
+            "name": "task.close",
+            "count": 1,
+            "totalMs": 0,
+            "meanMs": 0,
+            "maxMs": 0
+          }
+        ],
+        "serverVsClient": {
+          "serverRunMs": 80,
+          "clientCallMs": 71.087,
+          "overheadMs": 0,
+          "overheadPct": 0
+        }
+      }
+    },
+    {
+      "id": "task.lookup_warm",
+      "group": "tabs",
+      "title": "Reuse a task by id",
+      "description": "neo.task(id) lookup: the per-run cost of keeping a task across calls.",
+      "status": "ok",
+      "iterations": 25,
+      "callsPerIteration": 1,
+      "setupMs": 70.388,
+      "clientInitMs": 1.293,
+      "latency": {
+        "n": 25,
+        "min": 67.278,
+        "p50": 70.115,
+        "p90": 72.591,
+        "p95": 72.885,
+        "p99": 72.984,
+        "max": 73.005,
+        "mean": 70.189,
+        "stdev": 1.615
+      },
+      "stepsLatency": {
+        "n": 25,
+        "min": 67.278,
+        "p50": 70.115,
+        "p90": 72.591,
+        "p95": 72.885,
+        "p99": 72.984,
+        "max": 73.005,
+        "mean": 70.189,
+        "stdev": 1.615
+      },
+      "callLatency": {
+        "n": 25,
+        "min": 67.278,
+        "p50": 70.115,
+        "p90": 72.591,
+        "p95": 72.885,
+        "p99": 72.984,
+        "max": 73.005,
+        "mean": 70.189,
+        "stdev": 1.615
+      },
+      "steps": [
+        {
+          "label": "lookup",
+          "calls": 25,
+          "summary": {
+            "n": 25,
+            "min": 67.278,
+            "p50": 70.115,
+            "p90": 72.591,
+            "p95": 72.885,
+            "p99": 72.984,
+            "max": 73.005,
+            "mean": 70.189,
+            "stdev": 1.615
+          }
+        }
+      ],
+      "phase": {
+        "headersMs": {
+          "n": 25,
+          "min": 0.707,
+          "p50": 2.527,
+          "p90": 3.721,
+          "p95": 3.922,
+          "p99": 4.011,
+          "max": 4.03,
+          "mean": 2.312,
+          "stdev": 1.27
+        },
+        "bodyMs": {
+          "n": 25,
+          "min": 66.473,
+          "p50": 67.321,
+          "p90": 69.151,
+          "p95": 69.509,
+          "p99": 71.598,
+          "max": 72.231,
+          "mean": 67.832,
+          "stdev": 1.316
+        },
+        "parseMs": {
+          "n": 25,
+          "min": 0.034,
+          "p50": 0.044,
+          "p90": 0.047,
+          "p95": 0.059,
+          "p99": 0.067,
+          "max": 0.068,
+          "mean": 0.045,
+          "stdev": 0.007
+        }
+      },
+      "tokens": {
+        "meanTextChars": 1,
+        "meanValueChars": 1,
+        "meanBytes": 360.92
+      },
+      "errors": 0,
+      "expectedErrors": 0,
+      "sample": {
+        "preview": "0",
+        "valueChars": 1
+      },
+      "serverOps": {
+        "runIds": [
+          "01a2cda3-391d-7171-842b-e3fe5a0ee78e"
+        ],
+        "runs": 1,
+        "durationMs": 68,
+        "operationMs": 0,
+        "ops": [
+          {
+            "name": "neo.task",
+            "count": 1,
+            "totalMs": 0,
+            "meanMs": 0,
+            "maxMs": 0
+          }
+        ],
+        "serverVsClient": {
+          "serverRunMs": 68,
+          "clientCallMs": 71.549,
+          "overheadMs": 3.549,
+          "overheadPct": 5
+        }
+      }
+    },
+    {
+      "id": "task.create_page_close",
+      "group": "tabs",
+      "title": "Create task, open tab, close task",
+      "description": "The one-call cold task shape, no navigation.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "nav.goto_warm",
+      "group": "navigate",
+      "title": "page.goto (same tab)",
+      "description": "Navigate an existing tab to the table fixture; warm tab and browser cache.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "nav.cold_tab",
+      "group": "navigate",
+      "title": "New tab + goto + close",
+      "description": "Fresh task and tab every iteration, navigated, then closed.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "chain.nav_snapshot_2calls",
+      "group": "chain",
+      "title": "goto then snapshot (2 calls)",
+      "description": "Pre-macro behaviour: one run navigates, the next looks.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 2,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "macro.go_1call",
+      "group": "macro",
+      "title": "neo.go: goto + snapshot (1 call)",
+      "description": "One run navigates and returns the snapshot. Replaces chain.nav_snapshot_2calls.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "macro.open_1call",
+      "group": "macro",
+      "title": "neo.open: new tab + goto + snapshot (1 call)",
+      "description": "Opens a tab in the task, navigates, snapshots, returns tabId.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "snap.default",
+      "group": "snapshot",
+      "title": "ariaSnapshot() default",
+      "description": "Default snapshot format of the 6-row table page, warm tab.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "snap.full",
+      "group": "snapshot",
+      "title": "ariaSnapshot({ mode: \"full\" })",
+      "description": "Playwright-style full snapshot of the same page.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "snap.delta",
+      "group": "snapshot",
+      "title": "ariaSnapshot({ delta: true })",
+      "description": "Delta snapshot on an unchanged page; warmups absorb the first whole snapshot.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "snap.links_urls",
+      "group": "snapshot",
+      "title": "ariaSnapshot({ urls: true }) with links",
+      "description": "Snapshot with link URLs on the links fixture; the verbose way to read links.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "chain.look_act_look_2calls",
+      "group": "chain",
+      "title": "Look, act, look (2 calls)",
+      "description": "Pre-macro behaviour: snapshot in one run, then click the link by role and snapshot again.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 2,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "macro.batch_1call",
+      "group": "macro",
+      "title": "neo.batch: click + snapshot (1 call)",
+      "description": "One run locates the link by role, clicks it and returns the new snapshot.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "chain.form_2calls",
+      "group": "chain",
+      "title": "Inspect form then fill and submit (2 calls)",
+      "description": "Pre-macro behaviour: snapshot in one run, then fill five fields by label, submit and snapshot.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 2,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "macro.fill_form_1call",
+      "group": "macro",
+      "title": "neo.fillForm: five fields, submit, snapshot (1 call)",
+      "description": "One run fills the form by label, submits and returns the resulting snapshot.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "chain.extract_table_2calls",
+      "group": "chain",
+      "title": "Snapshot then extract table (2 calls)",
+      "description": "Pre-macro behaviour: look at the page in one run, then run evaluateAll in another.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 2,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "macro.extract_table_1call",
+      "group": "macro",
+      "title": "neo.extractTable (1 call)",
+      "description": "One run returns the table as compact JSON: headers and rows.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "macro.extract_links_1call",
+      "group": "macro",
+      "title": "neo.extractLinks (1 call)",
+      "description": "One run returns [text, url] pairs for the links fixture.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    },
+    {
+      "id": "tab.find_page_sync",
+      "group": "tabs",
+      "title": "neo.findPage (sync lookup)",
+      "description": "Find an open tab by URL substring in-process, no SDK op.",
+      "status": "skipped",
+      "reason": "needs a real browser; skipped with --no-browser",
+      "iterations": 0,
+      "callsPerIteration": 1,
+      "latency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "stepsLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "callLatency": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p90": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stdev": null
+      },
+      "steps": [],
+      "phase": {
+        "headersMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "bodyMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        },
+        "parseMs": {
+          "n": 0,
+          "min": null,
+          "p50": null,
+          "p90": null,
+          "p95": null,
+          "p99": null,
+          "max": null,
+          "mean": null,
+          "stdev": null
+        }
+      },
+      "tokens": {
+        "meanTextChars": 0,
+        "meanValueChars": 0,
+        "meanBytes": 0
+      },
+      "errors": 0,
+      "expectedErrors": 0
+    }
+  ],
+  "totals": {
+    "scenarios": 27,
+    "ok": 8,
+    "failed": 0,
+    "skipped": 19,
+    "calls": 200
+  },
+  "environment": {
+    "bun": "1.4.4",
+    "platform": "linux"
+  }
+}

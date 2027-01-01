@@ -85,7 +85,9 @@ export function registerAttention(options: AttentionOptions): Attention {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name !== WATCH_ALARM) return
     stream.ensure()
-    check()
+    // While the SSE stream is healthy every change already triggers a fresh
+    // read, so the alarm only has work to do while it is down or reconnecting.
+    if (!stream.isConnected()) check()
   })
 
   const answerHelp = async (help: AnnouncedHelp, button: number) => {

@@ -56,6 +56,7 @@ impl Watcher {
             }
             keep
         });
+        self.pending.retain(&wanted);
         for watch in wanted {
             if !self.tasks.contains_key(&watch) {
                 let task = tokio::spawn(forward(
@@ -147,10 +148,54 @@ impl Pending {
         let frame = queue.frames.remove(&watch)?;
         Some((watch, frame))
     }
+
+    /// Drops frames still queued for watches the viewer no longer wants, so a watcher that
+    /// stops reading cannot retain frames of removed tabs.
+    fn retain(&self, wanted: &HashSet<Watch>) {
+        let mut queue = lock(&self.queue);
+        queue.order.retain(|watch| wanted.contains(watch));
+        queue.frames.retain(|watch, _| wanted.contains(watch));
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn watch(name: &str) -> Watch {
+        Watch {
+            session_id: name.to_string(),
+            tab: None,
+        }
+    }
+
+    fn frame(tab: i64) -> Frame {
+        Frame {
+            jpeg: Bytes::from_static(b"jpeg"),
+            tab_id: tab,
+            url: String::new(),
+            captured_at: 0,
+        }
+    }
+
+    #[test]
+    fn watched_tab_removed_from_set_drops_its_pending_frame() {
+        let pending = Pending::default();
+        let kept = watch("kept");
+        let removed = watch("removed");
+        pending.put(kept.clone(), frame(1));
+        pending.put(removed, frame(2));
+        pending.retain(&HashSet::from([kept.clone()]));
+        let (queued, queued_frame) = pending.take().expect("kept frame remains");
+        assert_eq!(queued, kept);
+        assert_eq!(queued_frame.tab_id, 1);
+        assert!(pending.take().is_none());
+    }
 }

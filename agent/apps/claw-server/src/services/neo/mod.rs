@@ -2,6 +2,7 @@
 //! HTTP starts the SDK after binding its listener. Stdio starts it before serving.
 
 mod embedded;
+mod gate;
 pub(crate) mod methods;
 mod operation;
 mod outcome;
@@ -24,8 +25,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::{config::Config, ids::ConvoId};
+use crate::{
+    config::{Config, TabScope},
+    ids::ConvoId,
+};
 
+pub(crate) use gate::{GateError, RETRY_AFTER_MS, RunGate, RunGateStats};
 pub(crate) use operation::{ConnectorAudit, ConnectorAuditClass, OperationName, ScriptFailure};
 pub use operation::{OperationOutcome, RunOperation};
 pub(crate) use reply::stored::RunOutputs;
@@ -78,6 +83,7 @@ pub struct EngineLaunch {
     cdp_port: u16,
     capabilities: browseros_core::NativeCapabilities,
     downloads_dir: Option<PathBuf>,
+    tab_scope: TabScope,
 }
 
 impl EngineLaunch {
@@ -90,6 +96,7 @@ impl EngineLaunch {
             cdp_port: config.cdp_port,
             capabilities: config.native.capabilities,
             downloads_dir: None,
+            tab_scope: config.behavior.tab_scope,
         }
     }
 
@@ -98,6 +105,11 @@ impl EngineLaunch {
     pub fn with_downloads_dir(mut self, downloads_dir: PathBuf) -> Self {
         self.downloads_dir = Some(downloads_dir);
         self
+    }
+
+    #[must_use]
+    pub fn tab_scope(&self) -> TabScope {
+        self.tab_scope
     }
 
     #[must_use]
@@ -148,6 +160,15 @@ pub struct RunCall {
     pub withheld: browseros_core::WithheldFeatures,
     /// Profile targeting mode for this run's browser view.
     pub target: neo_server::hosted::RunTarget,
+}
+
+/// One tab an unbound census reported, with the task holding it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabHolder {
+    /// The browser's tab id.
+    pub tab_id: i64,
+    /// The task holding the tab, if any.
+    pub task_id: Option<TaskKey>,
 }
 
 /// The agent-visible reply, separated from the engine's run metadata.
@@ -528,6 +549,77 @@ impl NeoEngine {
                 "the Playwright engine is starting".to_owned()
             }
         }))
+    }
+
+    /// The current open-tab holders from the engine's unbound census, without building a script
+    /// realm. Tests drive the same census through the intercepted run channel they already use.
+    pub async fn tab_census(&self) -> Result<Vec<TabHolder>, EngineUnavailable> {
+        #[cfg(test)]
+        if let Some(runs) = &self.test_runs {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct CensusTab {
+                tab_id: i64,
+                task_id: Option<TaskKey>,
+            }
+            let (sender, receive) = tokio::sync::oneshot::channel();
+            let call = RunCall {
+                host: None,
+                args: json!({
+                    "code": "return context.pages().map(p => ({ tabId: p.tabId, taskId: p.taskId }))",
+                    "timeout": 4_000
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+                task: None,
+                host_data: Value::Null,
+                withheld: browseros_core::WithheldFeatures::none(),
+                target: neo_server::hosted::RunTarget::Unbound,
+            };
+            runs.send((call, sender))
+                .map_err(|_| EngineUnavailable::new("test engine closed"))?;
+            let outcome = receive
+                .await
+                .map_err(|_| EngineUnavailable::new("test call dropped"))?;
+            if outcome.status != RunStatus::Ok || outcome.reply.is_error.unwrap_or(false) {
+                return Err(EngineUnavailable::new("SDK tab census failed"));
+            }
+            let value = outcome
+                .reply
+                .structured_content
+                .and_then(|mut content| content.get_mut("value").map(Value::take))
+                .ok_or_else(|| EngineUnavailable::new("SDK tab census returned no value"))?;
+            let tabs: Vec<CensusTab> = serde_json::from_value(value)
+                .map_err(|error| EngineUnavailable::new(error.to_string()))?;
+            return Ok(tabs
+                .into_iter()
+                .map(|tab| TabHolder {
+                    tab_id: tab.tab_id,
+                    task_id: tab.task_id,
+                })
+                .collect());
+        }
+        let sdk = self.require_sdk()?;
+        let rows = sdk
+            .tab_census()
+            .await
+            .map_err(|error| EngineUnavailable::new(error.to_string()))?;
+        rows.into_iter()
+            .map(|row| {
+                let task_id = match row.task_id {
+                    Some(id) => Some(
+                        serde_json::from_value(Value::String(id))
+                            .map_err(|error| EngineUnavailable::new(error.to_string()))?,
+                    ),
+                    None => None,
+                };
+                Ok(TabHolder {
+                    tab_id: row.tab_id,
+                    task_id,
+                })
+            })
+            .collect()
     }
 
     pub async fn operations(&self, outcome: &RunOutcome) -> Vec<RunOperation> {

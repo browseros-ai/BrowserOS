@@ -85,6 +85,18 @@ pub(crate) fn read_state(
     overrides: &BTreeMap<AgentId, PathBuf>,
 ) -> Result<State, Error> {
     let manifest = read_manifest(workspace_dir)?;
+    read_state_with_manifest(workspace_dir, manifest, agents, scope, overrides)
+}
+
+/// Snapshots requested agents against an already-read manifest, so a caller
+/// that needed the manifest to choose overrides parses it only once.
+pub(crate) fn read_state_with_manifest(
+    workspace_dir: &Path,
+    manifest: ServerManifest,
+    agents: &[AgentId],
+    scope: AgentScope,
+    overrides: &BTreeMap<AgentId, PathBuf>,
+) -> Result<State, Error> {
     let mut paths = Vec::with_capacity(agents.len());
     for agent in agents {
         ensure_system_scope(*agent, scope)?;

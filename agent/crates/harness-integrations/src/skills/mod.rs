@@ -1,3 +1,4 @@
+mod cache;
 mod manifest;
 mod reconciler;
 mod types;

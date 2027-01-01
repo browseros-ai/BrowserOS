@@ -245,6 +245,20 @@ fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
         && profile.browser_context_id.is_some()
         && window.meta.live_browser_context_id == profile.browser_context_id
 }
+
+/// The window check of [`BrowserView::validate_live`] against a `LiveScope` already fetched
+/// by this admission pass, so nested placement/admission checks need not repeat the scope read.
+fn validate_window_in_live(live: &LiveScope, id: WindowId) -> Result<(), CoreError> {
+    live.scope.context()?;
+    if !live
+        .windows
+        .iter()
+        .any(|window| window.info.window_id == id.0 && live.scope.window_matches(window))
+    {
+        return Err(TargetError::WindowOutOfScope(id).into());
+    }
+    Ok(())
+}
 /// Deterministic fallback among live eligible normal windows: active window first, else the
 /// highest `windowId`.
 fn pick_eligible_window(eligible: &[&NativeWindow]) -> Option<WindowId> {
@@ -912,15 +926,29 @@ impl BrowserView {
     }
 
     async fn validate_expected_created_page(&self) -> Result<(), CoreError> {
+        self.validate_expected_created_page_with(None).await
+    }
+
+    /// Validates the creation receipt against the live tab. When the caller already refreshed
+    /// that same page as part of this admission (a page refresh), its fresh reply is the live
+    /// state this check would otherwise read again with a second `Browser.getTabInfo`; reuse
+    /// it, keeping every incarnation field checked against the creation receipt.
+    async fn validate_expected_created_page_with(
+        &self,
+        refreshed: Option<&PageInfo>,
+    ) -> Result<(), CoreError> {
         let Some(expected) = &self.expected_created_page else {
             return Ok(());
         };
-        let fresh = self
-            .session
-            .pages
-            .refresh_with_epoch(expected.page_id.clone(), self.epoch_guard()?)
-            .await?
-            .ok_or_else(|| TargetError::PageTargetChanged(expected.page_id.clone()))?;
+        let fresh = match refreshed {
+            Some(fresh) if fresh.page_id == expected.page_id => fresh.clone(),
+            _ => self
+                .session
+                .pages
+                .refresh_with_epoch(expected.page_id.clone(), self.epoch_guard()?)
+                .await?
+                .ok_or_else(|| TargetError::PageTargetChanged(expected.page_id.clone()))?,
+        };
         if !expected.same_incarnation(&fresh) {
             return Err(TargetError::PageTargetChanged(expected.page_id.clone()).into());
         }
@@ -1255,8 +1283,17 @@ impl BrowserView {
         }
     }
     async fn validate_live(&self) -> Result<Option<LiveScope>, CoreError> {
+        self.validate_live_with(None).await
+    }
+
+    /// [`Self::validate_live`] with the page a caller refreshed just before admission, so the
+    /// creation receipt check reuses that reply instead of issuing a duplicate tab read.
+    async fn validate_live_with(
+        &self,
+        refreshed: Option<&PageInfo>,
+    ) -> Result<Option<LiveScope>, CoreError> {
         let Some(scope) = self.effective_scope()? else {
-            self.validate_expected_created_page().await?;
+            self.validate_expected_created_page_with(refreshed).await?;
             return Ok(None);
         };
         if let Ok(mut windows) = self.signal_windows.write() {
@@ -1306,7 +1343,7 @@ impl BrowserView {
             return Err(TargetError::PinnedWindowClosed(pin).into());
         }
         self.check_epoch(&scope)?;
-        self.validate_expected_created_page().await?;
+        self.validate_expected_created_page_with(refreshed).await?;
         if let Ok(mut signal_windows) = self.signal_windows.write() {
             *signal_windows = windows
                 .iter()
@@ -1326,18 +1363,16 @@ impl BrowserView {
     }
     async fn validate_window(&self, id: WindowId) -> Result<(), CoreError> {
         if let Some(live) = self.validate_live().await? {
-            live.scope.context()?;
-            if !live
-                .windows
-                .iter()
-                .any(|window| window.info.window_id == id.0 && live.scope.window_matches(window))
-            {
-                return Err(TargetError::WindowOutOfScope(id).into());
-            }
+            validate_window_in_live(&live, id)?;
         }
         Ok(())
     }
     pub async fn list_pages(&self) -> Result<PageListing, CoreError> {
+        Ok(self.list_pages_with_live().await?.0)
+    }
+    /// [`Self::list_pages`] plus the live scope that projected it, so a reply filter can use
+    /// that same admission pass instead of re-reading profiles and windows immediately after.
+    async fn list_pages_with_live(&self) -> Result<(PageListing, Option<LiveScope>), CoreError> {
         self.scope()?;
         // Reconciliation owns detachment and tab ownership. It must see every profile before
         // projection, otherwise listing one profile would erase the others from shared state.
@@ -1348,33 +1383,49 @@ impl BrowserView {
             .await?;
         let live_page_ids = all.iter().map(|page| page.page_id.clone()).collect();
         let count = all.len();
-        let pages = if let Some(live) = self.validate_live().await? {
+        let live = self.validate_live().await?;
+        let pages = if let Some(live) = &live {
             all.into_iter()
                 .filter(|page| live.scope.page_matches(page, &live.windows))
                 .collect()
         } else {
             all
         };
-        Ok(PageListing {
-            hidden: count - pages.len(),
-            pages,
-            live_page_ids,
-        })
+        Ok((
+            PageListing {
+                hidden: count - pages.len(),
+                pages,
+                live_page_ids,
+            },
+            live,
+        ))
     }
     pub async fn refresh_page(&self, page: PageId) -> Result<Option<PageInfo>, CoreError> {
+        Ok(self.refresh_page_live(page).await?.0)
+    }
+    /// A page refresh and its live-scope admission, returned together so a caller that
+    /// immediately acquires a session can reuse both reads for admission instead of
+    /// validating and refreshing the same tab a second time.
+    async fn refresh_page_live(
+        &self,
+        page: PageId,
+    ) -> Result<(Option<PageInfo>, Option<LiveScope>), CoreError> {
         self.scope()?;
         let fresh = self
             .session
             .pages
             .refresh_with_epoch(page, self.epoch_guard()?)
             .await?;
-        if let Some(live) = self.validate_live().await? {
+        // The page refresh is this admission's live tab read: the creation receipt check
+        // reuses it rather than spending a second `Browser.getTabInfo` on every send.
+        let live = self.validate_live_with(fresh.as_ref()).await?;
+        if let Some(live) = &live {
             live.scope.context()?;
             if let Some(page) = &fresh {
                 live.scope.admit_page(page, &live.windows)?;
             }
         }
-        Ok(fresh)
+        Ok((fresh, live))
     }
     pub async fn page(&self, page: PageId) -> Result<PageInfo, CoreError> {
         self.refresh_page(page.clone())
@@ -1388,9 +1439,23 @@ impl BrowserView {
         let fresh = self.page(page).await?;
         Ok(Some(Arc::new(PageAccess::new(self.clone(), fresh))))
     }
+    async fn page_access_live(
+        &self,
+        page: PageId,
+    ) -> Result<Option<(Arc<PageAccess>, PageInfo, Option<LiveScope>)>, CoreError> {
+        if self.epoch_guard()?.is_none() {
+            return Ok(None);
+        }
+        let (fresh, live) = self.refresh_page_live(page.clone()).await?;
+        let fresh = fresh.ok_or(CoreError::UnknownPage(page))?;
+        let access = Arc::new(PageAccess::new(self.clone(), fresh.clone()));
+        Ok(Some((access, fresh, live)))
+    }
     pub async fn page_session(&self, page: PageId) -> Result<PageSession, CoreError> {
-        match self.page_access(page.clone()).await? {
-            Some(access) => access.session().await,
+        match self.page_access_live(page.clone()).await? {
+            Some((access, fresh, live)) => {
+                access.session_admitted_prefetched(None, fresh, live).await
+            }
             None => self.session.pages.get_session(page).await,
         }
     }
@@ -1402,8 +1467,12 @@ impl BrowserView {
         page: PageId,
         additional: &dyn PageAdmission,
     ) -> Result<PageSession, CoreError> {
-        match self.page_access(page.clone()).await? {
-            Some(access) => access.session_admitted(Some(additional)).await,
+        match self.page_access_live(page.clone()).await? {
+            Some((access, fresh, live)) => {
+                access
+                    .session_admitted_prefetched(Some(additional), fresh, live)
+                    .await
+            }
             None => {
                 self.session
                     .pages
@@ -1729,10 +1798,14 @@ impl BrowserView {
                 );
             }
         };
-        self.validate_window(window).await?;
         if let Some(group) = &opts.tab_group_id {
+            self.validate_window(window).await?;
             self.validate_group(group, Some(window)).await?;
         }
+        // The shared registry's creation turn spans the native create reply until the tab is
+        // registered (and no further): concurrent opens queue for creation, then load in
+        // parallel, and no other creation's listing/readback can race this tab's registration.
+        let creation = self.session.pages.creation_turn().await;
         let created = self
             .cdp(
                 "Browser.createTab",
@@ -1742,7 +1815,7 @@ impl BrowserView {
             .await?;
         let created_target = created["tab"]["targetId"].as_str().map(str::to_owned);
         let opened = self
-            .finish_created_page(created, opts.tab_group_id, url)
+            .finish_created_page(created, opts.tab_group_id, url, creation)
             .await;
         if opened.is_err()
             && let Some(target) = created_target
@@ -1772,6 +1845,7 @@ impl BrowserView {
         created: Value,
         tab_group_id: Option<String>,
         url: &str,
+        creation_turn: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<OpenedPage, CoreError> {
         let guard = self
             .epoch_guard()?
@@ -1781,11 +1855,15 @@ impl BrowserView {
             .pages
             .adopt_created(created["tab"].clone(), crate::pages::BLANK_URL, guard)
             .await?;
+        // The tab is registered: release creation's turn before grouping and loading so
+        // parallel opens proceed concurrently from here.
+        drop(creation_turn);
         self.retain_created_page(creation.clone())?;
         // Seed the capability from the native create reply BEFORE its first refresh. Asking
         // page_access(PageId) here would adopt a replacement reconciled during that await.
-        let creating_view = self.with_expected_created_page(&creation.original)?;
-        let access = PageAccess::new(creating_view.clone(), creation.original);
+        let original = creation.original.clone();
+        let creating_view = self.with_expected_created_page(&original)?;
+        let access = PageAccess::new(creating_view.clone(), original.clone());
         if let Some(group) = tab_group_id {
             let fresh = access.fresh().await?;
             let joined = creating_view
@@ -1804,8 +1882,13 @@ impl BrowserView {
                 });
             }
         }
-        let settled = access.fresh().await?;
-        self.load_opened(settled, Arc::new(access), url).await
+        // A blank open returns the settled page; a navigation's own first admission already
+        // refreshes and validates the creation receipt, so a refresh here would be repeated.
+        if url.is_empty() || url == crate::pages::BLANK_URL {
+            let settled = access.fresh().await?;
+            return self.load_opened(settled, Arc::new(access), url).await;
+        }
+        self.load_opened(original, Arc::new(access), url).await
     }
 
     /// Loads `url` into a tab just opened on about:blank, reporting how the load went.
@@ -1829,12 +1912,55 @@ impl BrowserView {
             .goto(url)
             .await;
         // The page as the load left it: the registry still holds the about:blank it was
-        // created on.
-        let page = access.fresh().await.unwrap_or(page);
+        // created on. If admission failed because reconciliation pruned the entry and
+        // re-added the same tab under a new id (#4030), re-resolve the live handle by tab so
+        // the caller never receives an already-dead PageId; a replacement target is still
+        // never adopted (the creation's identity is returned for it).
+        let page = match access.fresh().await {
+            Ok(fresh) => fresh,
+            Err(_) => self.live_opened_page(page).await,
+        };
         Ok(OpenedPage {
             page,
             load: Some(load),
         })
+    }
+
+    /// The live registry handle for a tab whose load just ended without usable admission.
+    /// Keeps the creation identity when the tab was rebound to a replacement target; only a
+    /// pruned entry for the same target is re-resolved (by PageId, then by tab id, listing
+    /// once if the registry has not seen it return yet).
+    async fn live_opened_page(&self, original: PageInfo) -> PageInfo {
+        if let Some(current) = self.session.pages.get_info(original.page_id.clone()).await {
+            return if current.tab_id == original.tab_id && current.target_id == original.target_id {
+                current
+            } else {
+                original
+            };
+        }
+        let same_live_tab = |current: &PageInfo| {
+            current.tab_id == original.tab_id && current.target_id == original.target_id
+        };
+        if let Some(current) = self
+            .session
+            .pages
+            .get_info_by_tab(original.tab_id.clone())
+            .await
+            && same_live_tab(&current)
+        {
+            return current;
+        }
+        if self.session.pages.list().await.is_ok()
+            && let Some(current) = self
+                .session
+                .pages
+                .get_info_by_tab(original.tab_id.clone())
+                .await
+            && same_live_tab(&current)
+        {
+            return current;
+        }
+        original
     }
     /// Opens at most one inactive normal window for a windowless profile when creating a tab.
     /// Serializes per profile on [`BrowserSession`] and re-checks live eligible windows under

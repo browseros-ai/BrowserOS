@@ -2155,8 +2155,9 @@ mod tests {
             connection.take_calls()?;
             assert_eq!(input.drawing_pointer().await.is_some(), active);
             let calls = connection.take_calls()?;
-            // The captured view also refreshes its saved page incarnation.
-            assert_eq!(calls.len(), 2);
+            // One tab read both refreshes the saved page incarnation and validates the
+            // creation receipt against it; no second getTabInfo is needed.
+            assert_eq!(calls.len(), 1);
             assert!(calls.iter().all(|call| call.method == "Browser.getTabInfo"));
             assert_eq!(calls[0].params, json!({ "tabId": 101 }));
         }

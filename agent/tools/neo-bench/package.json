@@ -1,0 +1,14 @@
+{
+  "name": "@browseros/neo-bench",
+  "type": "module",
+  "private": true,
+  "version": "0.1.0",
+  "description": "MCP latency benchmark for Neo's run tool: p50/p95, warm/cold, per-scenario and per-operation breakdown, offline mock self-test. Not shipped.",
+  "scripts": {
+    "start": "bun src/cli.ts",
+    "bench": "bun src/cli.ts",
+    "test": "bun test src",
+    "typecheck": "tsc --noEmit",
+    "lint": "bunx biome check"
+  }
+}

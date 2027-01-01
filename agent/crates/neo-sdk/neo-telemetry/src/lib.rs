@@ -35,6 +35,7 @@ mod config;
 #[cfg(feature = "otel")]
 mod instruments;
 pub mod label;
+mod memory_metrics;
 mod navigated;
 mod op_settled;
 mod open_tab_counts;
@@ -64,6 +65,10 @@ mod vocabulary;
 
 pub use captcha_solve::{CaptchaSolve, CaptchaSpend};
 pub use config::OtlpConfig;
+pub use memory_metrics::{
+    AdmissionResult, MemoryLimitSource, MemorySnapshot, MemorySnapshotSource, PressureState,
+    TabRegistryKind,
+};
 pub use navigated::Navigated;
 pub use op_settled::{OpCounting, OpSettled, OpSite};
 pub use open_tab_counts::{OpenTabCounts, OpenTabsSource};

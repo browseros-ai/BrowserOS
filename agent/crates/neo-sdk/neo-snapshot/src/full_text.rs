@@ -16,11 +16,9 @@
 //! a node's block is the deeper-indented lines after its own, and a line has a ref when it says
 //! `[ref=`, page text included.
 
-use crate::aria_node::{AriaChild, AriaNode};
 use crate::cap::{MaxTokens, Offer, Printed, Section, cap, join, partial_head};
-use crate::js;
-use crate::neo::{KEPT_ROLES, SECTION, on_top_head, section_label, unmarked_head};
-use crate::playwright::{IframeText, TreeLine, tree_lines, yaml_lines};
+use crate::neo::{is_kept_role, is_section_role, on_top_head, section_label, unmarked_head};
+use crate::playwright::{IframeText, TreeLine, yaml_lines_with_inert};
 use crate::snapshot::Snapshot;
 
 #[cfg(test)]
@@ -36,12 +34,7 @@ mod tests;
 /// The `# inert:` count is the number of lines the inert roots print on their own, each at the
 /// top level; the same lines print, indented, in the tree below it.
 pub(crate) fn full_text(snapshot: &Snapshot, max_tokens: MaxTokens) -> String {
-    let roots = inert_roots(&snapshot.tree);
-    let count = if roots.is_empty() {
-        0
-    } else {
-        tree_lines(roots, IframeText::Dropped).len()
-    };
+    let (lines, count) = yaml_lines_with_inert(snapshot, IframeText::Dropped);
     let inert_head = (count > 0).then(|| {
         format!(
             "# inert: {count} lines of this page cannot be clicked or typed into now. \
@@ -52,7 +45,7 @@ pub(crate) fn full_text(snapshot: &Snapshot, max_tokens: MaxTokens) -> String {
     let body = cap(
         &[],
         pinned.as_slice(),
-        &printed(yaml_lines(snapshot, IframeText::Dropped)),
+        &printed(lines),
         max_tokens.units(),
         Offer::Full,
     );
@@ -63,25 +56,6 @@ pub(crate) fn full_text(snapshot: &Snapshot, max_tokens: MaxTokens) -> String {
             .chain(inert_head.as_deref())
             .chain(Some(body.as_str()).filter(|body| !body.is_empty())),
     )
-}
-
-/// `inertRoots`: the nodes marked inert whose ancestors are not, in document order. The search
-/// does not enter an inert node, so the roots are disjoint, and keeps its own stack, so a tree of
-/// any depth is searched.
-fn inert_roots(tree: &[AriaNode]) -> Vec<&AriaNode> {
-    let mut roots = Vec::new();
-    let mut pending: Vec<&AriaNode> = tree.iter().rev().collect();
-    while let Some(node) = pending.pop() {
-        if node.inert == Some(true) {
-            roots.push(node);
-        } else {
-            pending.extend(node.children.iter().rev().filter_map(|child| match child {
-                AriaChild::Node(node) => Some(&**node),
-                AriaChild::Text(_) => None,
-            }));
-        }
-    }
-    roots
 }
 
 /// `printed`: what the cap needs of each line. A node's block is its line and every
@@ -96,7 +70,8 @@ fn printed(lines: Vec<TreeLine<'_>>) -> Vec<Printed> {
     let mut ends = vec![lines.len(); lines.len()];
     let mut open: Vec<(usize, usize)> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let indent = js::units(&line.text) - js::units(js::trim_start(&line.text));
+        // Every line is built with its indentation of ASCII spaces, then a non-space prefix.
+        let indent = line.text.bytes().take_while(|&byte| byte == b' ').count();
         while let Some(&(opened, opened_indent)) = open.last() {
             if opened_indent < indent {
                 break;
@@ -115,8 +90,8 @@ fn printed(lines: Vec<TreeLine<'_>>) -> Vec<Printed> {
         .map(|(index, (TreeLine { text, node }, end))| {
             let has_ref = text.contains("[ref=");
             let (kept_end, section) = match node {
-                Some(node) if KEPT_ROLES.contains(&node.role.as_str()) => (Some(end), None),
-                Some(node) if SECTION.contains(&node.role.as_str()) && end > index + 1 => (
+                Some(node) if is_kept_role(&node.role) => (Some(end), None),
+                Some(node) if is_section_role(&node.role) && end > index + 1 => (
                     None,
                     node.r#ref.as_ref().map(|r#ref| Section {
                         r#ref: r#ref.clone(),

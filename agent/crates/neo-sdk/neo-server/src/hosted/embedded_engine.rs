@@ -34,6 +34,16 @@ pub struct EmbeddedEngine {
     methods: Arc<[HostMethod]>,
 }
 
+/// One open tab an unbound census reports: its browser tab id and the task holding it now, if
+/// any. A plain data bag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabCensusRow {
+    /// The browser's tab id.
+    pub tab_id: i64,
+    /// The task holding the tab, if any.
+    pub task_id: Option<String>,
+}
+
 /// The wire reply and its out-of-line values. Each call owns its bytes, even
 /// when concurrent scripts receive identical blob identifiers.
 pub struct EmbeddedReply {
@@ -395,6 +405,32 @@ impl EmbeddedEngine {
         AbortOnDropHandle::new(waiter)
             .await
             .map_err(HostedError::from_error)
+    }
+
+    /// The unbound tab census: every tab an unbound script would see and its current task
+    /// holder, without a script run. Same listing and ownership `context.pages()` reports at a
+    /// run's start.
+    pub async fn tab_census(&self) -> Result<Vec<TabCensusRow>, HostedError> {
+        self.ensure_running()?;
+        let stack = Arc::clone(&self.runtime.stack);
+        let waiter = self.runtime.handle().spawn(async move {
+            let rows = stack
+                .service
+                .hosted_tab_census()
+                .await
+                .map_err(HostedError::from_error)?;
+            Ok::<_, HostedError>(
+                rows.into_iter()
+                    .map(|(tab, task)| TabCensusRow {
+                        tab_id: tab.0,
+                        task_id: task.map(|id| id.to_string()),
+                    })
+                    .collect(),
+            )
+        });
+        AbortOnDropHandle::new(waiter)
+            .await
+            .map_err(HostedError::from_error)?
     }
 
     /// The script's operations in start order. Flush the asynchronous writer before

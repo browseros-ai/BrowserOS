@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::alloc_count;
+use crate::{CdpLimits, ConnectionLoss, TargetedRecvError, TargetedTryRecvError};
 use futures_util::poll;
 use std::{future::poll_fn, task::Poll};
 use tokio::{
@@ -12,6 +13,25 @@ use tokio::{
     task::JoinSet,
 };
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+#[test]
+fn connect_options_full_struct_literal_stays_source_compatible() {
+    let options = ConnectOptions {
+        port: 9222,
+        host: Some("127.0.0.1".to_string()),
+        connect_timeout: Duration::from_secs(1),
+        connect_retry_delay: Duration::from_secs(2),
+        reconnect_delay: Duration::from_secs(3),
+        keepalive_interval: Duration::from_secs(4),
+        keepalive_timeout: Duration::from_secs(5),
+        link_check_interval: Duration::from_secs(6),
+        request_timeout: Duration::from_secs(7),
+        connect_max_retries: 1,
+        reconnect_max_retries: 2,
+        reconnect_policy: ReconnectPolicy::KeepTrying,
+    };
+    assert_eq!(options.port, 9222);
+}
 
 /// Each accepted socket represents a fresh browser with the same window ID.
 /// Servers belong to the test runtime and are aborted together on fixture drop.
@@ -89,18 +109,25 @@ impl LoopbackBrowser {
     }
 
     async fn connect(&self) -> CdpClient {
-        CdpClient::connect(ConnectOptions {
-            host: Some("127.0.0.1".to_string()),
-            connect_timeout: Duration::from_secs(2),
-            request_timeout: Duration::from_secs(2),
-            // The test drives the production reopen path explicitly, so neither
-            // keepalive traffic nor a supervisor retry can alter its schedule.
-            keepalive_interval: Duration::from_secs(3600),
-            reconnect_delay: Duration::from_secs(3600),
-            link_check_interval: Duration::from_secs(3600),
-            reconnect_policy: ReconnectPolicy::KeepTrying,
-            ..ConnectOptions::new(self.discovery_port)
-        })
+        self.connect_with_limits(CdpLimits::default()).await
+    }
+
+    async fn connect_with_limits(&self, limits: CdpLimits) -> CdpClient {
+        CdpClient::connect_with_limits(
+            ConnectOptions {
+                host: Some("127.0.0.1".to_string()),
+                connect_timeout: Duration::from_secs(2),
+                request_timeout: Duration::from_secs(2),
+                // The test drives the production reopen path explicitly, so neither
+                // keepalive traffic nor a supervisor retry can alter its schedule.
+                keepalive_interval: Duration::from_secs(3600),
+                reconnect_delay: Duration::from_secs(3600),
+                link_check_interval: Duration::from_secs(3600),
+                reconnect_policy: ReconnectPolicy::KeepTrying,
+                ..ConnectOptions::new(self.discovery_port)
+            },
+            limits,
+        )
         .await
         .unwrap_or_else(|err| panic!("connect loopback browser: {err}"))
     }
@@ -200,6 +227,60 @@ async fn serve_browser(stream: TcpStream) {
                 }
                 json!({})
             }
+            // Sends a reply padded to exactly `bytes` characters without requiring the request
+            // to carry that payload, so inbound caps can be tested independently of outbound.
+            Some("Fixture.answer_padded") => {
+                let bytes = request["params"]["bytes"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(128);
+                let prefix = format!("{{\"id\":{},\"result\":{{\"padding\":\"", request["id"]);
+                let suffix = "\"}}";
+                let pad = bytes.saturating_sub(prefix.len() + suffix.len());
+                let reply = format!("{prefix}{}{suffix}", "x".repeat(pad));
+                if socket.send(Message::Text(reply.into())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            // Emits one event padded to exactly `bytes` characters ahead of the reply.
+            Some("Fixture.emit_padded") => {
+                let bytes = request["params"]["bytes"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(128);
+                let prefix = "{\"method\":\"Custom.padded\",\"params\":{\"padding\":\"";
+                let suffix = "\"}}";
+                let pad = bytes.saturating_sub(prefix.len() + suffix.len());
+                let event = format!("{prefix}{}{suffix}", "x".repeat(pad));
+                if socket.send(Message::Text(event.into())).await.is_err() {
+                    return;
+                }
+                json!({})
+            }
+            // Emits `count` events of `method` ahead of the reply, each padded to `bytes`.
+            Some("Fixture.flood") => {
+                let method = request["params"]["method"]
+                    .as_str()
+                    .unwrap_or("Custom.flood");
+                let count = request["params"]["count"].as_u64().unwrap_or(0);
+                let bytes = request["params"]["bytes"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(64);
+                for seq in 1..=count {
+                    let prefix = format!(
+                        "{{\"method\":\"{method}\",\"params\":{{\"seq\":{seq},\"padding\":\""
+                    );
+                    let suffix = "\"}}";
+                    let pad = bytes.saturating_sub(prefix.len() + suffix.len());
+                    let event = format!("{prefix}{}{suffix}", "x".repeat(pad));
+                    if socket.send(Message::Text(event.into())).await.is_err() {
+                        return;
+                    }
+                }
+                json!({})
+            }
             _ => panic!("unexpected method: {}", request["method"]),
         };
         let response = json!({ "id": request["id"], "result": result });
@@ -275,13 +356,37 @@ impl Encoding {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DispatchWait {
-    PendingMap,
-    Socket,
+/// Polls a paused dispatch until the reopen publication queues on the held sink guard.
+/// Taking the old reader precedes that await, and no other await lies between them. Manual
+/// polling on this single thread makes FIFO mutex admission deterministic, without sleeps or
+/// a production test hook.
+async fn wait_until_publication_queued<F>(client: &CdpClient, mut reopen: std::pin::Pin<&mut F>)
+where
+    F: std::future::Future<Output = Result<(), CdpError>>,
+{
+    timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = reopen.as_mut().poll(cx) {
+                panic!("reopen should wait for held sink: {result:?}");
+            }
+            if client
+                .inner
+                .reader_task
+                .try_lock()
+                .is_ok_and(|reader| reader.is_none())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("publication did not reach sink guard: {err}"));
 }
 
-async fn rejects_paused_dispatch(encoding: Encoding, wait: DispatchWait) {
+async fn rejects_paused_dispatch(encoding: Encoding) {
     // Session IDs may also be reused by a replacement. Cover both browser-root
     // and session-routed frames without giving either encoder a separate guard.
     for session in [None, Some(SessionId::from("reused-session"))] {
@@ -290,55 +395,16 @@ async fn rejects_paused_dispatch(encoding: Encoding, wait: DispatchWait) {
         let epoch = client.epoch();
         let mut request = Box::pin(encoding.close_window(&client, epoch, session.as_ref()));
 
-        match wait {
-            DispatchWait::PendingMap => {
-                let pending_guard = client.inner.pending.lock().await;
-                // Polling once enters the public API and suspends at the held
-                // pending-map lock. The real reopen can now overtake dispatch.
-                assert!(poll!(request.as_mut()).is_pending());
-                timeout(Duration::from_secs(2), open_socket(client.inner.clone()))
-                    .await
-                    .unwrap_or_else(|err| panic!("reopen timed out: {err}"))
-                    .unwrap_or_else(|err| panic!("reopen failed: {err}"));
-                drop(pending_guard);
-            }
-            DispatchWait::Socket => {
-                let sink_guard = client.inner.sink.lock().await;
-                let mut reopen = Box::pin(open_socket(client.inner.clone()));
-                // Drive discovery/upgrade until publication queues on the held
-                // sink guard. Taking the old reader precedes that await, and no
-                // other await lies between them. Manual polling on this single
-                // thread makes FIFO mutex admission deterministic, without sleeps
-                // or a production test hook.
-                timeout(
-                    Duration::from_secs(2),
-                    poll_fn(|cx| {
-                        if let Poll::Ready(result) = reopen.as_mut().poll(cx) {
-                            panic!("reopen should wait for held sink: {result:?}");
-                        }
-                        if client
-                            .inner
-                            .reader_task
-                            .try_lock()
-                            .is_ok_and(|reader| reader.is_none())
-                        {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    }),
-                )
-                .await
-                .unwrap_or_else(|err| panic!("publication did not queue: {err}"));
-                // Dispatch queues after publication, so it selects the new sink
-                // despite having entered with IDs resolved on the old socket.
-                assert!(poll!(request.as_mut()).is_pending());
-                drop(sink_guard);
-                reopen
-                    .await
-                    .unwrap_or_else(|err| panic!("reopen failed: {err}"));
-            }
-        }
+        let sink_guard = client.inner.sink.lock().await;
+        let mut reopen = Box::pin(open_socket(client.inner.clone()));
+        wait_until_publication_queued(&client, reopen.as_mut()).await;
+        // Dispatch queues after publication, so it selects the new sink
+        // despite having entered with IDs resolved on the old socket.
+        assert!(poll!(request.as_mut()).is_pending());
+        drop(sink_guard);
+        reopen
+            .await
+            .unwrap_or_else(|err| panic!("reopen failed: {err}"));
 
         let result = request.await;
         assert_replacement_untouched(&client, result, epoch).await;
@@ -347,23 +413,57 @@ async fn rejects_paused_dispatch(encoding: Encoding, wait: DispatchWait) {
 }
 
 #[tokio::test]
-async fn bound_dispatch_waiting_for_pending_map_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Value, DispatchWait::PendingMap).await;
-}
-
-#[tokio::test]
-async fn bound_raw_dispatch_waiting_for_pending_map_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Raw, DispatchWait::PendingMap).await;
-}
-
-#[tokio::test]
 async fn bound_dispatch_waiting_for_socket_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Value, DispatchWait::Socket).await;
+    rejects_paused_dispatch(Encoding::Value).await;
 }
 
 #[tokio::test]
 async fn bound_raw_dispatch_waiting_for_socket_cannot_mutate_replacement() {
-    rejects_paused_dispatch(Encoding::Raw, DispatchWait::Socket).await;
+    rejects_paused_dispatch(Encoding::Raw).await;
+}
+
+/// Many commands racing socket replacements: whichever side of a reconnect a bound send lands
+/// on, it must either run on the socket it named or fail `ConnectionEpochChanged`; a
+/// replacement socket must never receive a stale request.
+#[tokio::test]
+async fn bound_sends_racing_reconnect_never_mutate_replacement() {
+    let browser = LoopbackBrowser::start().await;
+    let client = browser.connect().await;
+    let mut sends = JoinSet::new();
+    for _ in 0..64 {
+        let client = client.clone();
+        let epoch = client.epoch();
+        sends.spawn(async move {
+            (
+                epoch,
+                Encoding::Value.close_window(&client, epoch, None).await,
+            )
+        });
+    }
+    for _ in 0..8 {
+        let _ = timeout(Duration::from_secs(2), open_socket(client.inner.clone()))
+            .await
+            .unwrap_or_else(|err| panic!("reopen timed out: {err}"))
+            .unwrap_or_else(|err| panic!("reopen failed: {err}"));
+    }
+    while let Some(joined) = sends.join_next().await {
+        let (epoch, result) = joined.unwrap_or_else(|err| panic!("send task: {err}"));
+        match result {
+            Ok(_) => {}
+            Err(CdpError::ConnectionEpochChanged { expected, .. }) if expected == epoch => {}
+            Err(CdpError::ConnectionLost | CdpError::Timeout { .. }) => {}
+            Err(error) => panic!("send on epoch {epoch} failed unexpectedly: {error:?}"),
+        }
+    }
+    // The last socket is a fresh browser instance; any earlier epoch's window mutation must
+    // not have reached it. Querying it orders this check after every send task finished.
+    let state = client
+        .send("Browser.getWindows", json!({}), None)
+        .await
+        .unwrap_or_else(|err| panic!("query replacement state: {err}"));
+    assert_eq!(state["mutations"], 0, "stale send mutated replacement");
+    assert_eq!(state["windows"], json!([{ "windowId": 7 }]));
+    client.disconnect().await;
 }
 
 #[tokio::test]
@@ -470,7 +570,7 @@ async fn a_send_its_caller_abandons_frees_its_reply_slot() {
     assert!(abandoned.is_err(), "the peer never answers");
     let mut freed = false;
     for _ in 0..50 {
-        if client.inner.pending.lock().await.is_empty() {
+        if client.inner.pending.lock().unwrap().is_empty() {
             freed = true;
             break;
         }
@@ -496,7 +596,7 @@ async fn a_detached_sessions_unanswered_requests_fail_as_gone_and_others_wait() 
     });
     let mut both_pending = false;
     for _ in 0..50 {
-        if client.inner.pending.lock().await.len() == 2 {
+        if client.inner.pending.lock().unwrap().len() == 2 {
             both_pending = true;
             break;
         }
@@ -521,7 +621,7 @@ async fn a_detached_sessions_unanswered_requests_fail_as_gone_and_others_wait() 
         .unwrap_or_else(|err| panic!("join: {err}"));
     assert!(matches!(failed, Err(CdpError::SessionGone)), "{failed:?}");
     assert_eq!(
-        client.inner.pending.lock().await.len(),
+        client.inner.pending.lock().unwrap().len(),
         1,
         "another session's request keeps waiting for its own reply"
     );
@@ -834,11 +934,12 @@ fn columns(rows: usize) -> String {
 
 /// Registers a request the test answers itself through `handle_text_message`, as the reader
 /// loop would on the browser's reply.
-async fn pending(client: &CdpClient, id: u64) -> oneshot::Receiver<Result<RawReply, CdpError>> {
+fn pending(client: &CdpClient, id: u64) -> oneshot::Receiver<Result<RawReply, CdpError>> {
     let (reply, receiver) = oneshot::channel();
-    client.inner.pending.lock().await.insert(
+    client.inner.pending.lock().unwrap().insert(
         id,
         Pending {
+            method: "test".to_owned(),
             session: None,
             reply,
         },
@@ -856,8 +957,8 @@ async fn the_reader_hands_a_large_reply_over_as_text_and_its_caller_decodes_it()
     let browser = LoopbackBrowser::start().await;
     let client = browser.connect().await;
     let large = columns(50_000);
-    let mut first = pending(&client, 9_001).await;
-    let mut other = pending(&client, 9_002).await;
+    let mut first = pending(&client, 9_001);
+    let mut other = pending(&client, 9_002);
 
     let message = Utf8Bytes::from(format!(
         r#"{{"id":9001,"result":{large},"sessionId":"tab-a"}}"#
@@ -937,5 +1038,332 @@ async fn raw_sends_return_the_browsers_text_and_typed_sends_decode_it() {
             b: vec![1.0, 2.5],
         }
     );
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn oversized_inbound_frame_is_rejected_from_its_header_and_the_link_recovers() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        max_control_frame_bytes: 512,
+        max_reply_message_bytes: 512,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+    let (mut bounded, before) = client.events_targeted_bounded_counted("Custom.tiny");
+    assert_eq!(before, 0);
+
+    let result = client
+        .send("Fixture.emit_padded", json!({ "bytes": 4096 }), None)
+        .await;
+    match result {
+        Err(CdpError::TooLarge {
+            method,
+            bytes,
+            limit,
+        }) => {
+            assert!(
+                method.is_empty(),
+                "a transport-level rejection names no command: {method}"
+            );
+            assert_eq!(bytes, 4096);
+            assert_eq!(limit, 512);
+        }
+        other => panic!("expected a typed TooLarge refusal, got {other:?}"),
+    }
+    assert!(matches!(
+        client.last_connection_loss(),
+        Some(ConnectionLoss::MessageTooLarge {
+            bytes: 4096,
+            limit: 512
+        })
+    ));
+    let stats = client.stats();
+    assert_eq!(stats.frames_rejected_total, 1);
+    assert_eq!(stats.pending, 0);
+
+    open_socket(client.inner.clone())
+        .await
+        .unwrap_or_else(|err| panic!("reopen after oversized frame: {err}"));
+    client
+        .send(
+            "Fixture.emit",
+            json!({ "method": "Custom.tiny", "params": {} }),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("emit after reopen: {err}"));
+    let event = bounded
+        .recv()
+        .await
+        .unwrap_or_else(|err| panic!("bounded subscriber after reopen: {err:?}"));
+    assert_eq!(event.method, "Custom.tiny");
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_reply_over_the_control_cap_still_resolves_up_to_the_reply_cap() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        max_control_frame_bytes: 512,
+        max_reply_message_bytes: 4096,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+
+    let reply = client
+        .send_raw("Fixture.answer_padded", json!({ "bytes": 1200 }), None)
+        .await
+        .unwrap_or_else(|err| panic!("reply under the reply cap: {err}"));
+    assert!(reply.get().len() > 1000, "the padded result was kept whole");
+    let stats = client.stats();
+    assert_eq!(stats.frames_rejected_total, 0);
+    assert_eq!(stats.replies_received_max_bytes, 1200);
+    assert!(stats.replies_received_bytes_total >= 1200);
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_reply_over_the_reply_cap_fails_the_caller_typed_and_the_connection_stays_up() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        max_control_frame_bytes: 4096,
+        max_reply_message_bytes: 512,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+
+    let result = client
+        .send("Fixture.answer_padded", json!({ "bytes": 1024 }), None)
+        .await;
+    match result {
+        Err(CdpError::TooLarge {
+            method,
+            bytes,
+            limit,
+        }) => {
+            assert_eq!(method, "Fixture.answer_padded");
+            assert_eq!(bytes, 1024);
+            assert_eq!(limit, 512);
+        }
+        other => panic!("expected a typed TooLarge refusal, got {other:?}"),
+    }
+    let stats = client.stats();
+    assert_eq!(stats.frames_rejected_total, 1);
+    assert_eq!(stats.pending, 0);
+
+    let windows = client
+        .send("Browser.getWindows", json!({}), None)
+        .await
+        .unwrap_or_else(|err| panic!("the connection after an oversized reply: {err}"));
+    assert_eq!(windows["windows"], json!([{ "windowId": 7 }]));
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn an_outbound_control_frame_over_its_cap_is_refused_before_writing() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        max_control_frame_bytes: 256,
+        max_reply_message_bytes: 1024,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+
+    let result = client
+        .send("Fixture.echo", json!({ "text": "x".repeat(300) }), None)
+        .await;
+    match result {
+        Err(CdpError::TooLarge {
+            method,
+            bytes,
+            limit,
+        }) => {
+            assert_eq!(method, "Fixture.echo");
+            assert!(bytes > 256, "reported {bytes} bytes");
+            assert_eq!(limit, 256);
+        }
+        other => panic!("expected a typed TooLarge refusal, got {other:?}"),
+    }
+    let stats = client.stats();
+    assert_eq!(stats.frames_rejected_total, 1);
+    assert_eq!(stats.pending_rejected_total, 0);
+    assert_eq!(stats.pending, 0);
+
+    let windows = client
+        .send("Browser.getWindows", json!({}), None)
+        .await
+        .unwrap_or_else(|err| panic!("the refused frame never mutated the browser: {err}"));
+    assert_eq!(windows["mutations"], 0);
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn the_pending_cap_refuses_new_requests_without_leaking_a_slot() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        max_pending: 2,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+    let mut tasks = JoinSet::new();
+    for _ in 0..2 {
+        let client = client.clone();
+        tasks.spawn(async move { client.send("Fixture.never", json!({}), None).await });
+    }
+    for _ in 0..100 {
+        if client.pending_count() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(client.pending_count(), 2, "both requests hold a slot");
+    assert_eq!(
+        client.send("Fixture.never", json!({}), None).await,
+        Err(CdpError::TooManyPending)
+    );
+    let stats = client.stats();
+    assert_eq!(stats.pending, 2);
+    assert_eq!(stats.pending_limit, 2);
+    assert_eq!(stats.pending_rejected_total, 1);
+
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    for _ in 0..100 {
+        if client.pending_count() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        client.pending_count(),
+        0,
+        "aborted callers released their reply slots"
+    );
+    let windows = client
+        .send("Browser.getWindows", json!({}), None)
+        .await
+        .unwrap_or_else(|err| panic!("slot free after abort: {err}"));
+    assert_eq!(windows["windows"], json!([{ "windowId": 7 }]));
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_slow_bounded_targeted_subscriber_closes_lagged_and_events_fall_back_to_broadcast() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        targeted_queue_events: 2,
+        targeted_queue_bytes: 1024 * 1024,
+        targeted_total_bytes: 2 * 1024 * 1024,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+    let mut broadcast = client.events();
+    let mut slow = client.events_targeted_bounded("Custom.flood");
+    client
+        .send(
+            "Fixture.flood",
+            json!({ "method": "Custom.flood", "count": 5, "bytes": 128 }),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("flood events: {err}"));
+
+    let stats = client.targeted_stats();
+    assert_eq!(stats.dropped_subscribers, 1);
+    assert_eq!(stats.drop_reasons.events_cap, 1);
+    assert_eq!(stats.dropped_events, 3);
+    assert_eq!(stats.queued_events, 0);
+    assert_eq!(stats.queued_bytes, 0);
+    assert_eq!(
+        client.events_targeted_delivered("Custom.flood"),
+        3,
+        "the two queued events and the refused event were counted as delivered"
+    );
+    assert_eq!(
+        slow.try_recv(),
+        Err(TargetedTryRecvError::Lagged { dropped: 3 })
+    );
+    assert_eq!(slow.recv().await, Err(TargetedRecvError::Closed));
+
+    // Once the slow subscriber closed, the method has no live subscriber and the remaining
+    // events take the broadcast; the refused overflow event belonged to the subscribed route.
+    for seq in 4..=5 {
+        let event = take_broadcast(&mut broadcast);
+        assert_eq!(event.method, "Custom.flood");
+        assert_eq!(event.params["seq"], json!(seq));
+    }
+    assert!(
+        broadcast.try_recv().is_err(),
+        "only events after the subscriber closed were broadcast"
+    );
+    assert_eq!(
+        client.events_targeted_delivered("Custom.flood"),
+        3,
+        "events carried by the broadcast are not counted as delivered"
+    );
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn broadcast_byte_budget_and_event_threshold_suppress_events_with_counters() {
+    let browser = LoopbackBrowser::start().await;
+    let limits = CdpLimits {
+        broadcast_bytes: 250,
+        max_broadcast_event_bytes: 100,
+        ..CdpLimits::default()
+    };
+    let client = browser.connect_with_limits(limits).await;
+    let mut broadcast = client.events();
+
+    for _ in 0..3 {
+        client
+            .send(
+                "Fixture.emit",
+                json!({ "method": "Custom.tiny", "params": {} }),
+                None,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("emit tiny event: {err}"));
+    }
+    let stats = client.stats();
+    assert_eq!(stats.broadcast_retained_events, 3);
+    assert!(stats.broadcast_retained_bytes <= 250);
+    assert!(stats.broadcast_retained_bytes >= 3 * 64);
+    assert_eq!(stats.broadcast_suppressed_total, 0);
+    assert_eq!(stats.broadcast_capacity, 4096);
+    assert_eq!(stats.broadcast_bytes_limit, 250);
+
+    // The fourth tiny event fits the ring in count but not in the 250-byte budget.
+    client
+        .send(
+            "Fixture.emit",
+            json!({ "method": "Custom.tiny", "params": {} }),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("emit fourth event: {err}"));
+    let stats = client.stats();
+    assert_eq!(stats.broadcast_suppressed_total, 1);
+    assert!(stats.broadcast_suppressed_bytes_total > 0);
+
+    // A single event above the per-event threshold is suppressed while the ring has room.
+    client
+        .send("Fixture.emit_padded", json!({ "bytes": 300 }), None)
+        .await
+        .unwrap_or_else(|err| panic!("emit padded event: {err}"));
+    let stats = client.stats();
+    assert_eq!(stats.broadcast_suppressed_total, 2);
+    assert_eq!(
+        stats.broadcast_retained_events, 3,
+        "suppressed events are not retained"
+    );
+    assert!(stats.broadcast_retained_bytes <= 250);
+
+    for _ in 0..3 {
+        let event = take_broadcast(&mut broadcast);
+        assert_eq!(event.method, "Custom.tiny");
+    }
+    assert!(broadcast.try_recv().is_err());
     client.disconnect().await;
 }

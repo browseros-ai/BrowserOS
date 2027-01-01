@@ -4,8 +4,8 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +15,32 @@ use tokio::sync::Mutex;
 pub(super) const ACTIVE_WINDOW: Duration = Duration::from_secs(60);
 const RECENT_TOOLS_CAP: usize = 8;
 const USE_SYSTEM_TIME: i64 = i64::MIN;
+/// Total activity records retained across tabs (`CLAW_TAB_ACTIVITY_CAP`; `0` disables the cap).
+const DEFAULT_RECORD_CAP: usize = 4_096;
+/// How long an activity record whose page cannot be refreshed is retained before pruning
+/// (`CLAW_TAB_ACTIVITY_TTL_MS`; default 10 minutes; `0` disables pruning).
+const DEFAULT_UNAVAILABLE_TTL_MS: i64 = 10 * 60 * 1_000;
+
+fn configured_record_cap() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("CLAW_TAB_ACTIVITY_CAP")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_RECORD_CAP)
+    })
+}
+
+fn configured_unavailable_ttl_ms() -> i64 {
+    static VALUE: OnceLock<i64> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("CLAW_TAB_ACTIVITY_TTL_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .filter(|value| *value >= 0)
+            .unwrap_or(DEFAULT_UNAVAILABLE_TTL_MS)
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolEvent {
@@ -101,6 +127,9 @@ enum LivePageState {
 pub struct TabActivityService {
     records: Arc<Mutex<HashMap<String, RawRecord>>>,
     now_override_ms: Arc<AtomicI64>,
+    max_records: usize,
+    unavailable_ttl_ms: i64,
+    pruned_total: Arc<AtomicU64>,
 }
 
 impl Default for TabActivityService {
@@ -108,6 +137,9 @@ impl Default for TabActivityService {
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
             now_override_ms: Arc::new(AtomicI64::new(USE_SYSTEM_TIME)),
+            max_records: configured_record_cap(),
+            unavailable_ttl_ms: configured_unavailable_ttl_ms(),
+            pruned_total: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -147,7 +179,41 @@ impl TabActivityService {
             }
             return;
         }
+        if !records.contains_key(&target_key) {
+            while self.max_records > 0 && records.len() >= self.max_records {
+                let Some(oldest) = records
+                    .iter()
+                    .min_by_key(|(key, record)| (record.last_tool_at, key.clone()))
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                records.remove(&oldest);
+                self.pruned_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         records.insert(target_key.clone(), RawRecord::new(target_key, input, now));
+    }
+
+    /// Number of activity records currently retained (for tests and memory gauges).
+    #[doc(hidden)]
+    pub async fn retained_records(&self) -> usize {
+        self.records.lock().await.len()
+    }
+
+    /// Records dropped by the count cap or the unavailable-page TTL.
+    #[doc(hidden)]
+    pub fn pruned_total(&self) -> u64 {
+        self.pruned_total.load(Ordering::Relaxed)
+    }
+
+    /// Overrides the record cap and unavailable TTL (milliseconds) for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_limits(mut self, max_records: usize, unavailable_ttl_ms: i64) -> Self {
+        self.max_records = max_records;
+        self.unavailable_ttl_ms = unavailable_ttl_ms;
+        self
     }
 
     /// Reconciles stored trails against live page and target identity before exposing them.
@@ -267,8 +333,15 @@ impl TabActivityService {
                         records.remove(&target_id);
                     }
                     // An unavailable browser refresh is not confirmed page death; retain the record
-                    // so its activity can recover after reconnect.
-                    LivePageState::Unavailable => {}
+                    // so its activity can recover after reconnect, but only until its TTL.
+                    LivePageState::Unavailable => {
+                        if self.unavailable_ttl_ms > 0
+                            && now.saturating_sub(candidate.last_tool_at) > self.unavailable_ttl_ms
+                        {
+                            records.remove(&target_id);
+                            self.pruned_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 break;
             }
@@ -838,5 +911,70 @@ mod tests {
         assert_eq!(records[0].last_tool_name, "snapshot");
         assert_eq!(records[0].tool_count, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn activity_records_are_capped_and_oldest_evicted() {
+        let service = TabActivityService::default().with_limits(3, 0);
+        for index in 0..5 {
+            service.set_now_for_testing(1_000 + i64::from(index));
+            record(
+                &service,
+                &format!("target-{index}"),
+                index,
+                "session-1",
+                "navigate",
+            )
+            .await;
+        }
+        assert_eq!(service.retained_records().await, 3);
+        assert_eq!(service.pruned_total(), 2);
+        let records = service
+            .snapshot_with(|_| async { live("target-4", 104, "https://example.com/4", "Four") })
+            .await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].target_id, "target-4");
+    }
+
+    #[tokio::test]
+    async fn unavailable_activity_expires_after_its_ttl() {
+        let service = TabActivityService::default().with_limits(100, 10_000);
+        service.set_now_for_testing(1_000);
+        record(&service, "target-1", 1, "session-1", "snapshot").await;
+
+        service.set_now_for_testing(5_000);
+        assert!(
+            service
+                .snapshot_with(|_| async { LivePageState::Unavailable })
+                .await
+                .is_empty()
+        );
+        assert_eq!(service.retained_records().await, 1);
+
+        service.set_now_for_testing(1_000 + 10_001);
+        assert!(
+            service
+                .snapshot_with(|_| async { LivePageState::Unavailable })
+                .await
+                .is_empty()
+        );
+        assert_eq!(service.retained_records().await, 0);
+        assert_eq!(service.pruned_total(), 1);
+    }
+
+    #[tokio::test]
+    async fn confirmed_live_activity_survives_past_the_unavailable_ttl() {
+        let service = TabActivityService::default().with_limits(100, 10_000);
+        service.set_now_for_testing(1_000);
+        record(&service, "target-1", 1, "session-1", "snapshot").await;
+        service.set_now_for_testing(1_000 + 70_000);
+        let records = service
+            .snapshot_with(|_| async {
+                live("target-1", 101, "https://example.com/current", "Current")
+            })
+            .await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, "idle");
+        assert_eq!(service.retained_records().await, 1);
     }
 }

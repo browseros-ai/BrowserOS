@@ -13,7 +13,7 @@ import {
   createIndexedDbRecordingOutbox,
   type NewRecordingBatch,
   type RecordingOutbox,
-  type StoredRecordingBatch,
+  type StoredRecordingGap,
 } from './recordings-outbox'
 
 export type Fetcher = (
@@ -82,6 +82,13 @@ export function createRecordingsRelay(
   const retiredListeners = new Set<(tabId: number) => void>()
   const lastWarningAt = new Map<string, number>()
   const capabilities = new Map<string, IngestCapability>()
+  const clients = new Map<string, ClawApiClient>()
+  const gapCache = new Map<string, StoredRecordingGap | null>()
+  const gapVersions = new Map<string, number>()
+  // The background worker is the outbox's only writer, so the relay keeps an
+  // in-memory mirror loaded once from IndexedDB instead of calling list()
+  // (a full getAll()) for every post, eviction check and drain iteration.
+  let queue: NewRecordingBatch[] | null = null
   let retryTimer: TimerHandle | null = null
   let drainPromise: Promise<void> | null = null
   let mutationChain = Promise.resolve()
@@ -116,17 +123,53 @@ export function createRecordingsRelay(
     return result
   }
 
+  async function loadQueue(): Promise<NewRecordingBatch[]> {
+    if (queue) return queue
+    queue = (await outbox.list()).slice()
+    return queue
+  }
+
+  function bumpGapVersion(documentId: string): void {
+    gapVersions.set(documentId, (gapVersions.get(documentId) ?? 0) + 1)
+    gapCache.delete(documentId)
+  }
+
+  async function readGap(
+    documentId: string,
+  ): Promise<StoredRecordingGap | undefined> {
+    const cached = gapCache.get(documentId)
+    if (cached !== undefined) return cached ?? undefined
+    const version = gapVersions.get(documentId) ?? 0
+    const gap = await outbox.getGap(documentId)
+    // A concurrent markGap may have landed while this read was in flight;
+    // only cache the result when no mutation invalidated this document.
+    if ((gapVersions.get(documentId) ?? 0) === version) {
+      gapCache.set(documentId, gap ?? null)
+    }
+    return gap
+  }
+
+  function clientFor(baseUrl: string): ClawApiClient {
+    let client = clients.get(baseUrl)
+    if (!client) {
+      client = new ClawApiClient(baseUrl, { fetch })
+      clients.set(baseUrl, client)
+    }
+    return client
+  }
+
   function makeBatch(
     tabId: number,
     documentId: string,
     ndjson: string,
+    bytes: number,
   ): NewRecordingBatch {
     return {
       batchId: crypto.randomUUID(),
       tabId,
       documentId,
       ndjson,
-      bytes: encoder.encode(ndjson).byteLength,
+      bytes,
       createdAt: now(),
     }
   }
@@ -145,7 +188,9 @@ export function createRecordingsRelay(
     let batchBytes = 0
     const flush = () => {
       if (batchLines.length === 0) return
-      batches.push(makeBatch(tabId, documentId, batchLines.join('\n')))
+      batches.push(
+        makeBatch(tabId, documentId, batchLines.join('\n'), batchBytes),
+      )
       batchLines = []
       batchBytes = 0
     }
@@ -162,7 +207,7 @@ export function createRecordingsRelay(
       }
       if (lineBytes > RECORDING_INGEST_FALLBACK_MAX_BYTES) {
         flush()
-        batches.push(makeBatch(tabId, documentId, line))
+        batches.push(makeBatch(tabId, documentId, line, lineBytes))
         continue
       }
       if (batchLines.length > 0) batchBytes++
@@ -174,7 +219,7 @@ export function createRecordingsRelay(
   }
 
   async function enforceQueueBudget(): Promise<void> {
-    let batches = await outbox.list()
+    const batches = await loadQueue()
     let totalBytes = batches.reduce((sum, batch) => sum + batch.bytes, 0)
     while (totalBytes > RECORDINGS_QUEUE_MAX_BYTES) {
       const bytesByDocument = new Map<string, number>()
@@ -195,9 +240,11 @@ export function createRecordingsRelay(
       )
       if (!eviction) return
       await outbox.remove(eviction.batchId)
-      await outbox.markGap(eviction.documentId, eviction.tabId)
+      const index = batches.indexOf(eviction)
+      if (index !== -1) batches.splice(index, 1)
       totalBytes -= eviction.bytes
-      batches = batches.filter((batch) => batch.batchId !== eviction.batchId)
+      await outbox.markGap(eviction.documentId, eviction.tabId)
+      bumpGapVersion(eviction.documentId)
       warnRateLimited(
         'queue-eviction',
         '[browseros-claw replay] recording batch evicted under outbox pressure',
@@ -241,10 +288,10 @@ export function createRecordingsRelay(
     }
   }
 
-  async function sendBatch(batch: StoredRecordingBatch): Promise<SendOutcome> {
+  async function sendBatch(batch: NewRecordingBatch): Promise<SendOutcome> {
     try {
       const baseUrl = await options.resolveServerBaseUrl()
-      const client = new ClawApiClient(baseUrl, { fetch })
+      const client = clientFor(baseUrl)
       const capability = await discoverCapability(baseUrl, client)
       if (!capability) {
         return {
@@ -262,7 +309,7 @@ export function createRecordingsRelay(
         }
       }
 
-      const gap = await outbox.getGap(batch.documentId)
+      const gap = await readGap(batch.documentId)
       const response = await client.appendRecordingEvents({
         xRecordingTabId: batch.tabId,
         xRecordingDocumentId: batch.documentId,
@@ -331,8 +378,7 @@ export function createRecordingsRelay(
     cancelRetry()
     const run = async () => {
       while (true) {
-        await mutationChain
-        const batch = (await outbox.list())[0]
+        const batch = await mutate(async () => (await loadQueue())[0])
         if (!batch) return
         sendingBatchId = batch.batchId
         const outcome = await sendBatch(batch)
@@ -359,10 +405,23 @@ export function createRecordingsRelay(
 
         await mutate(async () => {
           await outbox.remove(batch.batchId)
+          const current = await loadQueue()
+          const index = current.findIndex(
+            (entry) => entry.batchId === batch.batchId,
+          )
+          if (index !== -1) current.splice(index, 1)
           if (outcome.kind === 'success' && outcome.gapToken) {
+            const gapBeforeClear = gapCache.get(batch.documentId)
+            bumpGapVersion(batch.documentId)
             await outbox.clearGap(batch.documentId, outcome.gapToken)
+            // Only remember "no gap" when the gap we just cleared was still
+            // the one this relay observed; otherwise a newer markGap landed.
+            if (gapBeforeClear?.token === outcome.gapToken) {
+              gapCache.set(batch.documentId, null)
+            }
           } else if (outcome.kind !== 'success') {
             await outbox.markGap(batch.documentId, batch.tabId)
+            bumpGapVersion(batch.documentId)
           }
         })
 
@@ -395,9 +454,22 @@ export function createRecordingsRelay(
   ): Promise<void> {
     try {
       await mutate(async () => {
-        if (hasGap) await outbox.markGap(documentId, tabId)
-        for (const batch of makeBatches(tabId, documentId, ndjson)) {
-          await outbox.add(batch)
+        const current = await loadQueue()
+        if (hasGap) {
+          await outbox.markGap(documentId, tabId)
+          bumpGapVersion(documentId)
+        }
+        const batches = makeBatches(tabId, documentId, ndjson)
+        if (batches.length > 0) {
+          if (outbox.addMany) {
+            await outbox.addMany(batches)
+            current.push(...batches)
+          } else {
+            for (const batch of batches) {
+              await outbox.add(batch)
+              current.push(batch)
+            }
+          }
         }
         await enforceQueueBudget()
       })

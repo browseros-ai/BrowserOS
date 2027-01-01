@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use tokio::time::{self, Instant};
 
 use super::install_web_globals::install_web_globals;
-use super::{LogLevel, LogLine, Script, ScriptEnd, ScriptOutcome, run_script};
+use super::{
+    LogLevel, LogLine, RealmPool, Script, ScriptEnd, ScriptOutcome, run_script,
+    run_script_with_pool,
+};
 use crate::config::Defaults;
 use crate::dispatch::{
     CallSite, Dispatcher, ErrorCode, LeafError, Lifetime, Method, MethodSpec, Observation,
@@ -2925,6 +2928,609 @@ fn returned_values_keep_the_126_level_limit_with_script_owned_depth_errors() -> 
             value
                 .as_str()
                 .is_some_and(|s| s.starts_with("[[[[") && s.contains("bottom"))
+        );
+        Ok(())
+    })
+}
+
+async fn next_realm(pool: &RealmPool) -> Result<run_script::PrimedRealm, TestError> {
+    within(Duration::from_secs(10), async {
+        loop {
+            if let Some(realm) = pool.take() {
+                break realm;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+#[test]
+fn pre_warmed_realms_are_fresh_and_carry_the_preludes() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let pool = RealmPool::new();
+        pool.warm();
+        let first = next_realm(&pool).await?;
+        let (run, _guard) = rig.run(BUDGET, None)?;
+        let marker = run_script::run_script_with_realm(
+            &run,
+            &rig.dispatcher,
+            Script {
+                code: "globalThis.__pool_marker = 42; return [__pool_marker, typeof URL,\
+                       __neo.parameters().includes('page'), typeof neo];"
+                    .to_owned(),
+                page: None,
+                pages: Vec::new(),
+                observed: None,
+            },
+            Some(first),
+        )
+        .await;
+        assert_eq!(returned(marker)?, json!([42, "function", true, "object"]));
+        let second = next_realm(&pool).await?;
+        let (run, _guard) = rig.run(BUDGET, None)?;
+        let fresh = run_script::run_script_with_realm(
+            &run,
+            &rig.dispatcher,
+            Script {
+                code: "return [typeof globalThis.__pool_marker, typeof URL,\
+                       __neo.parameters().includes('page'), typeof neo];"
+                    .to_owned(),
+                page: None,
+                pages: Vec::new(),
+                observed: None,
+            },
+            Some(second),
+        )
+        .await;
+        assert_eq!(
+            returned(fresh)?,
+            json!(["undefined", "function", true, "object"])
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn unwarmed_pool_offers_no_realm_and_starts_no_builders() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let pool = RealmPool::new();
+        assert!(pool.take().is_none());
+        time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            pool.take().is_none(),
+            "an unwarmed pool never builds realms on its own"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "timing benchmark; run with --ignored --nocapture"]
+fn runtime_overhead_benchmark() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        use std::time::Instant;
+        let rig = TestRig::new().await?;
+        // warm
+        let _ = script(&rig, "return 1").await?;
+        let iters = 10;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (run, _guard) = rig.run(BUDGET, None)?;
+            let end = run_code(&rig, &run, "return 1").await;
+            let _ = returned(end)?;
+        }
+        let total = t0.elapsed();
+        eprintln!("BENCH run_script('return 1') avg: {:?}", total / iters);
+
+        // phase timing inside a fresh realm
+        let src_files = [
+            ("web_globals", include_str!("js/web_globals.js")),
+            ("abort_globals", include_str!("js/abort_globals.js")),
+            ("bootstrap", include_str!("js/bootstrap.js")),
+            ("playwright_prelude", crate::builtins::PLAYWRIGHT_PRELUDE),
+            ("neo_prelude", include_str!("js/neo_prelude.js")),
+        ];
+        let t1 = Instant::now();
+        let mut phase = [Duration::ZERO; 6];
+        let mut realm_memory = 0;
+        for _ in 0..iters {
+            let rt = AsyncRuntime::new()?;
+            let ctx = AsyncContext::full(&rt).await?;
+            let times: Vec<Duration> = ctx
+                .async_with(async |ctx| {
+                    let mut times = Vec::new();
+                    let t = Instant::now();
+                    install_web_globals(&ctx, Defaults::JS_MEMORY_BYTES)?;
+                    times.push(t.elapsed());
+                    for (_, source) in src_files {
+                        let t = Instant::now();
+                        let _ = ctx.eval::<(), _>(source)?;
+                        times.push(t.elapsed());
+                    }
+                    Ok::<_, rquickjs::Error>(times)
+                })
+                .await?;
+            realm_memory = rt.memory_usage().await.malloc_size;
+            for (i, d) in times.into_iter().enumerate() {
+                phase[i] += d;
+            }
+            drop(ctx);
+            drop(rt);
+        }
+        eprintln!(
+            "BENCH fresh realm eval all files avg: {:?}",
+            t1.elapsed() / iters
+        );
+        eprintln!("BENCH primed realm malloc_size: {realm_memory} bytes");
+        for (i, name) in [
+            "install_web_globals(web+abort)",
+            "web_globals_again",
+            "abort_globals_again",
+            "bootstrap",
+            "playwright_prelude",
+            "neo_prelude",
+        ]
+        .iter()
+        .enumerate()
+        {
+            eprintln!("  phase {i} {name}: {:?}", phase[i] / iters);
+        }
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let rt = AsyncRuntime::new()?;
+            drop(rt);
+        }
+        eprintln!("BENCH AsyncRuntime::new avg: {:?}", t2.elapsed() / iters);
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            let rt = AsyncRuntime::new()?;
+            let ctx = AsyncContext::full(&rt).await?;
+            ctx.async_with(async |ctx| {
+                let _ = ctx.eval::<(), _>("1");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .await?;
+            drop(ctx);
+            drop(rt);
+        }
+        eprintln!(
+            "BENCH AsyncRuntime+AsyncContext avg: {:?}",
+            t3.elapsed() / iters
+        );
+
+        let primed_start = Instant::now();
+        match run_script::build_primed_realm().await {
+            Ok(primed) => {
+                eprintln!("BENCH build_primed_realm ok: {:?}", primed_start.elapsed());
+                drop(primed);
+            }
+            Err(error) => eprintln!("BENCH build_primed_realm ERR: {error}"),
+        }
+        let service = rig.run_service(Duration::from_secs(30));
+        service.warm_realms();
+        time::sleep(Duration::from_millis(200)).await;
+        let t4 = Instant::now();
+        for _ in 0..iters {
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let reply = service.run(request).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        eprintln!(
+            "BENCH RunService.run('return 1') warm pool tight loop avg: {:?}",
+            t4.elapsed() / iters
+        );
+
+        let mut spaced_total = Duration::ZERO;
+        for _ in 0..3 {
+            time::sleep(Duration::from_millis(200)).await;
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let start = Instant::now();
+            let reply = service.run(request).await;
+            spaced_total += start.elapsed();
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        eprintln!(
+            "BENCH RunService.run('return 1') spaced (ready realm) avg: {:?}",
+            spaced_total / 3
+        );
+
+        let cold_service = rig.run_service(Duration::from_secs(30));
+        let cold_start = Instant::now();
+        {
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let reply = cold_service.run(request).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        eprintln!(
+            "BENCH RunService.run first call (cold pool) latency: {:?}",
+            cold_start.elapsed()
+        );
+
+        let t5 = Instant::now();
+        for _ in 0..iters {
+            let request = crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            };
+            let reply = service.run(request).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+            rig.sink
+                .flush()
+                .await
+                .map_err(|e| Box::new(e) as TestError)?;
+            let _ = rig
+                .store
+                .summary_operations(&[reply.id], neo_trace::OperationFilter::Script)
+                .await
+                .map_err(|e| Box::new(e) as TestError)?;
+        }
+        eprintln!(
+            "BENCH RunService.run+flush+ops avg: {:?}",
+            t5.elapsed() / iters
+        );
+        let t6 = Instant::now();
+        for _ in 0..iters {
+            rig.sink
+                .flush()
+                .await
+                .map_err(|e| Box::new(e) as TestError)?;
+        }
+        eprintln!("BENCH flush alone avg: {:?}", t6.elapsed() / iters);
+        Ok(())
+    })
+}
+
+/// Parallel `run` bursts on the fake browser, plus the primed-realm script floor and per-op
+/// bridge cost. Run pinned on the VPS: `--ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "timing benchmark; run with --ignored --nocapture"]
+fn runtime_parallel_benchmark() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        let request = || -> Result<crate::run::RunRequest, TestError> {
+            Ok(crate::run::RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
+                code: "return 1".to_owned(),
+                timeout: crate::run::RunTimeout::from_millis(None)?,
+                meta: crate::run::RunMeta::default(),
+            })
+        };
+
+        // Direct primed-realm script floor: realms are built before timing so only one
+        // script evaluation is measured.
+        let rig = TestRig::new().await?;
+        let iters = 8;
+        let mut realms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            realms.push(
+                run_script::build_primed_realm()
+                    .await
+                    .map_err(std::io::Error::other)?,
+            );
+        }
+        let runs: Vec<_> = (0..iters)
+            .map(|_| rig.run(BUDGET, None))
+            .collect::<Result<_, _>>()?;
+        let t0 = Instant::now();
+        for ((run, _guard), primed) in runs.into_iter().zip(realms) {
+            let end = run_script::run_script_with_realm(
+                &run,
+                &rig.dispatcher,
+                Script {
+                    code: "return 1".to_owned(),
+                    page: None,
+                    pages: Vec::new(),
+                    observed: None,
+                },
+                Some(primed),
+            )
+            .await;
+            let _ = returned(end)?;
+        }
+        eprintln!(
+            "BENCH primed realm script 'return 1' avg: {:?}",
+            t0.elapsed() / u32::try_from(iters).unwrap_or(1)
+        );
+
+        let op_code =
+            "for (let i = 0; i < 20; i++) await __neo.invoke('test.echo', { i });\nreturn 1;";
+        let mut realms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            realms.push(
+                run_script::build_primed_realm()
+                    .await
+                    .map_err(std::io::Error::other)?,
+            );
+        }
+        let runs: Vec<_> = (0..iters)
+            .map(|_| rig.run(BUDGET, None))
+            .collect::<Result<_, _>>()?;
+        let t1 = Instant::now();
+        for ((run, _guard), primed) in runs.into_iter().zip(realms) {
+            let end = run_script::run_script_with_realm(
+                &run,
+                &rig.dispatcher,
+                Script {
+                    code: op_code.to_owned(),
+                    page: None,
+                    pages: Vec::new(),
+                    observed: None,
+                },
+                Some(primed),
+            )
+            .await;
+            let _ = returned(end)?;
+        }
+        eprintln!(
+            "BENCH primed realm script 20x test.echo avg: {:?}",
+            t1.elapsed() / u32::try_from(iters).unwrap_or(1)
+        );
+
+        // Sequential loop vs `neo.parallel` over six branches that each sleep 30 ms.
+        let sequential = "const branches = Array.from({ length: 6 }, (_, i) => async () => {\n  await new Promise((resolve) => setTimeout(resolve, 30));\n  return i;\n});\nfor (const branch of branches) await branch();\nreturn 1;";
+        let parallel = "const out = await neo.parallel(Array.from({ length: 6 }, (_, i) => async () => {\n  await new Promise((resolve) => setTimeout(resolve, 30));\n  return i;\n}), { isolate: false });\nreturn out.ok ? 1 : 0;";
+        for (label, code) in [
+            ("sequential loop 6x30ms", sequential),
+            ("neo.parallel 6x30ms concurrency=4", parallel),
+        ] {
+            let mut total = Duration::ZERO;
+            let trials = 3u32;
+            for _ in 0..trials {
+                let primed = run_script::build_primed_realm()
+                    .await
+                    .map_err(std::io::Error::other)?;
+                let (run, _guard) = rig.run(BUDGET, None)?;
+                let start = Instant::now();
+                let end = run_script::run_script_with_realm(
+                    &run,
+                    &rig.dispatcher,
+                    Script {
+                        code: code.to_owned(),
+                        page: None,
+                        pages: Vec::new(),
+                        observed: None,
+                    },
+                    Some(primed),
+                )
+                .await;
+                total += start.elapsed();
+                let _ = returned(end)?;
+            }
+            eprintln!("BENCH macro {label} avg: {:?}", total / trials);
+        }
+
+        let service = rig.run_service(Duration::from_secs(30));
+        service.warm_realms();
+        // Single call floor with a ready realm.
+        let mut single = Duration::ZERO;
+        for _ in 0..5 {
+            time::sleep(Duration::from_millis(250)).await;
+            let start = Instant::now();
+            let reply = service.run(request()?).await;
+            assert!(reply.error.is_none(), "{reply:?}");
+            single += start.elapsed();
+        }
+        eprintln!(
+            "BENCH RunService.run('return 1') single ready avg: {:?}",
+            single / 5
+        );
+
+        for burst in [2usize, 4, 8, 16] {
+            let mut walls = Vec::new();
+            for trial in 0..3 {
+                // Let the pool refill to its target between trials.
+                time::sleep(Duration::from_millis(if burst <= 2 { 180 } else { 350 })).await;
+                let gate = Arc::new(Semaphore::new(0));
+                let ready = Arc::new(AtomicUsize::new(0));
+                let mut handles = Vec::with_capacity(burst);
+                for _ in 0..burst {
+                    let service = Arc::clone(&service);
+                    let gate = Arc::clone(&gate);
+                    let ready = Arc::clone(&ready);
+                    handles.push(tokio::spawn(async move {
+                        ready.fetch_add(1, Ordering::Release);
+                        let permit = gate.acquire().await.map_err(std::io::Error::other)?;
+                        permit.forget();
+                        let reply = service
+                            .run(crate::run::RunRequest {
+                                #[cfg(feature = "hosted-run")]
+                                host: None,
+                                code: "return 1".to_owned(),
+                                timeout: crate::run::RunTimeout::from_millis(None)?,
+                                meta: crate::run::RunMeta::default(),
+                            })
+                            .await;
+                        Ok::<bool, TestError>(reply.error.is_none())
+                    }));
+                }
+                // Park every task on the gate first, then time from gate release to the last
+                // reply so the timer starts before any run begins.
+                while ready.load(Ordering::Acquire) < burst {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+                let start = Instant::now();
+                gate.add_permits(burst);
+                for handle in handles {
+                    assert!(handle.await??);
+                }
+                let wall = start.elapsed();
+                walls.push(wall);
+                eprintln!("BENCH burst={burst} trial={trial} wall: {wall:?}");
+            }
+            let total: Duration = walls.iter().sum();
+            eprintln!(
+                "BENCH burst={burst} avg wall: {:?}",
+                total / u32::try_from(walls.len()).unwrap_or(1)
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Waits for a warmed test pool to settle at `target` ready realms with no builder running.
+async fn wait_pool_ready(pool: &RealmPool, target: usize) -> Result<(), TestError> {
+    within(Duration::from_secs(15), async {
+        loop {
+            let (ready, building, _, _) = pool.state_for_test();
+            if ready == target && building == 0 {
+                break;
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn default_pool_build_capacity_tracks_available_cpus() {
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let capacity = cpus.clamp(1, 8);
+    let background = capacity.saturating_sub(1).max(1);
+    let pool = RealmPool::new();
+    assert_eq!(
+        pool.build_capacity_for_test(),
+        (background, capacity),
+        "realm builds must scale with the CPUs the process may use, not a fraction of them"
+    );
+}
+
+#[test]
+fn warmed_pool_replenishes_and_grows_to_concurrent_demand() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let pool = RealmPool::with_target_for_test(2, 2);
+        pool.warm();
+        wait_pool_ready(&pool, 2).await?;
+
+        // Two ready realms for two active runs; the third run raises demand to three.
+        let first = pool.lease().ok_or("warmed pool gives a lease")?;
+        let second = pool.lease().ok_or("warmed pool gives a lease")?;
+        let third = pool.lease().ok_or("warmed pool gives a lease")?;
+        let (_, _, target, active) = pool.state_for_test();
+        assert_eq!(active, 3);
+        assert_eq!(target, 3, "concurrent demand grows the target");
+        drop((first, second, third));
+        wait_pool_ready(&pool, 3).await?;
+
+        // A larger burst grows the target only up to the hard cap.
+        let mut leases = Vec::new();
+        for _ in 0..10 {
+            leases.push(pool.lease().ok_or("warmed pool gives a lease")?);
+        }
+        let (_, _, target, active) = pool.state_for_test();
+        assert_eq!(active, 10);
+        assert_eq!(target, 8, "hard cap is eight ready realms");
+        drop(leases);
+        wait_pool_ready(&pool, 8).await?;
+        assert_eq!(pool.state_for_test(), (8, 0, 8, 0));
+        Ok(())
+    })
+}
+
+#[test]
+fn burst_of_pooled_runs_gets_fresh_realms_in_parallel() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let pool = RealmPool::with_target_for_test(4, 2);
+        pool.warm();
+        wait_pool_ready(&pool, 4).await?;
+        let runs: Vec<_> = (0..4)
+            .map(|_| rig.run(BUDGET, None))
+            .collect::<Result<_, _>>()?;
+        let script_for = |marker: u64| Script {
+            code: format!(
+                "globalThis.__parallel_marker = {marker};\
+                 await new Promise((resolve) => setTimeout(resolve, 5));\
+                 return globalThis.__parallel_marker;"
+            ),
+            page: None,
+            pages: Vec::new(),
+            observed: None,
+        };
+        let (a, b, c, d) = tokio::join!(
+            run_script_with_pool(&pool, &runs[0].0, &rig.dispatcher, script_for(1)),
+            run_script_with_pool(&pool, &runs[1].0, &rig.dispatcher, script_for(2)),
+            run_script_with_pool(&pool, &runs[2].0, &rig.dispatcher, script_for(3)),
+            run_script_with_pool(&pool, &runs[3].0, &rig.dispatcher, script_for(4)),
+        );
+        assert_eq!(returned(a)?, json!(1));
+        assert_eq!(returned(b)?, json!(2));
+        assert_eq!(returned(c)?, json!(3));
+        assert_eq!(returned(d)?, json!(4));
+        Ok(())
+    })
+}
+
+#[test]
+fn parallel_macro_runs_isolated_branches_with_ordered_results() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let code = r#"
+            const out = await neo.parallel([
+              async ({ page, task }) => {
+                await __neo.invoke('test.touch', { page });
+                return { tab: page.tabId, task: task.id, owner: page.taskId };
+              },
+              'await __neo.invoke("test.touch", { page }); return { tab: page.tabId, task: task.id, owner: page.taskId };',
+              async () => { throw new Error('branch boom'); },
+            ]);
+            return {
+              ok: out.ok, total: out.total, failed: out.failed,
+              results: out.results.map((r) =>
+                r.ok
+                  ? { ok: true, tab: r.value.tab, task: r.value.task,
+                      owner: r.value.owner, taskId: r.taskId, tabId: r.tabId }
+                  : { ok: false, index: r.index, error: r.error }),
+            };
+        "#;
+        let value = returned(script(&rig, code).await?)?;
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["total"], json!(3));
+        assert_eq!(value["failed"], json!(1));
+        let results = value["results"].as_array().ok_or("results array")?;
+        assert_eq!(results.len(), 3);
+        for index in [0usize, 1] {
+            assert_eq!(results[index]["ok"], json!(true));
+            assert_eq!(results[index]["task"], results[index]["taskId"]);
+            assert_eq!(results[index]["owner"], results[index]["task"]);
+            assert_eq!(results[index]["tab"], results[index]["tabId"]);
+        }
+        assert_ne!(results[0]["taskId"], results[1]["taskId"]);
+        assert_ne!(results[0]["tabId"], results[1]["tabId"]);
+        assert_eq!(results[2]["ok"], json!(false));
+        assert_eq!(results[2]["index"], json!(2));
+        assert!(
+            results[2]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("branch boom"))
         );
         Ok(())
     })

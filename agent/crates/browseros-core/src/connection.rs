@@ -1,12 +1,12 @@
 use crate::{CoreError, NativeCapabilities, NativeFeature, SessionId, TargetError};
-use browseros_cdp::{CdpClient, CdpError, CdpEvent, RawReply};
+use browseros_cdp::{CdpClient, CdpError, CdpEvent, RawReply, TargetedReceiver};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::sync::{broadcast, mpsc};
 
 pub const EXCLUDED_URL_PREFIXES: &[&str] = &[
@@ -151,6 +151,21 @@ pub trait CdpConnection: Send + Sync {
         0
     }
 
+    /// A bounded subscriber of `method`'s events. The default wraps the legacy unbounded
+    /// channel, so test doubles and custom transports keep compiling; `CdpClient` and wrappers
+    /// that opt in return a queue bounded by count and bytes that closes with a typed lag
+    /// signal when its consumer falls behind.
+    fn events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        self.events_targeted_bounded_counted(method).0
+    }
+
+    /// [`Self::events_targeted_bounded`], with the count of `method`'s events subscribers took
+    /// before this one, taken together with the subscription.
+    fn events_targeted_bounded_counted(&self, method: &str) -> (TargetedReceiver, u64) {
+        let (receiver, before) = self.events_targeted_counted(method);
+        (TargetedReceiver::legacy(receiver), before)
+    }
+
     fn is_connected(&self) -> bool;
     fn connection_epoch(&self) -> u64;
 }
@@ -254,6 +269,14 @@ impl CdpConnection for CdpClient {
 
     fn events_targeted_delivered(&self, method: &str) -> u64 {
         CdpClient::events_targeted_delivered(self, method)
+    }
+
+    fn events_targeted_bounded(&self, method: &str) -> TargetedReceiver {
+        CdpClient::events_targeted_bounded(self, method)
+    }
+
+    fn events_targeted_bounded_counted(&self, method: &str) -> (TargetedReceiver, u64) {
+        CdpClient::events_targeted_bounded_counted(self, method)
     }
 
     fn is_connected(&self) -> bool {
@@ -374,6 +397,14 @@ impl ProtocolSession {
         self.session_id == other.session_id
     }
 
+    /// Identity of the exact transport object behind this handle, for caches of state derived
+    /// from its sessions. The weak reference keeps that allocation alive while a cache entry
+    /// exists, so a later connection cannot reuse its address; reconnects change the epoch.
+    pub(crate) fn cache_connection(&self) -> (usize, Weak<dyn CdpConnection>) {
+        let key = Arc::as_ptr(&self.connection) as *const () as usize;
+        (key, Arc::downgrade(&self.connection))
+    }
+
     /// Socket incarnation for identifying a renderer alongside its session ID.
     /// A pinned handle keeps its original epoch after reconnect. This is a cache
     /// key only. Dispatch still checks the epoch atomically with publication.
@@ -467,8 +498,7 @@ impl ProtocolSession {
     {
         let value =
             serde_json::to_value(params).map_err(|err| CoreError::Message(err.to_string()))?;
-        let response = self.send_value(method, value).await?;
-        serde_json::from_value(response).map_err(|err| CoreError::Message(err.to_string()))
+        self.send_value_decoded(method, value).await
     }
 
     fn prepare_params(&self, method: &str, params: &mut Value) {
@@ -495,14 +525,44 @@ impl ProtocolSession {
     ) -> Result<Value, CoreError> {
         self.prepare_params(method, &mut params);
         let session = self.session_id.as_ref();
-        self.dispatch(method, &params, before_send, |epoch| match epoch {
-            Some(expected) => {
-                self.connection
-                    .send_at_epoch(expected, method, params.clone(), session)
-            }
-            None => self.connection.send(method, params.clone(), session),
+        self.dispatch(method, params, before_send, |epoch, params| match epoch {
+            Some(expected) => self
+                .connection
+                .send_at_epoch(expected, method, params, session),
+            None => self.connection.send(method, params, session),
         })
         .await
+    }
+
+    /// [`Self::send_value`] with the reply decoded straight into `R` from the browser's text,
+    /// without a `Value` in between ([`CdpConnection::send_raw`]).
+    pub(crate) async fn send_value_decoded<R>(
+        &self,
+        method: &str,
+        mut params: Value,
+    ) -> Result<R, CoreError>
+    where
+        R: DeserializeOwned,
+    {
+        self.prepare_params(method, &mut params);
+        let session = self.session_id.as_ref();
+        let reply = self
+            .dispatch(
+                method,
+                params,
+                || true,
+                |epoch, params| match epoch {
+                    Some(expected) => self
+                        .connection
+                        .send_raw_at_epoch(expected, method, params, session),
+                    None => self.connection.send_raw(method, params, session),
+                },
+            )
+            .await?;
+        reply.decode().map_err(|error| match error {
+            CdpError::Json(message) => CoreError::Message(message),
+            error => error.into(),
+        })
     }
 
     /// [`Self::send`] for a large result: it is decoded straight from the browser's text into
@@ -513,28 +573,9 @@ impl ProtocolSession {
         P: Serialize,
         R: DeserializeOwned,
     {
-        let mut params =
+        let params =
             serde_json::to_value(params).map_err(|err| CoreError::Message(err.to_string()))?;
-        self.prepare_params(method, &mut params);
-        let session = self.session_id.as_ref();
-        let reply = self
-            .dispatch(
-                method,
-                &params,
-                || true,
-                |epoch| match epoch {
-                    Some(expected) => {
-                        self.connection
-                            .send_raw_at_epoch(expected, method, params.clone(), session)
-                    }
-                    None => self.connection.send_raw(method, params.clone(), session),
-                },
-            )
-            .await?;
-        reply.decode().map_err(|error| match error {
-            CdpError::Json(message) => CoreError::Message(message),
-            error => error.into(),
-        })
+        self.send_value_decoded(method, params).await
     }
 
     /// Brackets one transport call with this handle's checks: admission before the command and
@@ -543,30 +584,37 @@ impl ProtocolSession {
     async fn dispatch<'a, T>(
         &'a self,
         method: &str,
-        params: &Value,
+        params: Value,
         before_send: impl FnOnce() -> bool,
-        call: impl FnOnce(Option<u64>) -> BoxFuture<'a, Result<T, CdpError>>,
+        call: impl FnOnce(Option<u64>, Value) -> BoxFuture<'a, Result<T, CdpError>>,
     ) -> Result<T, CoreError> {
         if let Some(admission) = &self.admission {
-            admission.check(method, params).await?;
+            admission.check(method, &params).await?;
         }
         if !before_send() {
             return Err(CoreError::Message("Native operation refused".into()));
         }
+        // The post-reply admission check reads the original parameters, so only a handle with
+        // admission clones them for the transport; the common unrestricted handle moves them.
+        let (call_params, recheck_params) = if self.admission.is_some() {
+            (params.clone(), Some(params))
+        } else {
+            (params, None)
+        };
         let response = if let Some(guard) = &self.epoch_guard {
             guard.check(self.connection.as_ref())?;
-            let response = call(Some(guard.expected))
+            let response = call(Some(guard.expected), call_params)
                 .await
                 .map_err(|error| guard.transport_error(method, error))?;
             self.mark_answered();
             guard.check(self.connection.as_ref())?;
             response
         } else {
-            let response = call(None).await?;
+            let response = call(None, call_params).await?;
             self.mark_answered();
             response
         };
-        if let Some(admission) = &self.admission {
+        if let (Some(admission), Some(params)) = (&self.admission, &recheck_params) {
             admission.check(method, params).await?;
         }
         Ok(response)

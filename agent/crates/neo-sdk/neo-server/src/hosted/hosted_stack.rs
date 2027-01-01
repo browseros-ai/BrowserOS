@@ -122,7 +122,7 @@ impl HostedStack {
             Host::Node(None) => Settings::defaults(config.settings_defaults()),
         };
         let file_access = config.file_access(settings.clone());
-        let store = app_runtime::open_trace(&config.env.trace_dir())
+        let store = app_runtime::open_trace(&config.env.trace_dir(), &config.env.replay)
             .await
             .map_err(HostedError::from_error)?;
         let redactor = Redactor::new(RedactionLimits::default());
@@ -257,19 +257,36 @@ impl HostedStack {
         } else {
             (None, None)
         };
-        let service = RunService::new(RunServiceParts {
-            dispatcher: Arc::clone(&dispatcher),
-            browser: Arc::clone(&browser),
-            tabs: Arc::clone(&tabs),
-            store: store.clone(),
-            settings: settings.clone(),
-            trace: trace.clone(),
-            shutdown: shutdown.clone(),
-            orphan_grace: Defaults::ORPHAN_GRACE,
-            blank_tab: None,
-            holders,
-            telemetry: telemetry.clone(),
-        });
+        let service = RunService::new_with_config(
+            RunServiceParts {
+                dispatcher: Arc::clone(&dispatcher),
+                browser: Arc::clone(&browser),
+                tabs: Arc::clone(&tabs),
+                store: store.clone(),
+                settings: settings.clone(),
+                trace: trace.clone(),
+                shutdown: shutdown.clone(),
+                orphan_grace: Defaults::ORPHAN_GRACE,
+                blank_tab: None,
+                holders,
+                telemetry: telemetry.clone(),
+            },
+            config.env.memory.clone(),
+            config.env.replay.clone(),
+        );
+        let ledger = Arc::clone(service.ledger());
+        let _sampler = crate::memory_sampler::start(
+            crate::memory_sampler::MemorySamplerParts {
+                governor: service.governor(),
+                realms: service.realms().clone(),
+                ledger: Arc::clone(&ledger),
+                tabs: Arc::clone(&tabs),
+                holders: feed.as_ref().map(Arc::clone),
+                trace_sqlite_pool_connections: u64::from(store.pool_max()),
+            },
+            &telemetry,
+            shutdown.clone(),
+        );
         tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 Arc::clone(&dispatcher),
@@ -281,6 +298,7 @@ impl HostedStack {
             trace.clone(),
             store.outputs().clone(),
             settings.clone(),
+            Some(ledger),
             shutdown.clone(),
         ));
         if !embedded {
@@ -291,6 +309,7 @@ impl HostedStack {
             .await
             .map_err(|error| HostedError(format!("connecting to BrowserOS: {error}")))?;
         }
+        service.warm_realms();
         Ok(Arc::new(Self {
             dispatcher,
             service,

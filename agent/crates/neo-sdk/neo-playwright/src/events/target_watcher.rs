@@ -61,7 +61,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, iter, mem};
 
-use browseros_cdp::{CdpError, CdpEvent};
+use browseros_cdp::{CdpError, CdpEvent, TargetedRecvError};
 use browseros_core::{
     BrowserSession, BrowserView, CoreError, FrameId, PageId, ProtocolSession, RuntimeLease,
     SessionId, TabId, TargetId,
@@ -992,7 +992,9 @@ impl Watcher {
         // Counters and subscriptions are captured together: progress excludes messages
         // that arrived before this watcher subscribed, including the binding stream.
         let (mut events, before) = self.browser.cdp_events_counted();
-        let (mut bindings, calls_before) = self.browser.cdp_events_targeted_counted(BINDING_CALLED);
+        let (mut bindings, calls_before) = self
+            .browser
+            .cdp_events_targeted_bounded_counted(BINDING_CALLED);
         let (seeded, mut trees) = mpsc::unbounded_channel();
         self.seeded = Some(seeded);
         let (observer_tx, mut observers) = mpsc::unbounded_channel();
@@ -1018,14 +1020,31 @@ impl Watcher {
                         return;
                     }
                 },
-                Some(call) = bindings.recv() => {
-                    // Every event sent before the call, its context's creation among them: the
-                    // broadcast count now covers them (the call was routed before it was read).
-                    let fence = EventFence(self.browser.cdp_events_broadcast());
-                    self.drain_through(&mut events, fence).await;
-                    self.binding_called(call).await;
-                    self.progress.call_handled();
-                }
+                binding = bindings.recv() => match binding {
+                    Ok(call) => {
+                        // Every event sent before the call, its context's creation among them: the
+                        // broadcast count now covers them (the call was routed before it was read).
+                        let fence = EventFence(self.browser.cdp_events_broadcast());
+                        self.drain_through(&mut events, fence).await;
+                        self.binding_called(call).await;
+                        self.progress.call_handled();
+                    }
+                    Err(TargetedRecvError::Lagged { dropped: _ }) => {
+                        // A bounded subscription that fell behind closes after the lag signal.
+                        // Lost calls invalidate held state like any lost event, and
+                        // re-subscribing at the router's delivered count advances the fence past
+                        // the calls that were counted but never delivered to this watcher.
+                        self.lost_events();
+                        let (next, delivered) =
+                            self.browser.cdp_events_targeted_bounded_counted(BINDING_CALLED);
+                        bindings = next;
+                        self.progress.calls_caught_up(delivered);
+                    }
+                    Err(TargetedRecvError::Closed) => {
+                        self.progress.stopped();
+                        return;
+                    }
+                },
                 Some(request) = requests.recv() => {
                     // Requests that queued meanwhile share this pass: one drain to the newest
                     // of their fences, one lease pass, every one answered.

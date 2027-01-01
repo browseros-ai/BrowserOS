@@ -5,28 +5,21 @@
 use std::{collections::HashSet, time::Duration};
 
 use browseros_core::TabId;
-use serde::Deserialize;
+#[cfg(test)]
 use serde_json::{Value, json};
 
 use super::super::{super::StartedSession, events::RunEvents};
+#[cfg(test)]
+use crate::services::neo::RunStatus;
 use crate::{
     AppState,
-    services::neo::{RunCall, RunOperation, RunStatus, TaskKey},
+    services::neo::{RunOperation, TabHolder, TaskKey},
 };
 
-const CENSUS_CODE: &str = "return context.pages().map(p => ({ tabId: p.tabId, taskId: p.taskId }))";
 const CENSUS_WAIT: Duration = Duration::from_secs(5);
 
-/// Current holders, rather than historical task touches from the SDK's tabs API.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CensusTab {
-    tab_id: i64,
-    task_id: Option<TaskKey>,
-}
-
 /// Only the session's current task holders are eligible for reconciliation.
-fn plan_claims(census: &[CensusTab], tasks: &[TaskKey], mut seen: HashSet<i64>) -> Vec<i64> {
+fn plan_claims(census: &[TabHolder], tasks: &[TaskKey], mut seen: HashSet<i64>) -> Vec<i64> {
     let tasks: HashSet<_> = tasks.iter().collect();
     census
         .iter()
@@ -87,33 +80,9 @@ async fn census(state: &AppState, started: &StartedSession) -> Result<Vec<i64>, 
     // Cleanup can confirm a close after the SDK took its snapshot. Filter
     // scratch tabs before releasing the snapshot or queuing any claims.
     let _snapshot = started.session.script_census.read().await;
-    let outcome = state
-        .neo
-        .run(RunCall {
-            host: None,
-            args: json!({"code": CENSUS_CODE, "timeout": 4_000})
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-            task: None,
-            host_data: Value::Null,
-            // The host's own census of tabs, not an agent's script.
-            withheld: browseros_core::WithheldFeatures::none(),
-            target: neo_server::hosted::RunTarget::Unbound,
-        })
-        .await
-        .map_err(|_| ())?;
-    if outcome.status != RunStatus::Ok || outcome.reply.is_error.unwrap_or(false) {
-        return Err(());
-    }
-    let value = outcome
-        .reply
-        .structured_content
-        .and_then(|mut content| content.get_mut("value").map(Value::take))
-        .ok_or(())?;
-    let tabs: Vec<CensusTab> = serde_json::from_value(value).map_err(|_| ())?;
+    let census = state.neo.tab_census().await.map_err(|_| ())?;
     let tasks = state.neo.session_tasks(started.session.convo_id());
-    Ok(plan_claims(&tabs, &tasks, started.session.replay_tabs()))
+    Ok(plan_claims(&census, &tasks, started.session.replay_tabs()))
 }
 
 #[cfg(test)]
@@ -283,19 +252,19 @@ mod tests {
         let explicit = TaskKey::for_session(&ConvoId::new("explicit"));
         let other = TaskKey::for_session(&ConvoId::new("other"));
         let census = vec![
-            CensusTab {
+            TabHolder {
                 tab_id: 1,
                 task_id: Some(host.clone()),
             },
-            CensusTab {
+            TabHolder {
                 tab_id: 2,
                 task_id: Some(explicit.clone()),
             },
-            CensusTab {
+            TabHolder {
                 tab_id: 3,
                 task_id: None,
             },
-            CensusTab {
+            TabHolder {
                 tab_id: 4,
                 task_id: Some(other),
             },
@@ -310,15 +279,15 @@ mod tests {
     fn repeated_census_rows_and_existing_claims_never_schedule_regrouping() {
         let host = TaskKey::for_session(&ConvoId::new("host"));
         let census = vec![
-            CensusTab {
+            TabHolder {
                 tab_id: 1,
                 task_id: Some(host.clone()),
             },
-            CensusTab {
+            TabHolder {
                 tab_id: 2,
                 task_id: Some(host.clone()),
             },
-            CensusTab {
+            TabHolder {
                 tab_id: 2,
                 task_id: Some(host.clone()),
             },
@@ -333,7 +302,7 @@ mod tests {
     #[test]
     fn closed_or_unobserved_tasks_do_not_claim_tabs() {
         let task = TaskKey::for_session(&ConvoId::new("closed"));
-        let census = vec![CensusTab {
+        let census = vec![TabHolder {
             tab_id: 1,
             task_id: Some(task),
         }];

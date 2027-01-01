@@ -12,16 +12,35 @@ use crate::{
     ids::DispatchId,
     services::{
         audit::AuditEvent,
-        neo::{RunCall, RunStatus},
+        neo::{GateError, RETRY_AFTER_MS, RunCall, RunStatus},
     },
 };
 use browseros_mcp::token_estimate::{
     TOKEN_ESTIMATOR_VERSION, estimate_tool_input_tokens, estimate_tool_output_tokens,
 };
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, MetaObject};
 use serde_json::{Value, json};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+const REQUEST_META_KEY: &str = "com.browseros.neo/requestId";
+const STAGE_META_KEY: &str = "com.browseros.neo/stage";
+const RETRY_AFTER_META_KEY: &str = "com.browseros.neo/retryAfterMs";
+
+fn stamp_request_id(result: &mut CallToolResult, request_id: &str) {
+    result
+        .meta
+        .get_or_insert_with(MetaObject::new)
+        .insert(REQUEST_META_KEY.to_string(), json!(request_id));
+}
+
+fn cancelled_stage(request_cancel: Option<&CancellationToken>) -> &'static str {
+    if request_cancel.is_some_and(CancellationToken::is_cancelled) {
+        "request_cancelled"
+    } else {
+        "run_cancelled"
+    }
+}
 
 /// Prepare the window, forward, reconcile tabs/naming and prepare reply notes.
 /// Persist the parent before publishing children so every visible child has its run.
@@ -49,20 +68,25 @@ pub(in crate::api::mcp::service) async fn call(
             "BrowserOS neo session is no longer live",
         )]);
     }
-    let run = execute(
+    let mut run = execute(
         &service.page_actions(),
         started,
         args,
         &cancel,
+        Some(&ct),
         dispatch_id.clone(),
         None,
     )
     .await;
+    stamp_request_id(&mut run.result, dispatch_id.as_str());
     // Stop can still win during audit publication. The linked token forwards
     // request and takeover cancellation on separate tasks, so check the sources.
     let completed = started.session.finish_dispatch(&dispatch_id).await;
     if !completed && started.session.operator_stop_requested() {
-        return CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+        let mut stopped =
+            CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+        stamp_request_id(&mut stopped, dispatch_id.as_str());
+        return stopped;
     }
     if completed
         && !ct.is_cancelled()
@@ -96,6 +120,7 @@ async fn execute(
     started: &StartedSession,
     args: JsonObject,
     cancel: &CancellationToken,
+    request_cancel: Option<&CancellationToken>,
     dispatch_id: DispatchId,
     flow: Option<super::host::FlowRun>,
 ) -> ExecutedRun {
@@ -115,6 +140,16 @@ async fn execute(
                 input,
                 duration_ms: 0,
             };
+        }
+    };
+    // Bound concurrency across every MCP connection: a run waits in a bounded queue
+    // instead of piling onto the browser and hitting opaque gateway timeouts (#4029).
+    let mut gate_failure: Option<GateError> = None;
+    let _gate_permit = match state.run_gate.acquire(&cancel).await {
+        Ok(permit) => Some(permit),
+        Err(error) => {
+            gate_failure = Some(error);
+            None
         }
     };
     // Bind both reads and reply publication to the same logical MCP task as
@@ -149,20 +184,40 @@ async fn execute(
         .as_str()
         .is_some_and(browseros_mcp::tools::sensitive::source_may_hold_secrets);
     let mut window_note = None;
-    let mut outcome = tokio::select! {
-        biased;
-        () = cancel.cancelled() => None,
-        outcome = async {
-            window_note = before_run::ensure_window(state).await;
-            state.neo.run_with_store(call, (!is_flow).then_some(&host.outputs), || {
-                source_sensitive || host.sensitive() || cancel.is_cancelled()
-            }).await
-        } => Some(outcome),
+    let mut outcome = if gate_failure.is_some() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            outcome = async {
+                window_note = before_run::ensure_window(state).await;
+                state.neo.run_with_store(call, (!is_flow).then_some(&host.outputs), || {
+                    source_sensitive || host.sensitive() || cancel.is_cancelled()
+                }).await
+            } => Some(outcome),
+        }
     };
-    let status = match &outcome {
-        None => Some(RunStatus::Cancelled),
-        Some(Ok(outcome)) => Some(outcome.status),
-        Some(Err(_)) => None,
+    let status = match (&outcome, &gate_failure) {
+        (None, Some(GateError::QueueTimeout { .. })) => None,
+        (None, _) => Some(RunStatus::Cancelled),
+        (Some(Ok(outcome)), _) => Some(outcome.status),
+        (Some(Err(_)), _) => None,
+    };
+    let stage: Option<(&'static str, Option<u64>)> = match &gate_failure {
+        Some(GateError::QueueTimeout { retry_after_ms }) => {
+            Some(("queue_timeout", Some(*retry_after_ms)))
+        }
+        Some(GateError::Cancelled) => Some((cancelled_stage(request_cancel), None)),
+        None => match &outcome {
+            None => Some((cancelled_stage(request_cancel), None)),
+            Some(Ok(outcome)) => match outcome.status {
+                RunStatus::Timeout => Some(("run_timeout", Some(RETRY_AFTER_MS))),
+                RunStatus::Cancelled => Some((cancelled_stage(request_cancel), None)),
+                RunStatus::Ok | RunStatus::Error => None,
+            },
+            Some(Err(_)) => Some(("engine_error", Some(RETRY_AFTER_MS))),
+        },
     };
     let cancelled = status == Some(RunStatus::Cancelled);
     // A queued operation can outlive both the script and the document hold.
@@ -226,22 +281,52 @@ async fn execute(
     };
     let mut pending_steps =
         after_run::steps::prepare(state, started, run, &operations, &dispatch_id, page_facts).await;
-    let mut result = match outcome {
-        Some(Ok(outcome)) => {
-            let mut reply = outcome.reply;
-            if outcome.status == RunStatus::Error
-                && let Some(code) = input["code"].as_str()
-            {
-                dialect::explain(&mut reply, code);
+    let mut result = if let Some(failure) = &gate_failure {
+        match failure {
+            GateError::Cancelled => {
+                CallToolResult::error(vec![ContentBlock::text("run was cancelled")])
             }
-            reply
-                .content
-                .extend(notes.into_iter().map(ContentBlock::text));
-            reply
+            GateError::QueueTimeout { .. } => {
+                CallToolResult::error(vec![ContentBlock::text(format!(
+                    "run queue exceeded {}ms while waiting for a concurrency slot; retry or reduce concurrent runs",
+                    state.config.behavior.run_queue_timeout.as_millis()
+                ))])
+            }
         }
-        Some(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
-        None => CallToolResult::error(vec![ContentBlock::text("run was cancelled")]),
+    } else {
+        match outcome {
+            Some(Ok(outcome)) => {
+                let mut reply = outcome.reply;
+                if outcome.status == RunStatus::Error
+                    && let Some(code) = input["code"].as_str()
+                {
+                    dialect::explain(&mut reply, code);
+                }
+                reply
+                    .content
+                    .extend(notes.into_iter().map(ContentBlock::text));
+                reply
+            }
+            Some(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+            None => CallToolResult::error(vec![ContentBlock::text("run was cancelled")]),
+        }
     };
+    let request_id = dispatch_id.as_str();
+    stamp_request_id(&mut result, request_id);
+    if let Some((stage_name, retry_after_ms)) = stage {
+        let meta = result.meta.get_or_insert_with(MetaObject::new);
+        meta.insert(STAGE_META_KEY.to_string(), json!(stage_name));
+        if let Some(ms) = retry_after_ms {
+            meta.insert(RETRY_AFTER_META_KEY.to_string(), json!(ms));
+        }
+        let mut line = format!("[neo run error: stage={stage_name} requestId={request_id}");
+        if let Some(ms) = retry_after_ms {
+            line.push_str(&format!(" retryAfterMs={ms}"));
+        }
+        line.push(']');
+        result.content.push(ContentBlock::text(line));
+        result.is_error = Some(true);
+    }
     result
         .content
         .extend(pending_steps.notes.drain(..).map(ContentBlock::text));
@@ -279,6 +364,13 @@ async fn execute(
         "taskName": if sensitive { None } else { task_name },
         "contentSummary": format!("{} block(s)", result.content.len()),
     });
+    result_meta["requestId"] = json!(request_id);
+    if let Some((stage_name, retry_after_ms)) = stage {
+        result_meta["stage"] = json!(stage_name);
+        if let Some(ms) = retry_after_ms {
+            result_meta["retryAfterMs"] = json!(ms);
+        }
+    }
     if let Some(reason) = operations.iter().find_map(|op| op.script_failure) {
         result_meta["scriptFailure"] = json!(reason);
     }
@@ -366,6 +458,7 @@ pub(in crate::api::mcp::service) async fn flow(
         started,
         args,
         &cancel,
+        None,
         DispatchId::new(),
         Some(super::host::FlowRun::new(mode, Arc::clone(&barrier))),
     )

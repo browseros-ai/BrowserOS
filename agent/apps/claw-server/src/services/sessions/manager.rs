@@ -12,8 +12,8 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -41,6 +41,168 @@ pub type RetainedGroupHook = Arc<
 /// How long a continuing task waits for its predecessor's teardown before it gives up on
 /// taking over the predecessor's tab group.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(5);
+
+/// Default count caps for the session maps. Zero disables a cap, restoring the previous
+/// time-bounded-only behaviour for rollback.
+const DEFAULT_MAX_LIVE_SESSIONS: usize = 256;
+const DEFAULT_MAX_RETIRED: usize = 4_096;
+const DEFAULT_MAX_RETAINED: usize = 2_048;
+const DEFAULT_MAX_RESERVED_KEYS: usize = 4_096;
+const DEFAULT_MAX_ENDING: usize = 256;
+const DEFAULT_MAX_CANCELLATION_TRANSITIONS: usize = 1_024;
+
+fn env_cap(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+/// Count caps for [`Sessions`] maps (see the `CLAW_SESSIONS_MAX_*` environment variables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCaps {
+    pub max_live_sessions: usize,
+    pub max_retired: usize,
+    pub max_retained: usize,
+    pub max_reserved_keys: usize,
+    pub max_ending: usize,
+    pub max_cancellation_transitions: usize,
+}
+
+impl Default for SessionCaps {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl SessionCaps {
+    fn from_env() -> Self {
+        Self {
+            max_live_sessions: env_cap("CLAW_SESSIONS_MAX_LIVE", DEFAULT_MAX_LIVE_SESSIONS),
+            max_retired: env_cap("CLAW_SESSIONS_MAX_RETIRED", DEFAULT_MAX_RETIRED),
+            max_retained: env_cap("CLAW_SESSIONS_MAX_RETAINED", DEFAULT_MAX_RETAINED),
+            max_reserved_keys: env_cap(
+                "CLAW_SESSIONS_MAX_RESERVED_KEYS",
+                DEFAULT_MAX_RESERVED_KEYS,
+            ),
+            max_ending: env_cap("CLAW_SESSIONS_MAX_ENDING", DEFAULT_MAX_ENDING),
+            max_cancellation_transitions: env_cap(
+                "CLAW_SESSIONS_MAX_CANCELLATION_TRANSITIONS",
+                DEFAULT_MAX_CANCELLATION_TRANSITIONS,
+            ),
+        }
+    }
+
+    /// Test/custom caps with every field set explicitly.
+    #[must_use]
+    pub fn new(
+        max_live_sessions: usize,
+        max_retired: usize,
+        max_retained: usize,
+        max_reserved_keys: usize,
+        max_ending: usize,
+        max_cancellation_transitions: usize,
+    ) -> Self {
+        Self {
+            max_live_sessions,
+            max_retired,
+            max_retained,
+            max_reserved_keys,
+            max_ending,
+            max_cancellation_transitions,
+        }
+    }
+}
+
+/// Removes an ending marker on every exit path, including a dropped teardown future.
+struct EndingGuard {
+    ending: Arc<StdMutex<HashMap<ConvoId, EndingEntry>>>,
+    convo: ConvoId,
+    notify: Arc<Notify>,
+    /// Some while this teardown runs untracked because the ending-marker cap was already full.
+    /// Its drop must not touch another teardown's marker, but it wakes waiters for untracked
+    /// teardowns so a handover can observe the teardown's retained group.
+    untracked: Option<Arc<UntrackedEndings>>,
+}
+
+impl Drop for EndingGuard {
+    fn drop(&mut self) {
+        if let Some(untracked) = &self.untracked {
+            untracked.active.fetch_sub(1, Ordering::AcqRel);
+            untracked.done.notify_waiters();
+            return;
+        }
+        let removed = {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ending
+                .get(&self.convo)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.notify, &self.notify))
+            {
+                ending.remove(&self.convo);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Serializes cancellation transitions for one session and releases its map slot on every
+/// exit path (including cancellation while waiting for the transition lock).
+struct CancellationTransitionGuard {
+    transitions: Arc<StdMutex<HashMap<SessionId, Arc<Mutex<()>>>>>,
+    session_id: SessionId,
+    transition: Arc<Mutex<()>>,
+}
+
+impl Drop for CancellationTransitionGuard {
+    fn drop(&mut self) {
+        let mut transitions = self
+            .transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&self.transition) == 2
+            && transitions
+                .get(&self.session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.transition))
+        {
+            transitions.remove(&self.session_id);
+        }
+    }
+}
+
+/// Holds one retained-group reaping slot until the close attempt leaves, even if cancelled.
+struct ReapingGuard {
+    reaping: Arc<StdMutex<HashSet<ConvoId>>>,
+    key: ConvoId,
+}
+
+impl Drop for ReapingGuard {
+    fn drop(&mut self) {
+        self.reaping
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+struct EndingEntry {
+    notify: Arc<Notify>,
+}
+
+/// In-flight teardowns that began while the ending-marker cap was already full. They are not in
+/// the capped marker map, so handovers wait on this bounded-memory completion signal instead.
+#[derive(Default)]
+struct UntrackedEndings {
+    active: AtomicUsize,
+    done: Notify,
+}
 
 /// Why a session teardown invoked the stop hook.
 ///
@@ -161,12 +323,26 @@ pub struct Sessions {
     reserved_keys: Mutex<HashSet<ConvoId>>,
     retained: RwLock<HashMap<ConvoId, RetainedSession>>,
     // One retained-group close per key may be in flight; failed attempts remain retryable.
-    reaping_keys: Mutex<HashSet<ConvoId>>,
+    reaping_keys: Arc<StdMutex<HashSet<ConvoId>>>,
+    /// Test seam called after a retained-cap candidate is selected and before its reaping slot
+    /// is claimed, so a regression test can simulate another task claiming it in that window.
+    #[cfg(test)]
+    claim_test_hook: OnceLock<Arc<dyn Fn(&ConvoId) + Send + Sync>>,
     /// Conversations whose task was removed but whose teardown has not yet left its tab group
     /// retained, so a successor arriving in that window can wait for it.
-    ending: Mutex<HashMap<ConvoId, Arc<Notify>>>,
+    ending: Arc<StdMutex<HashMap<ConvoId, EndingEntry>>>,
+    ending_untracked: Arc<UntrackedEndings>,
     /// Serializes retries per session through terminal persistence without coupling unrelated Stops.
-    cancellation_transitions: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
+    cancellation_transitions: Arc<StdMutex<HashMap<SessionId, Arc<Mutex<()>>>>>,
+    /// Serializes capacity admission for minting so the live/reserved caps are exact.
+    mint_gate: Mutex<()>,
+    caps: SessionCaps,
+    rejected_mints: AtomicU64,
+    capacity_refusals: AtomicU64,
+    evicted_retired: AtomicU64,
+    evicted_retained: AtomicU64,
+    /// Retained for metric compatibility; running ending markers are never evicted.
+    evicted_ending: AtomicU64,
     retained_group_hook: OnceLock<RetainedGroupHook>,
     audit_flush_hook: OnceLock<SessionAuditFlushHook>,
     completion_hook: OnceLock<SessionCompletionHook>,
@@ -210,6 +386,29 @@ impl Sessions {
         sweep_interval: Duration,
         analytics: Arc<dyn AnalyticsSink>,
     ) -> Arc<Self> {
+        Self::new_with_analytics_and_caps(
+            audit_log,
+            session_tabs,
+            idle_after,
+            complete_after,
+            retention,
+            sweep_interval,
+            analytics,
+            SessionCaps::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_analytics_and_caps(
+        audit_log: Arc<AuditLog>,
+        session_tabs: Arc<SessionTabLedger>,
+        idle_after: Duration,
+        complete_after: Duration,
+        retention: Duration,
+        sweep_interval: Duration,
+        analytics: Arc<dyn AnalyticsSink>,
+        caps: SessionCaps,
+    ) -> Arc<Self> {
         Arc::new(Self {
             sessions: RwLock::new(HashMap::new()),
             retired: RwLock::new(HashMap::new()),
@@ -220,9 +419,19 @@ impl Sessions {
             teardowns: TeardownTracker::default(),
             reserved_keys: Mutex::new(HashSet::new()),
             retained: RwLock::new(HashMap::new()),
-            reaping_keys: Mutex::new(HashSet::new()),
-            ending: Mutex::new(HashMap::new()),
-            cancellation_transitions: Mutex::new(HashMap::new()),
+            reaping_keys: Arc::new(StdMutex::new(HashSet::new())),
+            #[cfg(test)]
+            claim_test_hook: OnceLock::new(),
+            ending: Arc::new(StdMutex::new(HashMap::new())),
+            ending_untracked: Arc::new(UntrackedEndings::default()),
+            cancellation_transitions: Arc::new(StdMutex::new(HashMap::new())),
+            mint_gate: Mutex::new(()),
+            caps,
+            rejected_mints: AtomicU64::new(0),
+            capacity_refusals: AtomicU64::new(0),
+            evicted_retired: AtomicU64::new(0),
+            evicted_retained: AtomicU64::new(0),
+            evicted_ending: AtomicU64::new(0),
             retained_group_hook: OnceLock::new(),
             audit_flush_hook: OnceLock::new(),
             completion_hook: OnceLock::new(),
@@ -234,6 +443,94 @@ impl Sessions {
             retention,
             sweep_interval,
         })
+    }
+
+    /// Count caps currently enforced on this registry (zero means unlimited).
+    #[must_use]
+    pub fn caps(&self) -> SessionCaps {
+        self.caps
+    }
+
+    fn capacity_error(&self, resource: &str, limit: usize) -> AppError {
+        self.capacity_refusals.fetch_add(1, Ordering::Relaxed);
+        AppError::unavailable(format!(
+            "session capacity reached: {resource} limited to {limit}"
+        ))
+    }
+
+    /// Live sessions in the map.
+    pub async fn live_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
+    /// Retired handle tombstones retained for redirects/refusals.
+    pub async fn retired_count(&self) -> usize {
+        self.retired.read().await.len()
+    }
+
+    /// Retained finished-task groups awaiting reap or collapose.
+    pub async fn retained_count(&self) -> usize {
+        self.retained.read().await.len()
+    }
+
+    /// Reserved conversation keys (live + retained + in-flight teardown).
+    pub async fn reserved_key_count(&self) -> usize {
+        self.reserved_keys.lock().await.len()
+    }
+
+    /// Conversations currently tracked as ending with an in-flight teardown. Additional
+    /// teardowns that start at the cap run untracked without growing this map.
+    pub fn ending_count(&self) -> usize {
+        self.ending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Serialized cancellation transitions currently in flight.
+    pub fn cancellation_transition_count(&self) -> usize {
+        self.cancellation_transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Retained-group close attempts in flight.
+    pub fn reaping_key_count(&self) -> usize {
+        self.reaping_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Teardowns that have removed a session and not yet finished.
+    pub fn active_teardown_count(&self) -> usize {
+        self.teardowns.active.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn rejected_mints_total(&self) -> u64 {
+        self.rejected_mints.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn capacity_refusals_total(&self) -> u64 {
+        self.capacity_refusals.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn evicted_retired_total(&self) -> u64 {
+        self.evicted_retired.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn evicted_retained_total(&self) -> u64 {
+        self.evicted_retained.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn evicted_ending_total(&self) -> u64 {
+        self.evicted_ending.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -294,8 +591,22 @@ impl Sessions {
         declared_product: Option<&'static str>,
         persist: bool,
     ) -> AppResult<Arc<Session>> {
+        let _mint = self.mint_gate.lock().await;
+        if self.caps.max_live_sessions > 0
+            && self.sessions.read().await.len() >= self.caps.max_live_sessions
+        {
+            self.rejected_mints.fetch_add(1, Ordering::Relaxed);
+            return Err(self.capacity_error("live sessions", self.caps.max_live_sessions));
+        }
         let identity = {
             let mut reserved_keys = self.reserved_keys.lock().await;
+            if self.caps.max_reserved_keys > 0 && reserved_keys.len() >= self.caps.max_reserved_keys
+            {
+                self.rejected_mints.fetch_add(1, Ordering::Relaxed);
+                return Err(
+                    self.capacity_error("reserved conversation keys", self.caps.max_reserved_keys)
+                );
+            }
             let generated_label = generate_fun_name(rand::random::<f64>, |label| {
                 !reserved_keys.contains(&ConvoId::new(format!("{}-{label}", agent.slug())))
             })
@@ -318,6 +629,23 @@ impl Sessions {
             self.sessions.write().await.insert(id, session.clone());
             return Ok(session);
         }
+        // Admit the live slot before writing the durable start row. If a concurrent insertion
+        // filled the cap after the pre-check above, the mint is refused without ever recording
+        // a start that would be left without a matching end.
+        let over_cap = {
+            let mut sessions = self.sessions.write().await;
+            if self.caps.max_live_sessions > 0 && sessions.len() >= self.caps.max_live_sessions {
+                true
+            } else {
+                sessions.insert(id.clone(), session.clone());
+                false
+            }
+        };
+        if over_cap {
+            self.reserved_keys.lock().await.remove(session.convo_id());
+            self.rejected_mints.fetch_add(1, Ordering::Relaxed);
+            return Err(self.capacity_error("live sessions", self.caps.max_live_sessions));
+        }
         let audit_result = self
             .audit_log
             .record_session_start(
@@ -332,6 +660,8 @@ impl Sessions {
         self.finish_mint(id, session, audit_result).await
     }
 
+    /// Commits a mint already admitted to the live map. A failed start audit rolls the live
+    /// entry and reserved key back so a refused mint leaves no durable start row.
     async fn finish_mint(
         &self,
         id: SessionId,
@@ -339,10 +669,10 @@ impl Sessions {
         audit_result: AppResult<()>,
     ) -> AppResult<Arc<Session>> {
         if let Err(error) = audit_result {
+            self.sessions.write().await.remove(&id);
             self.reserved_keys.lock().await.remove(session.convo_id());
             return Err(error);
         }
-        self.sessions.write().await.insert(id, session.clone());
         self.analytics.capture(
             events::AGENT_SESSION_STARTED,
             json!({ "client_name": session.client_name() }),
@@ -403,6 +733,9 @@ impl Sessions {
     /// key, so a caller still cannot choose or seed a session id.
     pub async fn adopt_replacement(&self, handle: &SessionId, candidate: SessionId) -> SessionId {
         let mut entries = self.retired.write().await;
+        if !entries.contains_key(handle) {
+            self.make_retired_room(&mut entries, Some(handle));
+        }
         let entry = entries.entry(handle.clone()).or_insert_with(|| Retired {
             at: Instant::now(),
             cause: RetirementCause::Closed,
@@ -418,7 +751,9 @@ impl Sessions {
             convo: session.convo_id().clone(),
             declared_name: (label != session.generated_label()).then_some(label),
         };
-        self.retired.write().await.insert(
+        let mut entries = self.retired.write().await;
+        self.make_retired_room(&mut entries, Some(session.id()));
+        entries.insert(
             session.id().clone(),
             Retired {
                 at: Instant::now(),
@@ -427,6 +762,37 @@ impl Sessions {
                 origin: Some(origin),
             },
         );
+    }
+
+    fn make_retired_room(
+        &self,
+        entries: &mut HashMap<SessionId, Retired>,
+        keep: Option<&SessionId>,
+    ) {
+        if self.caps.max_retired == 0 {
+            return;
+        }
+        while entries.len() >= self.caps.max_retired {
+            // A deliberate Stop (Cancelled) must keep refusing for as long as possible, so
+            // prefer evicting an unrequested Closed tombstone; age only breaks ties within a
+            // cause, and all-Cancelled maps still evict their oldest to preserve the cap.
+            let Some(victim) = entries
+                .iter()
+                .filter(|(id, _)| keep.is_none_or(|keep| *id != keep))
+                .min_by_key(|(_, entry)| {
+                    let rank = match entry.cause {
+                        RetirementCause::Closed => 0u8,
+                        RetirementCause::Cancelled => 1u8,
+                    };
+                    (rank, entry.at)
+                })
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            entries.remove(&victim);
+            self.evicted_retired.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Lets the task that continues a finished one, on the same legacy transport session or
@@ -448,31 +814,46 @@ impl Sessions {
         }
         // A call can land between the predecessor's removal and the end of its teardown; its
         // group is only retained, and so only handed over, once that teardown has finished.
-        if !self.retained.read().await.contains_key(&origin.convo)
-            && !self.wait_until_ended(&origin.convo).await
-        {
-            warn!(
-                from = %retired.fingerprint(),
-                to = %successor.id().fingerprint(),
-                "the task being continued was still ending; its tab group stays with it"
-            );
-            return;
-        }
-        {
-            // Both held through the move: a retained-group close already under way keeps the
-            // group, and one that starts afterwards finds nothing left under the old key.
-            let reaping = self.reaping_keys.lock().await;
-            if reaping.contains(&origin.convo) {
+        // Recheck the retained map after waiting: an untracked teardown (ending cap full) or a
+        // failed teardown has no marker to wait on, and must not be taken as a completed handover.
+        if !self.retained.read().await.contains_key(&origin.convo) {
+            let ended = self.wait_until_ended(&origin.convo).await;
+            if !ended || !self.retained.read().await.contains_key(&origin.convo) {
+                warn!(
+                    from = %retired.fingerprint(),
+                    to = %successor.id().fingerprint(),
+                    "the task being continued has no retained tab group to hand over; it stays with the predecessor"
+                );
                 return;
             }
+        }
+        {
+            // Claim the key's reaping slot for the move: a close already under way keeps the
+            // group, and one that starts afterwards finds nothing left under the old key. The
+            // guard releases the claim on every exit, including a dropped future.
+            let handover = {
+                let mut reaping = self
+                    .reaping_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !reaping.insert(origin.convo.clone()) {
+                    return;
+                }
+                ReapingGuard {
+                    reaping: Arc::clone(&self.reaping_keys),
+                    key: origin.convo.clone(),
+                }
+            };
             let group_lock = self.ownership.group_operation_lock(&origin.convo).await;
             let _group = group_lock.lock().await;
             if self.retained.write().await.remove(&origin.convo).is_none() {
+                drop(handover);
                 return;
             }
             self.ownership
                 .transfer(&origin.convo, successor.convo_id())
                 .await;
+            drop(handover);
         }
         self.reserved_keys.lock().await.remove(&origin.convo);
         self.session_tabs.enqueue_hand_over_tabs(
@@ -529,13 +910,11 @@ impl Sessions {
 
     /// Removes the live entry before teardown so transport requests cannot resolve it again.
     pub async fn cancel_by_session(&self, session_id: &SessionId) -> AppResult<Option<usize>> {
-        let transition = self.cancellation_transition(session_id).await;
+        let transition = self.cancellation_transition(session_id)?;
         let result = {
-            let _transition = transition.lock().await;
+            let _transition = transition.transition.lock().await;
             self.cancel_by_session_serialized(session_id).await
         };
-        self.release_cancellation_transition(session_id, &transition)
-            .await;
         result
     }
 
@@ -586,27 +965,61 @@ impl Sessions {
         }
     }
 
-    async fn cancellation_transition(&self, session_id: &SessionId) -> Arc<Mutex<()>> {
-        self.cancellation_transitions
-            .lock()
-            .await
-            .entry(session_id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
-    async fn release_cancellation_transition(
+    fn cancellation_transition(
         &self,
         session_id: &SessionId,
-        transition: &Arc<Mutex<()>>,
-    ) {
-        let mut transitions = self.cancellation_transitions.lock().await;
-        if Arc::strong_count(transition) == 2
-            && transitions
-                .get(session_id)
-                .is_some_and(|current| Arc::ptr_eq(current, transition))
+    ) -> AppResult<CancellationTransitionGuard> {
+        let mut transitions = self
+            .cancellation_transitions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !transitions.contains_key(session_id)
+            && self.caps.max_cancellation_transitions > 0
+            && transitions.len() >= self.caps.max_cancellation_transitions
         {
-            transitions.remove(session_id);
+            return Err(self.capacity_error(
+                "cancellation transitions",
+                self.caps.max_cancellation_transitions,
+            ));
+        }
+        let transition = transitions
+            .entry(session_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        Ok(CancellationTransitionGuard {
+            transitions: Arc::clone(&self.cancellation_transitions),
+            session_id: session_id.clone(),
+            transition,
+        })
+    }
+
+    fn begin_ending(&self, convo_id: ConvoId) -> EndingGuard {
+        let notify = Arc::new(Notify::new());
+        let mut ending = self
+            .ending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Every entry here is a still-running teardown: evicting the oldest and notifying its
+        // waiters would look like completion and let a handover skip the predecessor's tabs.
+        // At the cap keep every running marker and leave this teardown untracked (the map
+        // stays bounded); completion is still observable through the untracked counter/notify.
+        let untracked = if self.caps.max_ending > 0 && ending.len() >= self.caps.max_ending {
+            self.ending_untracked.active.fetch_add(1, Ordering::AcqRel);
+            Some(Arc::clone(&self.ending_untracked))
+        } else {
+            ending.insert(
+                convo_id.clone(),
+                EndingEntry {
+                    notify: Arc::clone(&notify),
+                },
+            );
+            None
+        };
+        EndingGuard {
+            ending: Arc::clone(&self.ending),
+            convo: convo_id,
+            notify,
+            untracked,
         }
     }
 
@@ -620,6 +1033,7 @@ impl Sessions {
         kind: &str,
         reason: Option<&str>,
     ) -> AppResult<bool> {
+        let mut ending_guard = None;
         let session = {
             let mut sessions = self.sessions.write().await;
             let removed = sessions
@@ -627,10 +1041,7 @@ impl Sessions {
                 .map(|session| (session, self.teardowns.begin()));
             if let Some((session, _)) = &removed {
                 self.retire(session, RetirementCause::Closed).await;
-                self.ending
-                    .lock()
-                    .await
-                    .insert(session.convo_id().clone(), Arc::new(Notify::new()));
+                ending_guard = Some(self.begin_ending(session.convo_id().clone()));
             }
             removed
         };
@@ -643,9 +1054,7 @@ impl Sessions {
             let result = self
                 .teardown(session.clone(), kind, reason, stop_reason)
                 .await;
-            if let Some(ending) = self.ending.lock().await.remove(session.convo_id()) {
-                ending.notify_waiters();
-            }
+            drop(ending_guard);
             return match result {
                 Ok(_) => Ok(true),
                 Err(error) => {
@@ -654,6 +1063,7 @@ impl Sessions {
                 }
             };
         }
+        drop(ending_guard);
         Ok(false)
     }
 
@@ -661,16 +1071,47 @@ impl Sessions {
     /// which is what leaves its tab group retained and ready to hand over. False if it is
     /// still ending after the wait.
     async fn wait_until_ended(&self, convo: &ConvoId) -> bool {
-        let Some(ending) = self.ending.lock().await.get(convo).cloned() else {
-            return true;
+        let ending = {
+            let ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ending.get(convo).map(|entry| Arc::clone(&entry.notify))
         };
-        let ended = ending.notified();
-        tokio::pin!(ended);
-        ended.as_mut().enable();
-        if !self.ending.lock().await.contains_key(convo) {
-            return true;
+        if let Some(ending) = ending {
+            let ended = ending.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let still_same = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(convo)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.notify, &ending));
+            if !still_same {
+                return true;
+            }
+            return tokio::time::timeout(HAND_OVER_WAIT, ended).await.is_ok();
         }
-        tokio::time::timeout(HAND_OVER_WAIT, ended).await.is_ok()
+        // No marker: either nothing is ending, or the teardown ran untracked because the marker
+        // cap was full. Wait for untracked completions, checking this convo's retained group,
+        // instead of reporting an immediate end while the teardown is still running.
+        let wait = async {
+            loop {
+                let done = self.ending_untracked.done.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                if self.ending_untracked.active.load(Ordering::Acquire) == 0
+                    || self.retained.read().await.contains_key(convo)
+                {
+                    return true;
+                }
+                done.await;
+            }
+        };
+        tokio::time::timeout(HAND_OVER_WAIT, wait)
+            .await
+            .unwrap_or(false)
     }
 
     async fn restore_pending_operator_stop(&self, id: &SessionId, session: Arc<Session>) {
@@ -831,6 +1272,7 @@ impl Sessions {
         if let Some(hook) = self.retained_group_hook.get() {
             hook(self.ownership.clone(), key, RetainedGroupAction::Collapse).await;
         }
+        self.enforce_retained_cap().await;
         // An ephemeral probe skipped its start analytics at mint, so it emits no task-level
         // end analytics either; its non-analytics teardown (tab-claim release, group collapse)
         // still runs above. A promoted session is no longer ephemeral and pairs normally.
@@ -872,11 +1314,19 @@ impl Sessions {
             .collect();
         let mut expired = Vec::new();
         let mut active = Vec::new();
+        let mut reaping_guards = Vec::new();
         {
-            let mut reaping = self.reaping_keys.lock().await;
+            let mut reaping = self
+                .reaping_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (key, ended_at) in retained {
                 if now.duration_since(ended_at) >= self.retention {
                     if reaping.insert(key.clone()) {
+                        reaping_guards.push(ReapingGuard {
+                            reaping: Arc::clone(&self.reaping_keys),
+                            key: key.clone(),
+                        });
                         expired.push(key);
                     }
                 } else if !reaping.contains(&key) {
@@ -917,9 +1367,87 @@ impl Sessions {
                 self.reserved_keys.lock().await.remove(&key);
                 reaped += 1;
             }
-            self.reaping_keys.lock().await.remove(&key);
         }
+        drop(reaping_guards);
         reaped
+    }
+
+    /// Closes the oldest retained groups when the count cap is exceeded, reusing the same
+    /// close/reap path as expiry so ownership and reserved keys are released together.
+    async fn enforce_retained_cap(&self) {
+        let cap = self.caps.max_retained;
+        if cap == 0 {
+            return;
+        }
+        loop {
+            let over = self.retained.read().await.len() > cap;
+            if !over {
+                return;
+            }
+            let candidate = {
+                let retained = self.retained.read().await;
+                let reaping = self
+                    .reaping_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                retained
+                    .iter()
+                    .filter(|(key, _)| !reaping.contains(*key))
+                    .min_by_key(|(key, retained)| (retained.ended_at, key.clone()))
+                    .map(|(key, _)| key.clone())
+            };
+            let Some(key) = candidate else {
+                return;
+            };
+            #[cfg(test)]
+            if let Some(hook) = self.claim_test_hook.get() {
+                hook(&key);
+            }
+            let guard = {
+                let mut reaping = self
+                    .reaping_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !reaping.insert(key.clone()) {
+                    // Another task claimed this key after candidate selection; try the next
+                    // oldest group instead of abandoning the whole over-cap sweep.
+                    continue;
+                }
+                ReapingGuard {
+                    reaping: Arc::clone(&self.reaping_keys),
+                    key: key.clone(),
+                }
+            };
+            let had_groups = self
+                .ownership
+                .groups(&key)
+                .await
+                .iter()
+                .any(|group| group.group_ref.is_some() && !group.borrowed);
+            let closed = match self.retained_group_hook.get() {
+                Some(hook) => {
+                    hook(
+                        self.ownership.clone(),
+                        key.clone(),
+                        RetainedGroupAction::Close,
+                    )
+                    .await
+                }
+                None => self.ownership.tab_group_ref(&key).await.is_none(),
+            };
+            if closed && self.retained.write().await.remove(&key).is_some() {
+                if had_groups {
+                    info!(convo = %key, "closed a retired task's tab group at the retained cap");
+                }
+                self.ownership.forget(&key).await;
+                self.reserved_keys.lock().await.remove(&key);
+                self.evicted_retained.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(guard);
+            if !closed {
+                return;
+            }
+        }
     }
 }
 
@@ -947,7 +1475,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{RetainedGroupAction, RetirementCause, Session, Sessions, teardown_all};
+    use super::{
+        RetainedGroupAction, RetainedSession, RetirementCause, Session, SessionCaps, Sessions,
+        teardown_all,
+    };
     use crate::{
         analytics::{AnalyticsSink, events},
         db::{AuditLog, DATABASE_FILENAME, Database, SessionTabLedger, audit_log::TaskStatus},
@@ -1642,11 +2173,7 @@ mod tests {
             "Codex".to_string(),
             Instant::now(),
         );
-        registry
-            .reserved_keys
-            .lock()
-            .await
-            .insert(failed_start.convo_id().clone());
+        registry.insert_for_testing(failed_start.clone()).await;
         assert!(
             registry
                 .finish_mint(
@@ -1658,6 +2185,7 @@ mod tests {
                 .is_err()
         );
         assert!(registry.lookup(failed_start.id()).await.is_none());
+        assert_eq!(registry.reserved_key_count().await, 0);
         assert!(analytics.snapshot().is_empty());
 
         let failed_end = Session::new(
@@ -1693,6 +2221,80 @@ mod tests {
                 }),
             )]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_mint_refused_by_the_live_cap_leaves_no_start_audit_row() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new_with_analytics_and_caps(
+            audit_log.clone(),
+            session_tabs,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            SessionCaps::new(1, 0, 0, 0, 0, 0),
+        );
+        // Hold the single database connection so the filler can fill the live cap while a mint
+        // is between its pre-check and its audit admission, deterministically reaching the race.
+        let pause = audit_log.hold_writes().await?;
+        let mint = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .mint_with_id(
+                        SessionId::new("mint-race"),
+                        ClientIdentity::Ephemeral {
+                            slug: "a1".to_string(),
+                            label: "A1".to_string(),
+                        },
+                        ClientInfo {
+                            name: "Codex".to_string(),
+                            version: "1".to_string(),
+                            title: None,
+                        },
+                        None,
+                        true,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.reserved_key_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        registry.insert_for_testing(test_session("filler")).await;
+        drop(pause);
+        let outcome = mint.await?;
+        match outcome {
+            Ok(session) => {
+                assert!(registry.lookup(session.id()).await.is_some());
+                assert!(
+                    audit_log
+                        .get_task_summary(session.id().as_str())
+                        .await?
+                        .is_some(),
+                    "an admitted mint records its start row"
+                );
+            }
+            Err(error) => {
+                assert!(
+                    audit_log.get_task_summary("mint-race").await?.is_none(),
+                    "a mint refused by the live cap must not leave a start audit row: {error}"
+                );
+                assert!(
+                    registry
+                        .lookup(&SessionId::new("mint-race"))
+                        .await
+                        .is_none()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2280,6 +2882,208 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ending_cap_keeps_a_running_marker_and_handover_waits_for_it() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new_with_analytics_and_caps(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            SessionCaps::new(0, 0, 0, 0, 1, 0),
+        );
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_hook = release.clone();
+        registry.set_audit_flush_hook(Arc::new(move |session| {
+            if session.as_str() == "s1" {
+                let release_hook = release_hook.clone();
+                Box::pin(async move {
+                    release_hook.notified().await;
+                    Ok(())
+                })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
+        }));
+        let first = codex_session("s1", "agile-alpaca");
+        let first_key = first.convo_id().clone();
+        registry.insert_for_testing(first.clone()).await;
+        registry
+            .ownership()
+            .set_tab_group_ref(first_key.clone(), Some("group-4".to_string()))
+            .await;
+        let removing = tokio::spawn({
+            let registry = registry.clone();
+            let id = first.id().clone();
+            async move { registry.remove(&id, "closed", Some("completed")).await }
+        });
+        while registry.contains(first.id()).await {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.ending_count(), 1);
+        // Fill the ending cap with a second teardown while the first is still running.
+        let second = codex_session("s2", "witty-dolphin");
+        registry.insert_for_testing(second.clone()).await;
+        assert!(
+            registry
+                .remove(second.id(), "closed", Some("completed"))
+                .await?
+        );
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "the running marker must stay tracked at the cap"
+        );
+        assert_eq!(registry.evicted_ending_total(), 0);
+
+        let successor = codex_session("s3", "brave-otter");
+        registry.insert_for_testing(successor.clone()).await;
+        let handing = tokio::spawn({
+            let registry = registry.clone();
+            let retired = first.id().clone();
+            let successor = successor.clone();
+            async move { registry.hand_over(&retired, &successor).await }
+        });
+        let waited_while_running = tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.wait_until_ended(&first_key),
+        )
+        .await;
+        release.notify_one();
+        assert!(removing.await??);
+        handing.await?;
+        assert!(
+            waited_while_running.is_err(),
+            "an evicted running teardown must not report completion to its waiters"
+        );
+        assert_eq!(
+            registry
+                .ownership()
+                .tab_group_ref(successor.convo_id())
+                .await
+                .as_deref(),
+            Some("group-4"),
+            "the handover must wait for the predecessor's teardown and inherit its group"
+        );
+        assert_eq!(registry.ending_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handover_waits_for_an_untracked_teardown_started_at_the_ending_cap()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new_with_analytics_and_caps(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            SessionCaps::new(0, 0, 0, 0, 1, 0),
+        );
+        let release_blocker = Arc::new(tokio::sync::Notify::new());
+        let release_predecessor = Arc::new(tokio::sync::Notify::new());
+        let blocker_hook = release_blocker.clone();
+        let predecessor_hook = release_predecessor.clone();
+        registry.set_audit_flush_hook(Arc::new(move |session| {
+            if session.as_str() == "s0" {
+                let blocker_hook = blocker_hook.clone();
+                Box::pin(async move {
+                    blocker_hook.notified().await;
+                    Ok(())
+                })
+            } else if session.as_str() == "s1" {
+                let predecessor_hook = predecessor_hook.clone();
+                Box::pin(async move {
+                    predecessor_hook.notified().await;
+                    Ok(())
+                })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
+        }));
+
+        let blocker = codex_session("s0", "calm-otter");
+        registry.insert_for_testing(blocker.clone()).await;
+        let blocker_removing = tokio::spawn({
+            let registry = registry.clone();
+            let id = blocker.id().clone();
+            async move { registry.remove(&id, "closed", Some("completed")).await }
+        });
+        while registry.contains(blocker.id()).await {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.ending_count(), 1);
+
+        let predecessor = codex_session("s1", "agile-alpaca");
+        let predecessor_key = predecessor.convo_id().clone();
+        registry.insert_for_testing(predecessor.clone()).await;
+        registry
+            .ownership()
+            .set_tab_group_ref(predecessor_key.clone(), Some("group-4".to_string()))
+            .await;
+        let predecessor_removing = tokio::spawn({
+            let registry = registry.clone();
+            let id = predecessor.id().clone();
+            async move { registry.remove(&id, "closed", Some("completed")).await }
+        });
+        while registry.contains(predecessor.id()).await {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "the predecessor ran untracked because the cap was full"
+        );
+        assert_eq!(registry.ending_untracked.active.load(Ordering::Acquire), 1);
+
+        let successor = codex_session("s2", "witty-dolphin");
+        registry.insert_for_testing(successor.clone()).await;
+        let handing = tokio::spawn({
+            let registry = registry.clone();
+            let retired = predecessor.id().clone();
+            let successor = successor.clone();
+            async move { registry.hand_over(&retired, &successor).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !handing.is_finished(),
+            "handover must wait for the untracked predecessor teardown"
+        );
+        assert_eq!(
+            registry
+                .ownership()
+                .tab_group_ref(successor.convo_id())
+                .await,
+            None
+        );
+
+        release_predecessor.notify_one();
+        assert!(predecessor_removing.await??);
+        handing.await?;
+        assert_eq!(
+            registry
+                .ownership()
+                .tab_group_ref(successor.convo_id())
+                .await
+                .as_deref(),
+            Some("group-4")
+        );
+        assert_eq!(registry.ending_untracked.active.load(Ordering::Acquire), 0);
+
+        release_blocker.notify_one();
+        assert!(blocker_removing.await??);
+        assert_eq!(registry.ending_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_hand_over_during_the_predecessors_teardown_waits_for_it() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let (registry, _actions) = registry_recording_closes(&dir).await?;
@@ -2628,6 +3432,271 @@ mod tests {
         tokio::time::resume();
         assert_eq!(registry.sweep_idle().await?, 0);
         assert!(registry.lookup(&id).await.is_some());
+        Ok(())
+    }
+
+    async fn registry_with_caps(
+        dir: &tempfile::TempDir,
+        caps: SessionCaps,
+    ) -> anyhow::Result<Arc<Sessions>> {
+        let (audit_log, session_tabs) = repositories(dir).await?;
+        Ok(Sessions::new_with_analytics_and_caps(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            caps,
+        ))
+    }
+
+    #[tokio::test]
+    async fn session_caps_reject_over_cap_mints() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(1, 0, 0, 0, 0, 0)).await?;
+        let agent = ClientIdentity::Ephemeral {
+            slug: "a1".to_string(),
+            label: "A1".to_string(),
+        };
+        let client = ClientInfo {
+            name: "Codex".to_string(),
+            version: "1".to_string(),
+            title: None,
+        };
+        let first = registry.mint(agent.clone(), client.clone()).await?;
+        assert_eq!(registry.live_count().await, 1);
+        let refused = registry.mint(agent, client).await;
+        assert!(refused.is_err());
+        assert_eq!(registry.rejected_mints_total(), 1);
+        assert_eq!(registry.live_count().await, 1);
+        assert_eq!(registry.reserved_key_count().await, 1);
+        assert!(registry.remove(first.id(), "closed", None).await?);
+        assert_eq!(registry.live_count().await, 0);
+        assert_eq!(registry.ending_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_reserved_key_cap_is_enforced_at_mint() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(4, 4, 4, 1, 0, 0)).await?;
+        let agent = ClientIdentity::Ephemeral {
+            slug: "a1".to_string(),
+            label: "A1".to_string(),
+        };
+        let client = ClientInfo {
+            name: "Codex".to_string(),
+            version: "1".to_string(),
+            title: None,
+        };
+        let first = registry.mint(agent.clone(), client.clone()).await?;
+        let refused = registry.mint(agent, client).await;
+        assert!(refused.is_err());
+        assert_eq!(registry.rejected_mints_total(), 1);
+        assert_eq!(registry.reserved_key_count().await, 1);
+        registry.cancel_by_session(first.id()).await?;
+        assert_eq!(registry.live_count().await, 0);
+        assert_eq!(registry.cancellation_transition_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_tombstones_are_capped_evicting_oldest() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 2, 0, 0, 0, 0)).await?;
+        for id in ["r1", "r2", "r3"] {
+            let session = test_session(id);
+            registry.retire(&session, RetirementCause::Closed).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(registry.retired_count().await, 2);
+        assert_eq!(registry.evicted_retired_total(), 1);
+        assert_eq!(registry.retirement_of(&SessionId::new("r1")).await, None);
+        assert_eq!(
+            registry.retirement_of(&SessionId::new("r3")).await,
+            Some(RetirementCause::Closed)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_capacity_evicts_closed_before_cancelled_tombstones() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 2, 0, 0, 0, 0)).await?;
+        let cancelled = test_session("cancelled-old");
+        registry
+            .retire(&cancelled, RetirementCause::Cancelled)
+            .await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let closed = test_session("closed-new");
+        registry.retire(&closed, RetirementCause::Closed).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let admitted = test_session("new-closed");
+        registry.retire(&admitted, RetirementCause::Closed).await;
+
+        assert_eq!(registry.retired_count().await, 2);
+        assert_eq!(registry.evicted_retired_total(), 1);
+        assert_eq!(
+            registry.retirement_of(cancelled.id()).await,
+            Some(RetirementCause::Cancelled),
+            "a deliberate stop must keep refusing instead of aging out before a Closed tombstone"
+        );
+        assert_eq!(registry.retirement_of(closed.id()).await, None);
+        assert_eq!(
+            registry.retirement_of(admitted.id()).await,
+            Some(RetirementCause::Closed)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_capacity_stays_bounded_when_all_tombstones_are_cancelled() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 1, 0, 0, 0, 0)).await?;
+        let older = test_session("older-cancelled");
+        registry.retire(&older, RetirementCause::Cancelled).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let newer = test_session("newer-cancelled");
+        registry.retire(&newer, RetirementCause::Cancelled).await;
+
+        assert_eq!(registry.retired_count().await, 1);
+        assert_eq!(registry.evicted_retired_total(), 1);
+        assert_eq!(registry.retirement_of(older.id()).await, None);
+        assert_eq!(
+            registry.retirement_of(newer.id()).await,
+            Some(RetirementCause::Cancelled)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_cap_continues_past_a_candidate_claimed_during_selection() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 8, 1, 8, 0, 0)).await?;
+        let now = Instant::now();
+        let oldest = ConvoId::new("oldest-retained");
+        let next = ConvoId::new("next-retained");
+        {
+            let mut retained = registry.retained.write().await;
+            retained.insert(oldest.clone(), RetainedSession { ended_at: now });
+            retained.insert(
+                next.clone(),
+                RetainedSession {
+                    ended_at: now + Duration::from_millis(1),
+                },
+            );
+        }
+        {
+            let mut reserved = registry.reserved_keys.lock().await;
+            reserved.insert(oldest.clone());
+            reserved.insert(next.clone());
+        }
+        let reaping = Arc::clone(&registry.reaping_keys);
+        let claimed_key = oldest.clone();
+        let _ = registry.claim_test_hook.set(Arc::new(move |key: &ConvoId| {
+            if key == &claimed_key {
+                reaping
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(claimed_key.clone());
+            }
+        }));
+
+        registry.enforce_retained_cap().await;
+
+        assert_eq!(registry.retained_count().await, 1);
+        assert!(registry.retained.read().await.contains_key(&oldest));
+        assert!(!registry.retained.read().await.contains_key(&next));
+        assert_eq!(registry.evicted_retained_total(), 1);
+        assert_eq!(registry.reserved_key_count().await, 1);
+        assert!(registry.reserved_keys.lock().await.contains(&oldest));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_groups_are_capped_by_closing_the_oldest() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 8, 1, 0, 0, 0)).await?;
+        let first = test_session("retain-1");
+        let first_id = first.id().clone();
+        registry.insert_for_testing(first).await;
+        registry.remove(&first_id, "closed", None).await?;
+        assert_eq!(registry.retained_count().await, 1);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let second = test_session("retain-2");
+        let second_id = second.id().clone();
+        registry.insert_for_testing(second).await;
+        registry.remove(&second_id, "closed", None).await?;
+        assert_eq!(registry.retained_count().await, 1);
+        assert_eq!(registry.evicted_retained_total(), 1);
+        assert_eq!(registry.reserved_key_count().await, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_transition_guard_releases_and_caps() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 0, 0, 0, 0, 1)).await?;
+        let first = SessionId::new("transition-1");
+        let second = SessionId::new("transition-2");
+        let guard = registry.cancellation_transition(&first).unwrap();
+        assert_eq!(registry.cancellation_transition_count(), 1);
+        assert!(registry.cancellation_transition(&second).is_err());
+        assert_eq!(registry.capacity_refusals_total(), 1);
+        drop(guard);
+        assert_eq!(registry.cancellation_transition_count(), 0);
+        let guard = registry.cancellation_transition(&second).unwrap();
+        assert_eq!(registry.cancellation_transition_count(), 1);
+        drop(guard);
+        assert_eq!(registry.cancellation_transition_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ending_guards_clean_up_and_respect_the_cap() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 0, 0, 0, 1, 0)).await?;
+        let first = registry.begin_ending(ConvoId::new("convo-1"));
+        assert_eq!(registry.ending_count(), 1);
+        let second = registry.begin_ending(ConvoId::new("convo-2"));
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "the cap never evicts a running marker"
+        );
+        assert_eq!(registry.evicted_ending_total(), 0);
+        drop(second);
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "dropping an untracked teardown must not remove another marker"
+        );
+        drop(first);
+        assert_eq!(registry.ending_count(), 0);
+
+        let convo4 = ConvoId::new("convo-4");
+        let _tracked = registry.begin_ending(ConvoId::new("convo-3"));
+        let untracked = registry.begin_ending(convo4.clone());
+        let waited = tokio::time::timeout(
+            Duration::from_millis(20),
+            registry.wait_until_ended(&convo4),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "an untracked running teardown must not report an immediate end"
+        );
+        drop(untracked);
+        let ended =
+            tokio::time::timeout(Duration::from_secs(1), registry.wait_until_ended(&convo4))
+                .await?;
+        assert!(ended);
+        assert_eq!(registry.ending_count(), 1);
         Ok(())
     }
 }

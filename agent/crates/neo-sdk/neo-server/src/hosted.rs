@@ -23,7 +23,7 @@ pub use crate::browser::RunTarget;
 pub use crate::dispatch::WriteBarrier;
 pub use crate::runtime::HostArgs;
 pub(crate) use desktop_close::{ClosePermit, DesktopClose};
-pub use embedded_engine::{EmbeddedEngine, EmbeddedReply};
+pub use embedded_engine::{EmbeddedEngine, EmbeddedReply, TabCensusRow};
 pub use embedded_options::EmbeddedOptions;
 pub(crate) use host_method::HostBinding;
 pub use host_method::{HostError, HostHandler, HostMethod, HostOperation, HostReservation};

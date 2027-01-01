@@ -135,6 +135,25 @@ impl TabLife {
         self.emit(facts);
     }
 
+    /// Housekeeping reconciliation: drops close intents whose asked-close lapsed, crashes for tabs
+    /// the ledger does not know, and open claims older than [`CLAIM_TTL`].
+    pub(crate) fn reconcile(&self, now: Instant) -> TabLifeReconcile {
+        self.lock().reconcile(now)
+    }
+
+    /// Counts of the ledger's retained maps, for tests.
+    #[cfg(test)]
+    pub(crate) fn map_sizes(&self) -> (usize, usize, usize, usize, usize) {
+        let ledger = self.lock();
+        (
+            ledger.open.len() + ledger.unclaimed.len(),
+            ledger.closes.len(),
+            ledger.crashes.len(),
+            ledger.claimed.len(),
+            ledger.opens.len(),
+        )
+    }
+
     /// When the next pending close is due, for the tab watch's timer; `None` with none pending.
     #[must_use]
     pub(crate) fn next_settle(&self) -> Option<Instant> {
@@ -458,6 +477,46 @@ struct Step(u64);
 /// Names one intent within its ledger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct IntentId(u64);
+
+/// Claim expiry: an open intent's tab that no listing showed within this window no longer names
+/// a possible future tab (its id was reused or the browser never made it).
+const CLAIM_TTL: Duration = Duration::from_secs(300);
+
+/// What one [`TabLife::reconcile`] pass removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TabLifeReconcile {
+    pub(crate) lapsed_closes: usize,
+    pub(crate) orphan_crashes: usize,
+    pub(crate) expired_claims: usize,
+}
+
+impl TabLedger {
+    /// Drops lapsed asked-close intents, crashed targets of tabs the ledger does not track, and
+    /// claims older than [`CLAIM_TTL`]. Live tabs and outstanding intents stay.
+    fn reconcile(&mut self, now: Instant) -> TabLifeReconcile {
+        let mut report = TabLifeReconcile::default();
+        self.closes.retain(|_tab, intents| {
+            let before = intents.len();
+            intents.retain(|intent| intent.lapses.is_none_or(|lapses| lapses > now));
+            report.lapsed_closes += before.saturating_sub(intents.len());
+            !intents.is_empty()
+        });
+        let open = &self.open;
+        let unclaimed = &self.unclaimed;
+        let claimed = &self.claimed;
+        let before_crashes = self.crashes.len();
+        self.crashes.retain(|tab, _| {
+            open.contains_key(tab)
+                || unclaimed.contains_key(tab)
+                || claimed.iter().any(|claim| claim.tab == *tab)
+        });
+        report.orphan_crashes = before_crashes.saturating_sub(self.crashes.len());
+        let before_claims = self.claimed.len();
+        self.claimed.retain(|claim| claim.at + CLAIM_TTL > now);
+        report.expired_claims = before_claims.saturating_sub(self.claimed.len());
+        report
+    }
+}
 
 /// What a born tab's close went with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1021,6 +1080,7 @@ fn close_reason(crashed: Option<Step>, intents: &[Intent], gone: Gone) -> CloseR
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     use browseros_core::{TabId, TargetId};
     use neo_telemetry::label::{CloseReason, TabOrigin};
@@ -1029,7 +1089,7 @@ mod tests {
 
     use super::{
         Gap, Gone, Intent, IntentId, IntentReason, ListedTab, Listing, OpenFor, Step, TabFact,
-        TabLedger, TabTarget, close_reason,
+        TabLedger, TabLife, TabTarget, close_reason,
     };
     use crate::browser::TabRegistry;
     use crate::telemetry_rig::Scrape;
@@ -2199,5 +2259,25 @@ mod tests {
              reason and lifetime, one crash"
         );
         Ok(())
+    }
+    #[test]
+    fn reconciliation_drops_lapsed_intents_orphan_crashes_and_expired_claims() {
+        let life = Arc::new(TabLife::new(Telemetry::noop()));
+        let asked = life.intend_asked_close(TabId(1));
+        // Drop without withdraw: the lapsed intent stays until reconciliation.
+        drop(asked);
+        life.crashed(TabId(9), &TargetId("orphan".to_owned()));
+        let intent = life.expect_open(OpenFor::Agent);
+        intent.claim(TabId(10));
+        let now = Instant::now();
+        let early = life.reconcile(now);
+        assert_eq!(early.lapsed_closes, 0);
+        assert_eq!(early.orphan_crashes, 1);
+        assert_eq!(early.expired_claims, 0);
+        assert_eq!(life.map_sizes().1, 1, "the live asked-close intent stays");
+        let late = life.reconcile(now + Duration::from_secs(400));
+        assert_eq!(late.lapsed_closes, 1);
+        assert_eq!(late.expired_claims, 1);
+        assert_eq!(life.map_sizes(), (0, 0, 0, 0, 0));
     }
 }

@@ -535,21 +535,46 @@ fn every_metric_reports_its_facade_calls() -> Result<(), Box<dyn Error>> {
             ("neo_captcha_reasons_total", "counter"),
             ("neo_captcha_solves_total", "counter"),
             ("neo_captcha_spend_total", "counter"),
+            ("neo_cgroup_memory_current_bytes", "gauge"),
+            ("neo_cgroup_memory_max_bytes", "gauge"),
+            ("neo_confirm_queue_depth", "gauge"),
             ("neo_errors_total", "counter"),
+            ("neo_holder_feed_depth", "gauge"),
+            ("neo_js_pool_target", "gauge"),
+            ("neo_js_realm_heap_bytes", "gauge"),
+            ("neo_js_realms_active", "gauge"),
+            ("neo_js_realms_ready", "gauge"),
+            ("neo_js_runs_active", "gauge"),
+            ("neo_js_runs_queued", "gauge"),
+            ("neo_memory_limit_bytes", "gauge"),
+            ("neo_memory_limit_source", "gauge"),
+            ("neo_memory_pressure_state", "gauge"),
+            ("neo_memory_pressure_transitions_total", "counter"),
             ("neo_navigation_errors_total", "counter"),
             ("neo_navigations_total", "counter"),
             ("neo_operation_duration_seconds", "histogram"),
             ("neo_operations_total", "counter"),
+            ("neo_process_anon_bytes", "gauge"),
+            ("neo_process_fds", "gauge"),
+            ("neo_process_file_bytes", "gauge"),
+            ("neo_process_rss_bytes", "gauge"),
+            ("neo_process_threads", "gauge"),
+            ("neo_process_vm_hwm_bytes", "gauge"),
             ("neo_renderer_crashes_total", "counter"),
+            ("neo_request_ledger_entries", "gauge"),
             ("neo_run_active", "gauge"),
             ("neo_run_duration_seconds", "histogram"),
+            ("neo_run_queue_wait_seconds", "histogram"),
+            ("neo_runs_admitted_total", "counter"),
             ("neo_runs_total", "counter"),
             ("neo_tab_closed_total", "counter"),
             ("neo_tab_count", "gauge"),
             ("neo_tab_duration_seconds", "histogram"),
             ("neo_tab_opened_total", "counter"),
+            ("neo_tab_registry_entries", "gauge"),
+            ("neo_trace_sqlite_pool_connections", "gauge"),
         ],
-        "all 16 families, each with the type wire-contract.md gives it"
+        "all 41 families, each with the type wire-contract.md gives it"
     );
     for Expected {
         series,
@@ -1076,21 +1101,46 @@ fn the_scrape_serves_the_prometheus_names_opentelemetry_derives_from_the_otlp_on
             "neo_captcha_reasons_total",
             "neo_captcha_solves_total",
             "neo_captcha_spend_total",
+            "neo_cgroup_memory_current_bytes",
+            "neo_cgroup_memory_max_bytes",
+            "neo_confirm_queue_depth",
             "neo_errors_total",
+            "neo_holder_feed_depth",
+            "neo_js_pool_target",
+            "neo_js_realm_heap_bytes",
+            "neo_js_realms_active",
+            "neo_js_realms_ready",
+            "neo_js_runs_active",
+            "neo_js_runs_queued",
+            "neo_memory_limit_bytes",
+            "neo_memory_limit_source",
+            "neo_memory_pressure_state",
+            "neo_memory_pressure_transitions_total",
             "neo_navigation_errors_total",
             "neo_navigations_total",
             "neo_operation_duration_seconds",
             "neo_operations_total",
+            "neo_process_anon_bytes",
+            "neo_process_fds",
+            "neo_process_file_bytes",
+            "neo_process_rss_bytes",
+            "neo_process_threads",
+            "neo_process_vm_hwm_bytes",
             "neo_renderer_crashes_total",
+            "neo_request_ledger_entries",
             "neo_run_active",
             "neo_run_duration_seconds",
+            "neo_run_queue_wait_seconds",
+            "neo_runs_admitted_total",
             "neo_runs_total",
             "neo_tab_closed_total",
             "neo_tab_count",
             "neo_tab_duration_seconds",
             "neo_tab_opened_total",
+            "neo_tab_registry_entries",
+            "neo_trace_sqlite_pool_connections",
         ],
-        "the 16 family names, in `# HELP` and `# TYPE` alike"
+        "the 41 family names, in `# HELP` and `# TYPE` alike"
     );
     assert!(
         metrics.types.keys().eq(metrics.help.iter()),
@@ -1952,5 +2002,135 @@ async fn shutdown_returns_promptly_once_and_later_spans_stay_home() -> Result<()
         "a run after shutdown records nothing that leaves the process"
     );
     Exposition::parse(&telemetry.render_prometheus())?;
+    Ok(())
+}
+
+#[test]
+fn memory_gauges_report_the_cached_snapshot_and_admission_counters() -> Result<(), Box<dyn Error>> {
+    use neo_telemetry::{
+        AdmissionResult, MemoryLimitSource, MemorySnapshot, PressureState, TabRegistryKind,
+    };
+    let (telemetry, _probe) = live(SiteDetail::None);
+    // Before the source is set the gauges report nothing at all.
+    let before = scrape(&telemetry)?;
+    assert!(
+        before.named("neo_process_rss_bytes").is_empty(),
+        "no memory source installed yet"
+    );
+    telemetry.set_memory_source(Arc::new(|| MemorySnapshot {
+        rss_bytes: 123_456,
+        vm_hwm_bytes: 234_567,
+        anon_bytes: 100_000,
+        file_bytes: 23_456,
+        threads: 7,
+        fds: 11,
+        cgroup_current_bytes: Some(130_000),
+        cgroup_max_bytes: Some(1_000_000),
+        memory_limit_bytes: Some(1_000_000),
+        limit_source: MemoryLimitSource::CgroupV2,
+        js_realms_ready: 2,
+        js_realms_active: 1,
+        js_pool_target: 4,
+        js_ready_heap_bytes: 8_000_000,
+        js_active_heap_bytes: 64_000_000,
+        js_runs_active: 1,
+        js_runs_queued: 3,
+        pressure_state: PressureState::Pressure,
+        trace_sqlite_pool_connections: 4,
+        tab_registry_tabs: 5,
+        tab_registry_gones: 2,
+        tab_registry_slots: 6,
+        tab_registry_urls: 5,
+        holder_feed_depth: 9,
+        request_ledger_entries: 12,
+        confirm_queue_depth: 1,
+    }));
+    telemetry.run_queue_wait(Duration::from_millis(250));
+    telemetry.run_admitted(AdmissionResult::Admitted);
+    telemetry.run_admitted(AdmissionResult::Queued);
+    telemetry.run_admitted(AdmissionResult::RefusedBusy);
+    telemetry.run_admitted(AdmissionResult::RefusedOom);
+    telemetry.pressure_transition(PressureState::Normal, PressureState::Pressure);
+
+    let metrics = scrape(&telemetry)?;
+    let expected: [(&str, &[(&str, &str)], &str); 24] = [
+        ("neo_process_rss_bytes", &[], "123456"),
+        ("neo_process_vm_hwm_bytes", &[], "234567"),
+        ("neo_process_anon_bytes", &[], "100000"),
+        ("neo_process_file_bytes", &[], "23456"),
+        ("neo_process_threads", &[], "7"),
+        ("neo_process_fds", &[], "11"),
+        ("neo_cgroup_memory_current_bytes", &[], "130000"),
+        ("neo_cgroup_memory_max_bytes", &[], "1000000"),
+        ("neo_memory_limit_bytes", &[], "1000000"),
+        (
+            "neo_memory_limit_source",
+            &[("neo_memory_limit_source", "cgroup_v2")],
+            "1",
+        ),
+        ("neo_js_realms_ready", &[], "2"),
+        ("neo_js_realms_active", &[], "1"),
+        ("neo_js_pool_target", &[], "4"),
+        (
+            "neo_js_realm_heap_bytes",
+            &[("neo_js_realm_state", "ready")],
+            "8000000",
+        ),
+        (
+            "neo_js_realm_heap_bytes",
+            &[("neo_js_realm_state", "active")],
+            "64000000",
+        ),
+        ("neo_js_runs_active", &[], "1"),
+        ("neo_js_runs_queued", &[], "3"),
+        ("neo_memory_pressure_state", &[], "2"),
+        ("neo_trace_sqlite_pool_connections", &[], "4"),
+        (
+            "neo_tab_registry_entries",
+            &[("neo_tab_registry_kind", TabRegistryKind::Tabs.as_str())],
+            "5",
+        ),
+        (
+            "neo_tab_registry_entries",
+            &[("neo_tab_registry_kind", TabRegistryKind::Slots.as_str())],
+            "6",
+        ),
+        ("neo_holder_feed_depth", &[], "9"),
+        ("neo_request_ledger_entries", &[], "12"),
+        ("neo_confirm_queue_depth", &[], "1"),
+    ];
+    for (name, labels, value) in expected {
+        assert_eq!(metrics.value(name, labels), Some(value), "{name}{labels:?}");
+    }
+    for result in [
+        AdmissionResult::Admitted,
+        AdmissionResult::Queued,
+        AdmissionResult::RefusedBusy,
+        AdmissionResult::RefusedOom,
+    ] {
+        assert_eq!(
+            metrics.value(
+                "neo_runs_admitted_total",
+                &[("neo_runs_admitted_result", result.as_str())]
+            ),
+            Some("1"),
+            "admission result {result:?}"
+        );
+    }
+    assert_eq!(
+        metrics.value(
+            "neo_memory_pressure_transitions_total",
+            &[
+                ("neo_memory_pressure_from", "normal"),
+                ("neo_memory_pressure_to", "pressure")
+            ]
+        ),
+        Some("1")
+    );
+    assert_eq!(
+        metrics.named("neo_run_queue_wait_seconds_count").len(),
+        1,
+        "the queue wait observation produced a histogram count"
+    );
     Ok(())
 }

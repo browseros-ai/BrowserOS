@@ -190,11 +190,21 @@ export function createTakeoverBar(
     handlers.onHandBack(note.value.trim())
   })
 
-  // A light tick keeps the timer moving between the content script's polls.
-  const ticker =
-    typeof setInterval === 'function'
-      ? setInterval(renderTimer, 1000)
-      : undefined
+  // A light tick keeps the timer moving while a takeover is on screen. It is
+  // armed only for a visible takeover: most pages never have one, and an idle
+  // interval per page is pure background wake-up cost.
+  let ticker: ReturnType<typeof setInterval> | undefined
+
+  const startTicker = () => {
+    if (ticker !== undefined || typeof setInterval !== 'function') return
+    ticker = setInterval(renderTimer, 1000)
+  }
+
+  const stopTicker = () => {
+    if (ticker === undefined) return
+    clearInterval(ticker)
+    ticker = undefined
+  }
 
   return {
     update(context) {
@@ -210,10 +220,12 @@ export function createTakeoverBar(
         note.value = ''
         handback.disabled = false
       }
+      if (current) startTicker()
+      else stopTicker()
       render()
     },
     destroy() {
-      if (ticker !== undefined) clearInterval(ticker)
+      stopTicker()
       wrap.remove()
     },
   }

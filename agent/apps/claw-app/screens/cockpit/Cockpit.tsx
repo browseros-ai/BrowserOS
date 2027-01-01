@@ -19,6 +19,7 @@ import { hasUltrafast } from '@/modules/plan/plan.helpers'
 import { useCockpitData } from './cockpit.data'
 import { homeLede, partOfDay } from './cockpit.helpers'
 import { useCurrentHour, useHelpTakeover } from './cockpit.hooks'
+import { COCKPIT_CONNECTIONS_POLL_MS } from './cockpit.polling'
 import { getOnboardingState } from './cockpit-onboarding.helpers'
 
 const ONBOARDING_PROBE_LIMIT = 1
@@ -33,7 +34,9 @@ export function Cockpit() {
 
   // When no live session is connected, these probes decide which onboarding
   // shell to show. Their stable keys are shared with RecentActivity and MCP.
-  const connections = useConnections({ refetchInterval: 5000 })
+  const connections = useConnections({
+    refetchInterval: COCKPIT_CONNECTIONS_POLL_MS,
+  })
   const taskProbe = useSessions({
     variables: { limit: ONBOARDING_PROBE_LIMIT },
     // Scoped to the onboarding shells: poll every 4s while the
@@ -126,7 +129,7 @@ export function Cockpit() {
           takeOverPendingSessionId={takeover.pendingTakeOverSessionId}
           inControlSessionId={takeover.inControlSession?.sessionId}
         />
-        <RecentActivity />
+        <RecentActivity hasLiveSessions={hasLiveSessions} />
       </Page>
     )
 

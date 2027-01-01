@@ -35,10 +35,11 @@
 //! with no task; and the tabs a task gets back are the owner's to the idle-tab janitor
 //! (`TabOrigin::Found`), as every tab from before a restart is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -46,7 +47,7 @@ use browseros_core::{TabId, TargetId};
 use neo_trace::TaskId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{SetOnce, mpsc, oneshot};
+use tokio::sync::{Notify, SetOnce, oneshot};
 use tokio::{fs as async_fs, task, time};
 
 use super::LiveTab;
@@ -640,20 +641,18 @@ impl TabHolders {
         self: Arc<Self>,
         link: Arc<BrowserLink>,
         tabs: Arc<TabRegistry>,
-        mut notes: mpsc::UnboundedReceiver<Note>,
+        notes: HolderNotes,
     ) {
         link.linked().await;
         self.restore(&link, &tabs).await;
-        while let Some(note) = notes.recv().await {
+        while let Some(batch) = notes.next_batch().await {
             let mut changes = Vec::new();
             let mut flushes = Vec::new();
-            let mut next = Some(note);
-            while let Some(note) = next {
+            for note in batch {
                 match note {
                     Note::Change(change) => changes.push(change),
                     Note::Flush(done) => flushes.push(done),
                 }
-                next = notes.try_recv().ok();
             }
             self.record(&link, &tabs, changes).await;
             for done in flushes {
@@ -672,33 +671,292 @@ pub(crate) enum Note {
     Flush(oneshot::Sender<()>),
 }
 
-/// The task book's sink: each change goes down a channel to the writer task, so the registry's
-/// lock never waits on a disk.
+/// Cap on pending task-book changes held by [`HolderFeed`]. Bursts beyond it are compacted
+/// (per-tab state folds within each flush segment) before anything is refused, and only then is
+/// an incoming change refused and counted, so a stalled writer never grows memory without bound.
+pub(crate) const HOLDER_FEED_MAX_CHANGES: usize = 8192;
+
+/// Bounded, coalescing feed between the task book (changed under the registry's lock) and the
+/// holder writer. Sends never block: the book is a stream of state updates (`Held`, `Page`,
+/// `Gone`), so at the cap a segment is folded to the final state per tab without crossing a
+/// [`Note::Flush`] barrier. A change that still does not fit is dropped and counted rather than
+/// growing the queue.
 pub(crate) struct HolderFeed {
-    notes: mpsc::UnboundedSender<Note>,
+    state: Mutex<FeedState>,
+    wake: Notify,
+    depth: AtomicUsize,
+    stats: FeedAtomics,
+}
+
+#[derive(Default)]
+struct FeedAtomics {
+    high_water: AtomicUsize,
+    coalesced: AtomicU64,
+    dropped: AtomicU64,
+    compactions: AtomicU64,
+}
+
+struct FeedState {
+    notes: VecDeque<Note>,
+    changes: usize,
+    /// A compaction at the cap did not shrink the queue below the cap; refuse incoming changes
+    /// until the writer has drained the queue to half, so a storm cannot make every send O(n).
+    compacted_full: bool,
+}
+
+/// Read-only holder-feed counters for the memory sampler and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HolderFeedStats {
+    /// Total queued notes (changes plus pending flush barriers).
+    pub(crate) depth: usize,
+    /// Queued task-book changes (bounded by [`HOLDER_FEED_MAX_CHANGES`]).
+    pub(crate) pending_changes: usize,
+    /// Highest `depth` reached.
+    pub(crate) high_water: usize,
+    /// Changes removed by compaction.
+    pub(crate) coalesced: u64,
+    /// Incoming changes refused because the queue stayed at the cap after compaction.
+    pub(crate) dropped: u64,
+    /// Compaction passes run.
+    pub(crate) compactions: u64,
+}
+
+/// The writer's half of [`HolderFeed`].
+pub(crate) struct HolderNotes {
+    feed: Arc<HolderFeed>,
+}
+
+impl HolderNotes {
+    /// Waits for notes, then drains all currently queued notes as one batch.
+    async fn next_batch(&self) -> Option<Vec<Note>> {
+        loop {
+            {
+                let mut state = lock(&self.feed.state);
+                if !state.notes.is_empty() {
+                    let batch: Vec<Note> = state.notes.drain(..).collect();
+                    state.changes = 0;
+                    state.compacted_full = false;
+                    self.feed.depth.store(0, Ordering::Relaxed);
+                    return Some(batch);
+                }
+            }
+            self.feed.wake.notified().await;
+        }
+    }
 }
 
 impl HolderFeed {
-    /// The feed, and the receiver its writer ([`TabHolders::keep`]) reads.
-    pub(crate) fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<Note>) {
-        let (notes, receiver) = mpsc::unbounded_channel();
-        (Arc::new(Self { notes }), receiver)
+    /// The feed, and the writer-side receiver [`TabHolders::keep`] reads.
+    pub(crate) fn channel() -> (Arc<Self>, HolderNotes) {
+        let feed = Arc::new(Self {
+            state: Mutex::new(FeedState {
+                notes: VecDeque::new(),
+                changes: 0,
+                compacted_full: false,
+            }),
+            wake: Notify::new(),
+            depth: AtomicUsize::new(0),
+            stats: FeedAtomics::default(),
+        });
+        let notes = HolderNotes {
+            feed: Arc::clone(&feed),
+        };
+        (feed, notes)
     }
 
-    /// Waits until every change sent so far is written (or the writer is gone).
+    /// Waits until every change sent so far is written.
     pub(crate) async fn flush(&self) {
         let (done, written) = oneshot::channel();
-        if self.notes.send(Note::Flush(done)).is_ok() {
-            let _ = written.await;
+        self.enqueue(Note::Flush(done));
+        let _ = written.await;
+    }
+
+    /// Current queue counters, lock-free for the sampler and gauge callback.
+    pub(crate) fn stats(&self) -> HolderFeedStats {
+        let pending_changes = lock(&self.state).changes;
+        HolderFeedStats {
+            depth: self.depth.load(Ordering::Relaxed),
+            pending_changes,
+            high_water: self.stats.high_water.load(Ordering::Relaxed),
+            coalesced: self.stats.coalesced.load(Ordering::Relaxed),
+            dropped: self.stats.dropped.load(Ordering::Relaxed),
+            compactions: self.stats.compactions.load(Ordering::Relaxed),
         }
+    }
+
+    fn enqueue(&self, note: Note) {
+        {
+            let mut state = lock(&self.state);
+            if let Note::Change(_) = &note {
+                let FeedState {
+                    notes,
+                    changes,
+                    compacted_full,
+                } = &mut *state;
+                if *changes >= HOLDER_FEED_MAX_CHANGES && !*compacted_full {
+                    let removed = compact_notes(notes, changes);
+                    if removed > 0 {
+                        self.stats.coalesced.fetch_add(removed, Ordering::Relaxed);
+                    }
+                    self.stats.compactions.fetch_add(1, Ordering::Relaxed);
+                    if *changes >= HOLDER_FEED_MAX_CHANGES {
+                        *compacted_full = true;
+                    }
+                }
+                if *changes >= HOLDER_FEED_MAX_CHANGES {
+                    self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                *changes += 1;
+            }
+            state.notes.push_back(note);
+            let depth = state.notes.len();
+            self.depth.store(depth, Ordering::Relaxed);
+            let high = self.stats.high_water.load(Ordering::Relaxed);
+            if depth > high {
+                self.stats.high_water.store(depth, Ordering::Relaxed);
+            }
+            if state.changes < HOLDER_FEED_MAX_CHANGES / 2 {
+                state.compacted_full = false;
+            }
+        }
+        self.wake.notify_one();
     }
 }
 
 impl BookSink for HolderFeed {
     fn changed(&self, change: BookChange) {
-        // No writer (it ended with the process): nothing to save to.
-        let _ = self.notes.send(Note::Change(change));
+        // No writer (it ended with the process): the queue is dropped with the process.
+        self.enqueue(Note::Change(change));
     }
+}
+
+/// Compacts every flush-delimited segment of `notes` to the final state per tab, preserving
+/// order within the segment and every [`Note::Flush`] barrier. Returns the number of changes
+/// removed. Per-tab folds:
+///
+/// - A tab whose last change is `Gone` needs only that `Gone` (it removes any earlier hold).
+/// - Otherwise: a page observed before the tab's first `Held` stays before the final `Held`
+///   (it may have named a holder that existed before the segment), the final `Held` replaces
+///   all earlier holder changes, and a page observed after the final holder change stays after
+///   it. A page between holder changes for different tasks is dropped with that holder change
+///   because the later `Held` removes it in the writer's state.
+/// - With no `Held`, repeated `Page` notes fold to the last one.
+///
+/// Each kept item sits at the position of its last original occurrence, so operations on
+/// different tabs (for example a task's page moving from tab A to tab B) keep their order.
+fn compact_notes(notes: &mut VecDeque<Note>, changes: &mut usize) -> u64 {
+    let old_changes = *changes;
+    let mut output: VecDeque<Note> = VecDeque::with_capacity(notes.len());
+    let mut segment: Vec<BookChange> = Vec::new();
+    let mut flush = |segment: &mut Vec<BookChange>, output: &mut VecDeque<Note>| {
+        if segment.is_empty() {
+            return;
+        }
+        let folded = fold_segment(segment);
+        *changes = changes.saturating_sub(segment.len().saturating_sub(folded.len()));
+        output.extend(folded.into_iter().map(Note::Change));
+        segment.clear();
+    };
+    for note in notes.drain(..) {
+        match note {
+            Note::Change(change) => segment.push(change),
+            Note::Flush(done) => {
+                flush(&mut segment, &mut output);
+                output.push_back(Note::Flush(done));
+            }
+        }
+    }
+    flush(&mut segment, &mut output);
+    *notes = output;
+    old_changes.saturating_sub(*changes) as u64
+}
+
+struct FoldedTab {
+    last_seen: usize,
+    ended_gone: bool,
+    last_gone: Option<usize>,
+    /// Page seen before any Held in this segment (or before the first Held after a Gone).
+    leading_page: Option<usize>,
+    held: Option<(usize, BookChange)>,
+    held_task: Option<TaskId>,
+    page_after_held: Option<usize>,
+}
+
+fn fold_segment(segment: &[BookChange]) -> Vec<BookChange> {
+    let mut tabs: HashMap<TabId, FoldedTab> = HashMap::new();
+    for (position, change) in segment.iter().enumerate() {
+        let tab = match change {
+            BookChange::Held { tab, .. } | BookChange::Page { tab } | BookChange::Gone { tab } => {
+                *tab
+            }
+        };
+        let folded = tabs.entry(tab).or_insert_with(|| FoldedTab {
+            last_seen: position,
+            ended_gone: false,
+            last_gone: None,
+            leading_page: None,
+            held: None,
+            held_task: None,
+            page_after_held: None,
+        });
+        folded.last_seen = position;
+        match change {
+            BookChange::Held {
+                holder: Holder { task, .. },
+                ..
+            } => {
+                let same_task = folded.held_task.as_ref() == Some(task);
+                if !same_task {
+                    folded.page_after_held = None;
+                }
+                if folded.ended_gone {
+                    folded.leading_page = None;
+                }
+                folded.held = Some((position, change.clone()));
+                folded.held_task = Some(task.clone());
+                folded.ended_gone = false;
+                folded.last_gone = None;
+            }
+            BookChange::Page { .. } => {
+                if !folded.ended_gone {
+                    if folded.held.is_some() {
+                        folded.page_after_held = Some(position);
+                    } else {
+                        folded.leading_page = Some(position);
+                    }
+                }
+            }
+            BookChange::Gone { .. } => {
+                folded.ended_gone = true;
+                folded.last_gone = Some(position);
+                folded.leading_page = None;
+                folded.held = None;
+                folded.held_task = None;
+                folded.page_after_held = None;
+            }
+        }
+    }
+    let mut items: Vec<(usize, BookChange)> = Vec::new();
+    for (tab, folded) in tabs {
+        if folded.ended_gone {
+            if let Some(position) = folded.last_gone {
+                items.push((position, BookChange::Gone { tab }));
+            }
+            continue;
+        }
+        if let Some(position) = folded.leading_page {
+            items.push((position, BookChange::Page { tab }));
+        }
+        if let Some((position, held)) = folded.held {
+            items.push((position, held));
+        }
+        if let Some(position) = folded.page_after_held {
+            items.push((position, BookChange::Page { tab }));
+        }
+    }
+    items.sort_by_key(|(position, _)| *position);
+    items.into_iter().map(|(_, change)| change).collect()
 }
 
 /// Opens [`TabHolders::ready`] when dropped, so a restore that ends early, or panics, never
@@ -738,7 +996,7 @@ async fn target_of(link: &BrowserLink, tabs: &TabRegistry, tab: TabId) -> Option
     tabs.read_is_current(tab, seen).then_some(info.target_id)
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -761,9 +1019,13 @@ mod tests {
     use browseros_core::{TabId, TargetId};
     use neo_trace::TaskId;
     use serde_json::{Value, json};
+    use tokio::sync::oneshot;
     use tokio::time;
 
-    use super::{HolderFeed, LiveTab, RestoreState, TAB_HOLDERS_FILE, TabHolders};
+    use super::{
+        HOLDER_FEED_MAX_CHANGES, HolderFeed, LiveTab, Note, RestoreState, TAB_HOLDERS_FILE,
+        TabHolders, fold_segment,
+    };
     use crate::browser::{
         BookChange, BookSink, Holder, PageRef, SavedTask, TabRegistry, TaskOrigin, TaskPage,
     };
@@ -1348,6 +1610,127 @@ mod tests {
                 "the browser no longer has the saved tab: zero back is still a restore"
             );
             assert_eq!(book.owner(gone), None);
+            Ok(())
+        })
+    }
+
+    /// A storm of task-book changes is folded per flush-delimited segment: the flush barrier
+    /// stays in order, depth stays bounded, and nothing is dropped or reordered across it.
+    #[test]
+    fn holder_feed_compaction_preserves_flush_barriers_and_bounds_depth() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let (feed, notes) = HolderFeed::channel();
+            let host = task("host-task")?;
+            let tab_a = TabId(1);
+            let tab_b = TabId(2);
+            feed.changed(held(tab_a, &host, &host, TaskOrigin::Host));
+            feed.changed(BookChange::Page { tab: tab_a });
+            let (done, written) = oneshot::channel();
+            feed.enqueue(Note::Flush(done));
+            // Alternate pages for two tabs until the cap triggers one compaction and then stop:
+            // the queue never exceeds the cap around the flush barrier and the post-barrier
+            // segment is folded to one page per tab (plus the one change that triggered the fold).
+            for index in 0..(HOLDER_FEED_MAX_CHANGES * 2) {
+                let tab = if index % 2 == 0 { tab_a } else { tab_b };
+                feed.changed(BookChange::Page { tab });
+                if feed.stats().compactions > 0 {
+                    break;
+                }
+            }
+            let stats = feed.stats();
+            assert_eq!(stats.dropped, 0, "coalescing keeps every change");
+            assert!(stats.coalesced > 0, "the storm folded repeated state");
+            assert_eq!(stats.compactions, 1);
+            assert!(
+                stats.high_water <= HOLDER_FEED_MAX_CHANGES + 1,
+                "depth stays bounded around the flush barrier: {stats:?}"
+            );
+            assert!(stats.pending_changes < HOLDER_FEED_MAX_CHANGES);
+
+            let batch = notes.next_batch().await.ok_or("notes available")?;
+            let flushes: Vec<usize> = batch
+                .iter()
+                .enumerate()
+                .filter_map(|(index, note)| matches!(note, Note::Flush(_)).then_some(index))
+                .collect();
+            assert_eq!(flushes.len(), 1, "the single barrier survives compaction");
+            let flush_at = flushes[0];
+            assert!(flush_at > 0, "changes before the barrier stay before it");
+            assert!(
+                batch[..flush_at].len() <= 2,
+                "the pre-barrier segment folds to the final holder and page"
+            );
+            let after = &batch[flush_at + 1..];
+            assert!(!after.is_empty(), "changes after the barrier stay after it");
+            assert!(
+                after.len() <= 3,
+                "the post-barrier segment is one folded page per tab plus the triggering change"
+            );
+            assert!(
+                after
+                    .iter()
+                    .all(|note| matches!(note, Note::Change(BookChange::Page { .. }))),
+                "post-barrier segment holds only the folded page state"
+            );
+            let after_changes: Vec<BookChange> = after
+                .iter()
+                .map(|note| match note {
+                    Note::Change(change) => change.clone(),
+                    Note::Flush(_) => panic!("no barrier inside the post-barrier segment"),
+                })
+                .collect();
+            let folded_after = fold_segment(&after_changes);
+            assert_eq!(folded_after.len(), 2, "folding yields one page per tab");
+            assert!(
+                folded_after
+                    .iter()
+                    .any(|change| matches!(change, BookChange::Page { tab } if *tab == tab_a))
+            );
+            assert!(
+                folded_after
+                    .iter()
+                    .any(|change| matches!(change, BookChange::Page { tab } if *tab == tab_b))
+            );
+            let _ = written;
+            assert_eq!(feed.stats().depth, 0, "draining resets depth");
+            Ok(())
+        })
+    }
+
+    /// Changes that cannot fold (one per distinct tab) fill the cap; a further change is refused
+    /// and counted until the writer drains the queue below half.
+    #[test]
+    fn holder_feed_drops_changes_beyond_cap_until_drained() -> Result<(), TestError> {
+        on_neo_runtime(async {
+            let (feed, notes) = HolderFeed::channel();
+            for index in 0..HOLDER_FEED_MAX_CHANGES {
+                feed.changed(BookChange::Page {
+                    tab: TabId(i64::try_from(index).unwrap_or_default()),
+                });
+            }
+            let stats = feed.stats();
+            assert_eq!(stats.pending_changes, HOLDER_FEED_MAX_CHANGES);
+            assert_eq!(stats.coalesced, 0, "distinct tabs cannot fold");
+            feed.changed(BookChange::Page { tab: TabId(-1) });
+            let stats = feed.stats();
+            assert_eq!(stats.compactions, 1);
+            assert_eq!(
+                stats.dropped, 1,
+                "the beyond-cap change is dropped and counted"
+            );
+            assert_eq!(stats.pending_changes, HOLDER_FEED_MAX_CHANGES);
+            assert!(stats.depth <= HOLDER_FEED_MAX_CHANGES);
+
+            let batch = notes.next_batch().await.ok_or("notes available")?;
+            assert_eq!(batch.len(), HOLDER_FEED_MAX_CHANGES);
+            assert_eq!(feed.stats().depth, 0);
+            feed.changed(BookChange::Page { tab: TabId(-1) });
+            let stats = feed.stats();
+            assert_eq!(
+                stats.pending_changes, 1,
+                "changes are accepted again after a drain"
+            );
+            assert_eq!(stats.dropped, 1);
             Ok(())
         })
     }

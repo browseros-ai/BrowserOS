@@ -74,14 +74,22 @@ impl<'a> From<&'a AriaNode> for NodeAlone<'a> {
 /// the node's text after `: `, or, when the node has a url or a placeholder, a `:` and those lines
 /// with its text one level under the key. A role or a ref holding a line break keeps it raw inside
 /// the quoted key, so the result can be more lines than these.
+#[cfg(test)]
 pub(crate) fn node_text(node: &NodeAlone<'_>, out: &mut String) {
+    let mut key_buf = String::new();
+    node_text_in(node, out, &mut key_buf);
+}
+
+/// [`node_text`], reusing `key_buf` for the node's key instead of allocating one.
+pub(crate) fn node_text_in(node: &NodeAlone<'_>, out: &mut String, key_buf: &mut String) {
     if node.role == "text" {
         // `visitText(node.text || '')`: a text node prints its text, whatever else it holds.
         text_line(node.text.unwrap_or_default(), out);
         return;
     }
     out.push_str("- ");
-    YamlEscape::Key.write(&key(node), out);
+    write_key(node, key_buf);
+    YamlEscape::Key.write(key_buf, out);
     if node.url.is_none() && node.placeholder.is_none() {
         // A leaf, or a leaf with just its text.
         if let Some(text) = node.text {
@@ -112,16 +120,22 @@ pub(crate) fn text_line(text: &str, out: &mut String) {
     YamlEscape::Value.write(text, out);
 }
 
+/// How many UTF-16 units [`text_line`] appends for `text`, without writing it.
+pub(crate) fn text_line_units(text: &str) -> usize {
+    8 + YamlEscape::Value.written_units(text)
+}
+
 /// `createKey`: the role, the name, then each mark in upstream's order.
-fn key(node: &NodeAlone<'_>) -> String {
-    let mut key = node.role.to_owned();
+fn write_key(node: &NodeAlone<'_>, key: &mut String) {
+    key.clear();
+    key.push_str(node.role);
     // `node.name && node.name.length <= 900`: an empty name prints nothing.
     if let Some(name) = node
         .name
         .filter(|name| !name.is_empty() && js::units(name) <= MAX_NAME_UNITS)
     {
         key.push(' ');
-        js::json_quote(name, &mut key);
+        js::json_quote(name, key);
     }
     match node.checked {
         Some(Tristate::Mixed) => key.push_str(" [checked=mixed]"),
@@ -177,12 +191,15 @@ fn key(node: &NodeAlone<'_>) -> String {
         height,
     }) = node.r#box
     {
-        let numbers = [x, y, width, height].map(js::number_text);
         key.push_str(" [box=");
-        key.push_str(&numbers.join(","));
+        for (index, coordinate) in [x, y, width, height].into_iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(&js::number_text(coordinate));
+        }
         key.push(']');
     }
-    key
 }
 
 /// `if (node.level)`: JavaScript's truth of the double `JSON.parse` makes of `number`, false for

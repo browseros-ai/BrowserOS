@@ -1,10 +1,11 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::error::Error;
 
 use super::{
+    cache::ReconcileCache,
     emitter::Emitter,
     io::{apply_plan, read_state, read_state_at_paths},
     paths::resolve_agent_surface,
@@ -22,6 +23,7 @@ use super::{
 #[derive(Debug, Clone)]
 pub struct McpManager {
     workspace_dir: PathBuf,
+    reconcile_cache: Arc<ReconcileCache>,
 }
 
 impl McpManager {
@@ -30,13 +32,14 @@ impl McpManager {
         &self,
         input: super::types::ReconcileInput,
     ) -> Result<super::types::ReconcileSummary, Error> {
-        super::reconciliation::reconcile(&self.workspace_dir, input)
+        super::reconciliation::reconcile(&self.workspace_dir, input, &self.reconcile_cache)
     }
 
     /// Binds manager operations to one manifest workspace directory.
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
         Self {
             workspace_dir: workspace_dir.into(),
+            reconcile_cache: Arc::new(ReconcileCache::default()),
         }
     }
 

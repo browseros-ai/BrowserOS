@@ -13,6 +13,18 @@ pub enum CdpError {
     ConnectionEpochChanged { expected: u64, actual: u64 },
     #[error("CDP not connected")]
     NotConnected,
+    /// A frame/message exceeded the configured limit. `method` is the command or event method
+    /// when known; empty when the transport rejected the frame before routing it.
+    #[error("CDP message too large for {method}: {bytes} bytes exceeds the {limit} byte limit")]
+    TooLarge {
+        method: String,
+        bytes: usize,
+        limit: usize,
+    },
+    /// The pending reply map is at its configured cap and this request was refused before
+    /// taking a slot, so no reply slot or oneshot leaked.
+    #[error("too many pending CDP requests")]
+    TooManyPending,
     #[error("no session with given id")]
     SessionGone,
     #[error("CDP discovery failed: {0}")]

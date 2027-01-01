@@ -13,6 +13,13 @@
 #               titles, collapses and closes.
 # grouping = "auto"
 
+# Which tabs a run script may see and drive.
+#   "browser"   Every tab is visible, with desktop ownership advisories telling
+#               the agent whose it is.
+#   "task"      Opt-in task fencing: a bound task's scripts only see its own tabs;
+#               foreign tabs fail with page_not_in_task.
+# scope = "browser"
+
 # How long to keep finished sessions' tabs before automatic cleanup, in positive
 # whole minutes. Starts when the session ends, including after idle expiry; it
 # does not count from when a tab opens.
@@ -33,6 +40,13 @@
 # than 0.0.84.
 # working_overlay = true
 
+# [browser]
+# Whether Chromium keeps each page's accessibility tree live for the whole
+# session. "auto" (default) and "always" match the previous behaviour; "never"
+# leaves the Accessibility domain off and snapshots still build the tree on
+# demand. Restart Neo after changing this.
+# accessibility = "auto"
+
 # [run]
 # Default and maximum wall-clock budget for one run, in positive whole seconds.
 # Includes JavaScript execution, browser calls and waits. A caller's timeout (ms)
@@ -41,3 +55,12 @@
 # Restart Neo after changing this. The MCP client/proxy timeout must allow extra
 # time for request admission and output publication (for example, 90s for 60s).
 # wall_timeout_seconds = 60
+
+# Maximum concurrently executing runs across every agent connection. Further
+# runs wait in the queue below instead of piling onto the browser. Positive
+# whole number. Restart Neo after changing this.
+# max_concurrent = 8
+
+# How long a queued run may wait for a concurrency slot before failing with a
+# typed queue_timeout and retry hint, in positive whole seconds.
+# queue_timeout_seconds = 15

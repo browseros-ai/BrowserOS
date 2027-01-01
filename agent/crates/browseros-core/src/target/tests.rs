@@ -2736,6 +2736,39 @@ async fn unbound_creation_origin_uses_creation_epoch_after_an_earlier_reconnect(
     Ok(())
 }
 
+/// A root tab projection validates the scope once after its listing read: the listing's
+/// own `list_pages` pass is the post-dispatch check, not a second pass before it.
+#[tokio::test]
+async fn root_create_tab_projection_validates_once_after_listing() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let counts = |native: &Native| {
+        (
+            native.calls("Browser.getProfiles").len(),
+            native.calls("Browser.getWindows").len(),
+            native.calls("Browser.getTabs").len(),
+        )
+    };
+    let before = counts(&native);
+    let created = scoped
+        .cdp("Browser.createTab", json!({"url":"about:blank"}), None)
+        .await?;
+    assert_eq!(created["tab"]["targetId"], "target-5");
+    let after = counts(&native);
+    assert_eq!(
+        after.0 - before.0,
+        2,
+        "scope before dispatch and after listing"
+    );
+    assert_eq!(
+        after.1 - before.1,
+        2,
+        "scope before dispatch and after listing"
+    );
+    assert_eq!(after.2 - before.2, 1, "projection listing");
+    Ok(())
+}
+
 #[tokio::test]
 async fn bound_facade_close_uses_exclusive_native_target_selector() -> TestResult {
     let native = Native::new();
@@ -3830,6 +3863,165 @@ async fn a_tab_opened_on_blank_needs_no_navigation() -> TestResult {
         .await?;
     assert!(opened.load.is_none());
     assert!(native.calls("Page.navigate").is_empty());
+    Ok(())
+}
+
+/// The registry prunes the created entry during the load wait's admission refresh, and a
+/// later listing re-adds the same tab under a new PageId. Open must return the live handle
+/// for the tab, not the dead PageId it returned before (#4030); the load error itself is
+/// preserved and a replacement target is still never adopted.
+#[tokio::test]
+async fn open_returns_the_live_page_id_when_registry_prunes_and_readds_during_load() -> TestResult {
+    let native = Native::new();
+    let scoped = view(
+        native.clone(),
+        Some(WindowSelection::Working {
+            window_id: WindowId(11),
+        }),
+    )
+    .await;
+    let _ = page_id(&scoped, 1).await?;
+    let pages = Arc::clone(&scoped.session.pages);
+    let opening = tokio::spawn({
+        let view = scoped.clone();
+        async move {
+            view.open_page("https://pruned.test/", NewPageOptions::default())
+                .await
+        }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        native.navigation_sent.notified(),
+    )
+    .await?;
+
+    // Hold the load wait's next admission tab read so the registry changes below happen
+    // between that refresh's entry lookup and its reply publication.
+    let release_tab_read = Arc::new(tokio::sync::Notify::new());
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(|err| panic!("fixture poisoned: {err}")) =
+        Some(("Browser.getTabInfo".into(), release_tab_read.clone()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        native.dispatch_started.notified(),
+    )
+    .await?;
+
+    let tab_id = TabId(5);
+    let old = pages
+        .get_info_by_tab(tab_id.clone())
+        .await
+        .ok_or("created tab was not registered")?;
+    let saved = {
+        let mut fixture = native.lock();
+        let index = fixture
+            .tabs
+            .iter()
+            .position(|tab| tab["tabId"] == json!(5))
+            .ok_or("created tab not in fixture")?;
+        fixture.tabs.remove(index)
+    };
+    let _ = pages.list().await?;
+    assert!(
+        pages.get_info(old.page_id.clone()).await.is_none(),
+        "the listing pruned the created entry"
+    );
+    native.lock().tabs.push(saved);
+    let _ = pages.list().await?;
+    let readded = pages
+        .get_info_by_tab(tab_id.clone())
+        .await
+        .ok_or("re-listed tab was not registered")?;
+    assert_ne!(readded.page_id, old.page_id);
+
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(|err| panic!("fixture poisoned: {err}")) = None;
+    release_tab_read.notify_one();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), opening).await??;
+    let opened = result?;
+    assert_eq!(
+        opened.page.page_id, readded.page_id,
+        "open returned a dead page id instead of the live tab handle"
+    );
+    assert!(
+        matches!(
+            opened.load,
+            Some(Err(CoreError::UnknownPage(_)))
+                | Some(Err(CoreError::Target(TargetError::PageTargetChanged(_))))
+        ),
+        "the load error must be preserved: {:?}",
+        opened.load
+    );
+    let live = scoped.page(opened.page.page_id.clone()).await?;
+    assert_eq!(live.tab_id, tab_id);
+    Ok(())
+}
+
+/// A bound `page_session` validates the page's live scope once and reuses that same pass
+/// (and its fresh tab read) for the admission bracket around native attachment.
+#[tokio::test]
+async fn bound_page_session_reuses_the_admission_pass_for_attachment() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let page = page_id(&scoped, 1).await?;
+    let counts = |native: &Native| {
+        (
+            native.calls("Browser.getProfiles").len(),
+            native.calls("Browser.getWindows").len(),
+            native.calls("Browser.getTabInfo").len(),
+        )
+    };
+    let before = counts(&native);
+    let session = scoped.page_session(page.clone()).await?;
+    assert_eq!(session.target_id.as_str(), "target-1");
+    let after = counts(&native);
+    assert_eq!(after.0 - before.0, 1, "profile scope read");
+    assert_eq!(after.1 - before.1, 1, "window scope read");
+    assert_eq!(after.2 - before.2, 2, "before/after attachment tab reads");
+    // An already attached session needs no native attachment, so one post-scope tab read
+    // admits the cached session instead of bracketing a second refresh around it.
+    let before = counts(&native);
+    let again = scoped.page_session(page).await?;
+    assert_eq!(again.session_id, session.session_id);
+    let after = counts(&native);
+    assert_eq!(after.0 - before.0, 1);
+    assert_eq!(after.1 - before.1, 1);
+    assert_eq!(after.2 - before.2, 1);
+    Ok(())
+}
+
+/// A creating view refreshes its page with one `Browser.getTabInfo`: the creation receipt
+/// check reuses the refresh's own reply instead of re-reading the same tab.
+#[tokio::test]
+async fn creating_view_fresh_reuses_the_tab_read_for_the_creation_receipt() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let page = page_id(&scoped, 1).await?;
+    let info = scoped.page(page.clone()).await?;
+    let creating = scoped.with_expected_created_page(&info)?;
+    let before_tabs = native.calls("Browser.getTabInfo").len();
+    let before_profiles = native.calls("Browser.getProfiles").len();
+    let before_windows = native.calls("Browser.getWindows").len();
+    let fresh = creating
+        .refresh_page(page)
+        .await?
+        .ok_or("fresh page missing")?;
+    assert!(fresh.same_incarnation(&info));
+    assert_eq!(
+        native.calls("Browser.getTabInfo").len() - before_tabs,
+        1,
+        "creation receipt check issued a duplicate Browser.getTabInfo"
+    );
+    assert_eq!(
+        native.calls("Browser.getProfiles").len() - before_profiles,
+        1
+    );
+    assert_eq!(native.calls("Browser.getWindows").len() - before_windows, 1);
     Ok(())
 }
 

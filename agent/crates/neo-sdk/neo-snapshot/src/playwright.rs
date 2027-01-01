@@ -31,6 +31,8 @@ mod tests;
 mod tree_text;
 mod yaml_escape;
 
-pub(crate) use node_text::{NodeAlone, node_text, text_line};
+#[cfg(test)]
+pub(crate) use node_text::node_text;
+pub(crate) use node_text::{NodeAlone, node_text_in, text_line, text_line_units};
 pub use ported_from::{PORTED_FROM, PortedFile};
-pub(crate) use tree_text::{IframeText, TreeLine, tree_lines, tree_text, yaml_lines};
+pub(crate) use tree_text::{IframeText, TreeLine, tree_text, yaml_lines_with_inert};

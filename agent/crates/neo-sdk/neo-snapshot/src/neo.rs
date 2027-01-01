@@ -53,5 +53,5 @@ pub use neo_text::TEXT_LIMIT_TOKENS;
 pub(crate) use neo_text::{NeoText, neo_text, neo_text_as};
 pub(crate) use on_top::{is_on_top_line, on_top_delta, on_top_head};
 pub use rule::KEPT_ROLES;
-pub(crate) use rule::{SECTION, section_label, shown_text};
+pub(crate) use rule::{is_kept_role, is_section_role, section_label, shown_text};
 pub(crate) use unmarked_head::{is_unmarked_line, unmarked_head};

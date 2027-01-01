@@ -95,6 +95,10 @@ impl Records {
 /// selection (falling back to the default profile) or its stop.
 pub struct TargetBindings {
     records: Mutex<Records>,
+    /// Serializes mutating writers across persistence. The records lock is only held while
+    /// computing and publishing a snapshot, never across disk I/O, so concurrent sessions'
+    /// reads and binding lookups do not queue behind another session's write (#4027).
+    writes: Mutex<()>,
     store: JsonStore,
 }
 
@@ -113,6 +117,7 @@ impl TargetBindings {
         };
         Ok(Arc::new(Self {
             records: Mutex::new(records),
+            writes: Mutex::new(()),
             store,
         }))
     }
@@ -121,7 +126,8 @@ impl TargetBindings {
     /// The check and reservation share the persistence lock, so concurrent mints cannot
     /// take the same short id and a restart cannot recycle an old task's handle.
     pub(crate) async fn reserve_handle(&self, handle: &SessionId) -> AppResult<bool> {
-        let mut records = self.records.lock().await;
+        let _write = self.writes.lock().await;
+        let records = self.records.lock().await;
         if records.reserved_handles.contains(handle)
             || records.tasks.contains_key(handle)
             || records.aliases.contains_key(handle)
@@ -134,8 +140,9 @@ impl TargetBindings {
         }
         let mut next = records.clone();
         next.reserved_handles.insert(handle.clone());
+        drop(records);
         self.store.write_json(FILE, &next).await?;
-        *records = next;
+        *self.records.lock().await = next;
         Ok(true)
     }
 
@@ -206,7 +213,8 @@ impl TargetBindings {
     }
 
     pub async fn set(&self, session: &SessionId, intent: TargetIntent) -> AppResult<TargetBinding> {
-        let mut records = self.records.lock().await;
+        let _write = self.writes.lock().await;
+        let records = self.records.lock().await;
         let mut next = records.clone();
         let record = next.ensure_record(session);
         record.require_live()?;
@@ -217,23 +225,26 @@ impl TargetBindings {
         record.revision = binding.revision;
         record.binding = Some(binding.clone());
         record.updated_at_ms = crate::clock::now_epoch_ms();
+        drop(records);
         // Serialize writers through rename and publish memory only after persistence.
         // A failed write must not acknowledge a selection or invalidate the last good one.
         self.store.write_json(FILE, &next).await?;
-        *records = next;
+        *self.records.lock().await = next;
         Ok(binding)
     }
 
     pub async fn clear(&self, session: &SessionId) -> AppResult<()> {
-        let mut records = self.records.lock().await;
+        let _write = self.writes.lock().await;
+        let records = self.records.lock().await;
         let mut next = records.clone();
         let record = next.ensure_record(session);
         record.require_live()?;
         record.revision = record.next_revision()?;
         record.binding = None;
         record.updated_at_ms = crate::clock::now_epoch_ms();
+        drop(records);
         self.store.write_json(FILE, &next).await?;
-        *records = next;
+        *self.records.lock().await = next;
         Ok(())
     }
 
@@ -244,7 +255,8 @@ impl TargetBindings {
         from: &SessionId,
         to: &SessionId,
     ) -> AppResult<Option<TargetBinding>> {
-        let mut records = self.records.lock().await;
+        let _write = self.writes.lock().await;
+        let records = self.records.lock().await;
         if let Some(record) = records.record(from) {
             record.require_live()?;
         }
@@ -263,22 +275,25 @@ impl TargetBindings {
         record.current_session = to.clone();
         record.updated_at_ms = crate::clock::now_epoch_ms();
         let binding = record.binding.clone();
+        drop(records);
         self.store.write_json(FILE, &next).await?;
-        *records = next;
+        *self.records.lock().await = next;
         Ok(binding)
     }
 
     /// Stop releases the native selection but keeps a durable marker for every alias.
     /// No profile unloading, window closure or ownership mutation occurs in this module.
     pub async fn forget(&self, session: &SessionId) -> AppResult<()> {
-        let mut records = self.records.lock().await;
+        let _write = self.writes.lock().await;
+        let records = self.records.lock().await;
         let mut next = records.clone();
         let record = next.ensure_record(session);
         record.binding = None;
         record.stopped = true;
         record.updated_at_ms = crate::clock::now_epoch_ms();
+        drop(records);
         self.store.write_json(FILE, &next).await?;
-        *records = next;
+        *self.records.lock().await = next;
         Ok(())
     }
 
@@ -289,7 +304,8 @@ impl TargetBindings {
     }
 
     pub(crate) async fn remember_group(&self, session: &SessionId, group: &str) -> AppResult<()> {
-        let mut records = self.records.lock().await;
+        let _write = self.writes.lock().await;
+        let records = self.records.lock().await;
         let canonical = records.canonical(session).clone();
         if records.groups.get(group) == Some(&canonical) {
             return Ok(());
@@ -299,8 +315,9 @@ impl TargetBindings {
         // correlation pointed at the stopped task so reconnecting cannot revive it.
         next.ensure_record(session);
         next.groups.insert(group.to_string(), canonical);
+        drop(records);
         self.store.write_json(FILE, &next).await?;
-        *records = next;
+        *self.records.lock().await = next;
         Ok(())
     }
 
@@ -477,6 +494,52 @@ mod tests {
         let other_binding = bindings.set(&other, intent("other")).await?;
         assert_eq!(bindings.inherit(&from, &other).await?, Some(other_binding));
         assert_eq!(bindings.get(&from).await, Some(changed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_writers_for_different_sessions_do_not_lose_bindings() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = JsonStore::new(dir.path().to_path_buf());
+        let bindings = TargetBindings::load(store.clone()).await?;
+        let sessions = [
+            SessionId::new("concurrent-a"),
+            SessionId::new("concurrent-b"),
+            SessionId::new("concurrent-c"),
+            SessionId::new("concurrent-d"),
+        ];
+        let writes = sessions.iter().map(|session| {
+            let bindings = Arc::clone(&bindings);
+            let session = session.clone();
+            let profile = if session.as_str().ends_with('a') || session.as_str().ends_with('c') {
+                "eng"
+            } else {
+                "ops"
+            };
+            async move { bindings.set(&session, intent(profile)).await }
+        });
+        let results = futures_util::future::join_all(writes).await;
+        for result in results {
+            result?;
+        }
+        let restarted = TargetBindings::load(store).await?;
+        for session in &sessions {
+            let expected = if session.as_str().ends_with('a') || session.as_str().ends_with('c') {
+                "eng"
+            } else {
+                "ops"
+            };
+            assert_eq!(
+                restarted.get(session).await.map(|binding| binding
+                    .intent
+                    .browser_profile_id
+                    .as_str()
+                    .to_owned()),
+                Some(expected.to_owned()),
+                "session {session:?}"
+            );
+        }
         Ok(())
     }
 

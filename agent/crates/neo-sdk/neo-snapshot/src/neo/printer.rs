@@ -1,16 +1,17 @@
 use std::mem;
+use std::rc::Rc;
 
-use crate::aria_node::AriaNode;
+use crate::aria_node::{AriaChild, AriaNode};
 use crate::cap::{Printed, Section};
 use crate::js;
-use crate::playwright::{NodeAlone, node_text, text_line};
+use crate::playwright::{NodeAlone, node_text_in, text_line, text_line_units};
 use crate::snapshot::PartialFrame;
 
 use super::hidden::Hidden;
 use super::node_line::{Keep, node_line};
 use super::on_top::OnTop;
 use super::own_text::{name_as_content, own_text};
-use super::rule::{Child, FIELD, Rule, actionable, kept_ref, named, section_label, shown_text};
+use super::rule::{Child, Rule, actionable, is_field, kept_ref, named, section_label, shown_text};
 use super::walk::Walked;
 
 /// A nameless control's own text, or a link's url as its label, is clipped to this many UTF-16
@@ -29,7 +30,20 @@ const LONG_SELECT: usize = 12;
 /// of its content. A block's line is written when it opens and edited when it closes (its colon,
 /// its leaf form, or its removal when nothing printed inside it), so a line's index can be taken
 /// back and pushed again by another line.
-pub(super) struct Printer<'a, 't> {
+/// What one printer keeps of the format beside its lines.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Mode {
+    /// Links' `/url` lines are printed.
+    pub(super) urls: bool,
+    /// Only the lines' joined length is kept, not their text (for the text-form length rule).
+    pub(super) measure: bool,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the printer's walk flags are independent one-bit states; enums would not make them clearer"
+)]
+pub(super) struct Printer<'a> {
     lines: Vec<Line>,
     /// The walk's pending steps; the next one is last.
     steps: Vec<Step<'a>>,
@@ -39,21 +53,41 @@ pub(super) struct Printer<'a, 't> {
     urls: bool,
     /// The frames not read whose iframe line has not been printed.
     partials: Partials<'a>,
-    inert: Inert<'a, 't>,
-    on_top: &'t OnTop<'a>,
+    inert: Inert<'a>,
+    on_top: Rc<OnTop<'a>>,
+    /// Reused buffers for one element line's text and key.
+    scratch: String,
+    key_buf: String,
+    /// Measuring the text form's joined length only: element and comment lines keep their units
+    /// and not their text, so the page's text can be measured without printing it.
+    measure: bool,
+    /// Whether a text line was ever pushed, so a printer without one has no separator-only lines
+    /// to drop when it is done.
+    has_text: bool,
+    /// Measuring: the current text line's joined pieces while it is still the last line, reused
+    /// for every text line instead of keeping its string on the line.
+    measure_text: String,
+    /// Measuring: whether `measure_text` belongs to the last line.
+    measure_text_active: bool,
+    /// Measuring: how many kept blocks' content is being walked, where a kept block's sole text
+    /// line is needed again for its leaf form.
+    in_kept: usize,
+    /// Measuring: the next element line opens a block that may be dropped again, so the text line
+    /// before it keeps its body in case it is restored and joined by a later piece.
+    preserve_text: bool,
     /// The serial the next line gets.
     next_serial: usize,
 }
 
 /// What a printer does with a subtree the page marked inert.
-pub(super) enum Inert<'a, 't> {
+pub(super) enum Inert<'a> {
     /// Prints it like any other: under `{ inert: true }`, and on an omission's own printer.
     Listed,
     /// Prints it on printers of its own, which count it for the `# not listed:` line.
-    Omitted(Omissions<'a, 't>),
+    Omitted(Omissions<'a>),
 }
 
-impl Inert<'_, '_> {
+impl Inert<'_> {
     fn listed(&self) -> bool {
         matches!(self, Self::Listed)
     }
@@ -61,12 +95,12 @@ impl Inert<'_, '_> {
 
 /// The inert subtrees a printer left out, rendered as the walk met them.
 #[derive(Default)]
-pub(super) struct Omissions<'a, 't> {
+pub(super) struct Omissions<'a> {
     /// How many inert roots were left out.
     skipped: usize,
     /// One printer per run of omissions: back-to-back omissions with nothing printed between
     /// them join, as their text did in the page.
-    segments: Vec<Printer<'a, 't>>,
+    segments: Vec<Printer<'a>>,
     /// Where the last omission was met, to tell whether the next one is back to back.
     boundary: Option<Boundary>,
 }
@@ -85,10 +119,15 @@ struct Boundary {
 struct Line {
     level: usize,
     /// A text line's raw joined pieces, quoted only when the walk is done; any other line as
-    /// printed, which for a block's first line may hold a line break inside a quoted key.
+    /// printed, which for a block's first line may hold a line break inside a quoted key. Empty
+    /// for an element or comment line of a measuring printer, whose text is only its units.
     body: String,
+    /// An element or comment line's UTF-16 units in a measuring printer.
+    body_units: usize,
     kind: LineKind,
     has_ref: bool,
+    /// A text line that holds only separators, judged when it is finalized in measuring mode.
+    separators: bool,
     section: Option<Section>,
     kept_end: Option<usize>,
     /// Which line this is: no two lines of one printer share one, as no two JavaScript objects
@@ -161,21 +200,29 @@ impl<'a> Partials<'a> {
     }
 }
 
-impl<'a, 't> Printer<'a, 't> {
+impl<'a> Printer<'a> {
     pub(super) fn new(
-        urls: bool,
+        mode: Mode,
         partials: Partials<'a>,
-        inert: Inert<'a, 't>,
-        on_top: &'t OnTop<'a>,
+        inert: Inert<'a>,
+        on_top: Rc<OnTop<'a>>,
     ) -> Self {
         Self {
             lines: Vec::new(),
             steps: Vec::new(),
             text_boundary: 0,
-            urls,
+            urls: mode.urls,
             partials,
             inert,
             on_top,
+            scratch: String::new(),
+            key_buf: String::new(),
+            measure: mode.measure,
+            has_text: false,
+            measure_text: String::new(),
+            measure_text_active: false,
+            in_kept: 0,
+            preserve_text: false,
             next_serial: 0,
         }
     }
@@ -210,7 +257,10 @@ impl<'a, 't> Printer<'a, 't> {
                     header,
                     level,
                     hidden,
-                } => self.close_kept(node, header, level, hidden),
+                } => {
+                    self.in_kept = self.in_kept.saturating_sub(1);
+                    self.close_kept(node, header, level, hidden);
+                }
                 Step::Section { node, header } => self.close_section(node, header),
             }
         }
@@ -239,15 +289,72 @@ impl<'a, 't> Printer<'a, 't> {
                 omissions
                     .segments
                     .into_iter()
-                    .flat_map(|segment| printed(segment.lines))
+                    .flat_map(|segment| printed(segment.lines, segment.has_text))
                     .collect(),
                 omissions.skipped,
             ),
         };
+        let has_text = self.has_text;
         Walked {
-            lines: printed(self.lines),
+            lines: printed(self.lines, has_text),
             omitted,
             skipped,
+        }
+    }
+
+    /// The UTF-16 units the lines would join to, without materialising them: what the length rule
+    /// needs of the text form? Only a page whose text is left out asks, and it never prints them.
+    pub(super) fn joined_units(&mut self) -> usize {
+        self.finalize_text(false);
+        let mut units = 0usize;
+        let mut kept = 0usize;
+        for line in &self.lines {
+            if separators_only(line) {
+                continue;
+            }
+            let units_of_line = match line.kind {
+                LineKind::Text if self.measure && line.body.is_empty() => {
+                    line.level.saturating_mul(2) + line.body_units
+                }
+                LineKind::Text => line.level.saturating_mul(2) + text_line_units(&line.body),
+                LineKind::Element | LineKind::Comment if self.measure => {
+                    line.level.saturating_mul(2) + line.body_units
+                }
+                // Element and comment lines carry their indentation in their body.
+                LineKind::Element | LineKind::Comment => js::units(&line.body),
+            };
+            units += units_of_line;
+            kept += 1;
+        }
+        units + kept.saturating_sub(1)
+    }
+
+    /// Ends the current measuring text line: keeps its units (and, when `preserve` and a block
+    /// that may be dropped follows, its raw body in case it is restored), then clears the buffer.
+    fn finalize_text(&mut self, preserve: bool) {
+        if !self.measure || !self.measure_text_active {
+            return;
+        }
+        self.measure_text_active = false;
+        let separators = is_separator_text(&self.measure_text);
+        let units = if separators {
+            0
+        } else {
+            text_line_units(&self.measure_text)
+        };
+        let body = if preserve {
+            mem::take(&mut self.measure_text)
+        } else {
+            self.measure_text.clear();
+            String::new()
+        };
+        if let Some(line) = self.lines.last_mut() {
+            line.separators = separators;
+            if preserve {
+                line.body = body;
+            } else {
+                line.body_units = units;
+            }
         }
     }
 
@@ -281,7 +388,7 @@ impl<'a, 't> Printer<'a, 't> {
                 self.content(node, level, text, hidden.beside(node));
             }
             Rule::Content(node) => {
-                if let Some(named) = name_as_content(node, self.on_top) {
+                if let Some(named) = name_as_content(node, &self.on_top) {
                     self.piece(named, level, text);
                 }
                 self.content(node, level, text, hidden.beside(node));
@@ -292,6 +399,11 @@ impl<'a, 't> Printer<'a, 't> {
     /// Leaves out an inert subtree: it is printed on the printer of its run of omissions, with
     /// the text form and the mark it inherits here, and its frames not read go with it.
     fn omit(&mut self, node: &'a AriaNode, level: usize, text: bool, hidden: Hidden) {
+        let mode = Mode {
+            urls: self.urls,
+            measure: self.measure,
+        };
+        let on_top = Rc::clone(&self.on_top);
         let Inert::Omitted(omissions) = &mut self.inert else {
             return;
         };
@@ -305,18 +417,19 @@ impl<'a, 't> Printer<'a, 't> {
         // page; so does a change of level.
         if omissions.boundary != Some(boundary) {
             omissions.segments.push(Printer::new(
-                self.urls,
+                mode,
                 Partials::default(),
                 Inert::Listed,
-                self.on_top,
+                Rc::clone(&on_top),
             ));
         }
-        if let Some(segment) = omissions.segments.last_mut() {
+        if !self.measure
+            && let Some(segment) = omissions.segments.last_mut()
+        {
             segment.walk([Child::Node(node)].into_iter(), level, text, hidden);
         }
         omissions.boundary = Some(boundary);
         // An omitted iframe owns its frames' `# partial:` lines, so none may reappear later.
-        let on_top = self.on_top;
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
             if let Some(iframe) = named(node.r#ref.as_deref()) {
@@ -333,14 +446,29 @@ impl<'a, 't> Printer<'a, 't> {
     /// the next steps. Children go on in reverse so they come off in document order, ahead of the
     /// siblings already waiting.
     fn content(&mut self, node: &'a AriaNode, level: usize, text: bool, hidden: Hidden) {
-        let on_top = self.on_top;
-        for child in on_top.children(node).rev() {
-            self.steps.push(Step::Node {
-                child,
-                level,
-                text,
-                hidden,
-            });
+        if self.on_top.is_empty() {
+            for child in node.children.iter().rev() {
+                let child = match child {
+                    AriaChild::Text(raw) => Child::Text(raw),
+                    AriaChild::Node(node) => Child::Node(node),
+                };
+                self.steps.push(Step::Node {
+                    child,
+                    level,
+                    text,
+                    hidden,
+                });
+            }
+        } else {
+            let on_top = &self.on_top;
+            for child in on_top.children(node).rev() {
+                self.steps.push(Step::Node {
+                    child,
+                    level,
+                    text,
+                    hidden,
+                });
+            }
         }
         if let Some(raw) = shown_text(node) {
             self.steps.push(Step::Piece { raw, level, text });
@@ -354,6 +482,41 @@ impl<'a, 't> Printer<'a, 't> {
             return;
         }
         let joins = self.lines.len() > self.text_boundary;
+        if self.measure && self.in_kept == 0 {
+            // Outside a kept block the line's raw text is only needed while the line can still
+            // grow (or be restored after a dropped block); joined pieces go into one reused
+            // buffer and the line keeps just their measured length.
+            if joins
+                && let Some(last) = self.lines.last()
+                && last.kind == LineKind::Text
+                && last.level == level
+            {
+                if self.measure_text_active {
+                    self.measure_text.push(' ');
+                    self.measure_text.push_str(raw);
+                    return;
+                }
+                if !last.body.is_empty() {
+                    // A finalized line kept its body because a block opened after it; the block
+                    // was dropped, so the line is joined again: take its body as the buffer.
+                    if let Some(last) = self.lines.last_mut() {
+                        self.measure_text = mem::take(&mut last.body);
+                        last.body_units = 0;
+                        last.separators = false;
+                    }
+                    self.measure_text_active = true;
+                    self.measure_text.push(' ');
+                    self.measure_text.push_str(raw);
+                    return;
+                }
+            }
+            self.finalize_text(false);
+            self.measure_text.clear();
+            self.measure_text.push_str(raw);
+            self.measure_text_active = true;
+            self.push_parts(level, String::new(), 0, LineKind::Text, false);
+            return;
+        }
         if let Some(last) = self.lines.last_mut()
             && joins
             && last.kind == LineKind::Text
@@ -362,6 +525,9 @@ impl<'a, 't> Printer<'a, 't> {
             last.body.push(' ');
             last.body.push_str(raw);
             return;
+        }
+        if self.measure {
+            self.finalize_text(false);
         }
         self.push(level, raw.to_owned(), LineKind::Text, false);
     }
@@ -375,6 +541,9 @@ impl<'a, 't> Printer<'a, 't> {
             text: None,
             hidden,
         };
+        if self.measure {
+            self.preserve_text = true;
+        }
         let header = self.header(node_line(node, keep), level);
         self.steps.push(Step::Kept {
             node,
@@ -382,6 +551,7 @@ impl<'a, 't> Printer<'a, 't> {
             level,
             hidden,
         });
+        self.in_kept += 1;
         // Its text is what tells the agent what its buttons do, so it prints whatever the form.
         self.content(node, level + 1, true, hidden.under(node));
     }
@@ -420,6 +590,9 @@ impl<'a, 't> Printer<'a, 't> {
             text: None,
             hidden,
         };
+        if self.measure {
+            self.preserve_text = true;
+        }
         let header = self.header(node_line(node, keep), level);
         if node.role == "iframe"
             && let Some(iframe) = node.r#ref.as_deref()
@@ -439,6 +612,9 @@ impl<'a, 't> Printer<'a, 't> {
         if !self.close(header, node.role == "iframe") {
             return;
         }
+        if self.measure {
+            return;
+        }
         let end = self.lines.len();
         if let Some(line) = self.lines.get_mut(header)
             && line.body.ends_with(':')
@@ -456,7 +632,7 @@ impl<'a, 't> Printer<'a, 't> {
         let own = if named(node.name.as_deref()).is_some() {
             String::new()
         } else {
-            own_text(node, self.inert.listed(), self.on_top)
+            own_text(node, self.inert.listed(), &self.on_top)
         };
         let keep = Keep {
             r#ref: actionable(node),
@@ -476,15 +652,15 @@ impl<'a, 't> Printer<'a, 't> {
         {
             // A text that differs from the name: how a text box shows its value.
             Some(own.to_owned())
-        } else if FIELD.contains(&node.role.as_str()) && node.text.is_none() {
+        } else if is_field(&node.role) && node.text.is_none() {
             // A dropdown's or an editor's value can be its children instead of a `text`. It is
             // kept on the field's line before the children's walk leaves out repeated text.
-            let own = own_text(node, self.inert.listed(), self.on_top);
+            let own = own_text(node, self.inert.listed(), &self.on_top);
             (!own.is_empty() && Some(own.as_str()) != name).then_some(own)
         } else if named(name).is_none() {
             // A link with no words of its own still says where it goes, unless its `/url` line
             // does.
-            let mut label = own_text(node, self.inert.listed(), self.on_top);
+            let mut label = own_text(node, self.inert.listed(), &self.on_top);
             if label.is_empty() && node.role == "link" && !self.urls {
                 label = node.url.clone().unwrap_or_default();
             }
@@ -506,7 +682,7 @@ impl<'a, 't> Printer<'a, 't> {
         };
         let line = node_line(node, keep);
         let choices = if node.role == "combobox" || node.role == "listbox" {
-            native_options(node, hidden.under(node), self.on_top)
+            native_options(node, hidden.under(node), &self.on_top)
         } else {
             Vec::new()
         };
@@ -552,11 +728,36 @@ impl<'a, 't> Printer<'a, 't> {
 
     /// Upstream's lines for one childless node, at `level`.
     fn element(&mut self, line: NodeAlone<'_>, level: usize) {
-        let mut rendered = String::new();
-        node_text(&line, &mut rendered);
-        for (index, body) in rendered.split('\n').enumerate() {
-            let has_ref = index == 0 && line.r#ref.is_some();
-            self.push(level, body.to_owned(), LineKind::Element, has_ref);
+        self.scratch.clear();
+        self.scratch.reserve(level * 2 + 96);
+        node_text_in(&line, &mut self.scratch, &mut self.key_buf);
+        if self.scratch.contains('\n') {
+            if self.measure {
+                let pieces: Vec<(usize, bool)> = self
+                    .scratch
+                    .split('\n')
+                    .enumerate()
+                    .map(|(index, body)| (js::units(body), index == 0 && line.r#ref.is_some()))
+                    .collect();
+                for (units, has_ref) in pieces {
+                    self.push_units(level, units, LineKind::Element, has_ref);
+                }
+            } else {
+                let pieces: Vec<String> = self.scratch.split('\n').map(str::to_owned).collect();
+                self.scratch.clear();
+                for (index, body) in pieces.into_iter().enumerate() {
+                    let has_ref = index == 0 && line.r#ref.is_some();
+                    self.push(level, body, LineKind::Element, has_ref);
+                }
+            }
+        } else if self.measure {
+            let units = js::units(&self.scratch);
+            let has_ref = line.r#ref.is_some();
+            self.push_units(level, units, LineKind::Element, has_ref);
+        } else {
+            let body = mem::take(&mut self.scratch);
+            let has_ref = line.r#ref.is_some();
+            self.push(level, body, LineKind::Element, has_ref);
         }
     }
 
@@ -570,25 +771,76 @@ impl<'a, 't> Printer<'a, 't> {
             placeholder: None,
             ..line
         };
-        let mut body = String::new();
-        node_text(&key, &mut body);
-        self.push(level, body, LineKind::Element, key.r#ref.is_some());
+        self.scratch.clear();
+        self.scratch.reserve(level * 2 + 96);
+        node_text_in(&key, &mut self.scratch, &mut self.key_buf);
+        if self.measure {
+            let units = js::units(&self.scratch);
+            self.push_units(level, units, LineKind::Element, key.r#ref.is_some());
+        } else {
+            let body = mem::take(&mut self.scratch);
+            self.push(level, body, LineKind::Element, key.r#ref.is_some());
+        }
         self.lines.len() - 1
     }
 
     fn comment(&mut self, body: String, level: usize) {
-        self.push(level, body, LineKind::Comment, false);
+        if self.measure {
+            let units = js::units(&body);
+            self.push_units(level, units, LineKind::Comment, false);
+        } else {
+            self.push(level, body, LineKind::Comment, false);
+        }
     }
 
-    fn push(&mut self, level: usize, body: String, kind: LineKind, has_ref: bool) {
+    fn push(&mut self, level: usize, mut body: String, kind: LineKind, has_ref: bool) {
+        let body_units = if self.measure && !matches!(kind, LineKind::Text) {
+            js::units(&body)
+        } else {
+            0
+        };
+        let body = if self.measure && !matches!(kind, LineKind::Text) {
+            String::new()
+        } else {
+            // An element or comment line's body is final once pushed: indentation is added here so
+            // printing it later moves the string instead of building a copy.
+            if !self.measure && !matches!(kind, LineKind::Text) {
+                indent_body(&mut body, level);
+            }
+            body
+        };
+        self.push_parts(level, body, body_units, kind, has_ref);
+    }
+
+    fn push_units(&mut self, level: usize, units: usize, kind: LineKind, has_ref: bool) {
+        self.push_parts(level, String::new(), units, kind, has_ref);
+    }
+
+    fn push_parts(
+        &mut self,
+        level: usize,
+        body: String,
+        body_units: usize,
+        kind: LineKind,
+        has_ref: bool,
+    ) {
+        if kind != LineKind::Text {
+            let preserve = mem::take(&mut self.preserve_text);
+            self.finalize_text(preserve);
+        }
+        if kind == LineKind::Text {
+            self.has_text = true;
+        }
         self.lines.push(Line {
             level,
             body,
+            body_units,
             kind,
             has_ref,
             section: None,
             kept_end: None,
             serial: self.next_serial,
+            separators: false,
         });
         self.next_serial += 1;
     }
@@ -599,13 +851,18 @@ impl<'a, 't> Printer<'a, 't> {
     /// `keep_empty` or a comment hangs under it; otherwise it goes, so the text before and after
     /// it can join as if it was never there. Says whether it stayed.
     fn close(&mut self, header: usize, keep_empty: bool) -> bool {
+        self.finalize_text(false);
         let inside = self.lines.get(header + 1..).unwrap_or_default();
         if inside
             .iter()
             .any(|line| line.kind != LineKind::Comment && !separators_only(line))
         {
             if let Some(line) = self.lines.get_mut(header) {
-                line.body.push(':');
+                if self.measure {
+                    line.body_units += 1;
+                } else {
+                    line.body.push(':');
+                }
             }
             return true;
         }
@@ -622,7 +879,20 @@ impl<'a, 't> Printer<'a, 't> {
 /// reason to drop it while its line can still grow. Block ends are indices into these lines, so
 /// each moves back by the lines dropped before it. Then each line is indented, and a text line
 /// printed as upstream prints a text node.
-fn printed(lines: Vec<Line>) -> Vec<Printed> {
+fn printed(lines: Vec<Line>, has_text: bool) -> Vec<Printed> {
+    if !has_text {
+        // No text line exists, so no line can be dropped as separators only and every end index
+        // stays where it was; element and comment bodies already carry their indentation.
+        return lines
+            .into_iter()
+            .map(|line| Printed {
+                text: line.body,
+                has_ref: line.has_ref,
+                section: line.section,
+                kept_end: line.kept_end,
+            })
+            .collect();
+    }
     let mut moved = Vec::with_capacity(lines.len() + 1);
     let mut kept: Vec<Line> = Vec::with_capacity(lines.len());
     for line in lines {
@@ -645,11 +915,17 @@ fn printed(lines: Vec<Line>) -> Vec<Printed> {
     kept.into_iter()
         .zip(ends)
         .map(|(line, (section_end, kept_end))| {
-            let mut text = "  ".repeat(line.level);
-            match line.kind {
-                LineKind::Text => text_line(&line.body, &mut text),
-                LineKind::Element | LineKind::Comment => text.push_str(&line.body),
-            }
+            let text = match line.kind {
+                LineKind::Text => {
+                    let mut text = String::with_capacity(line.level * 2 + line.body.len() + 12);
+                    for _ in 0..line.level {
+                        text.push_str("  ");
+                    }
+                    text_line(&line.body, &mut text);
+                    text
+                }
+                LineKind::Element | LineKind::Comment => line.body,
+            };
             Printed {
                 text,
                 has_ref: line.has_ref,
@@ -663,6 +939,17 @@ fn printed(lines: Vec<Line>) -> Vec<Printed> {
         .collect()
 }
 
+/// Prepends `level` indents of two spaces to a line body in place.
+fn indent_body(body: &mut String, level: usize) {
+    const SPACES: &str = "                                                                ";
+    let mut remaining = level.saturating_mul(2);
+    while remaining > 0 {
+        let count = remaining.min(SPACES.len());
+        body.insert_str(0, SPACES.get(..count).unwrap_or(SPACES));
+        remaining -= count;
+    }
+}
+
 /// `separatorsOnly`: a text line whose joined text holds only these says nothing. Hacker News
 /// printed `- text: "|"` between its links, 12% of its front page. Currency signs, `%`, `@`, `#`,
 /// `*`, `+`, `=`, `?`, `!` and `&` are not here: beside a field they mean something.
@@ -671,38 +958,43 @@ fn printed(lines: Vec<Line>) -> Vec<Printed> {
 /// class is one UTF-16 unit, so testing characters is testing the units JavaScript tests.
 fn separators_only(line: &Line) -> bool {
     line.kind == LineKind::Text
-        && line.body.chars().all(|character| {
-            js::is_space(character)
-                || matches!(
-                    character,
-                    '|' | '\u{b7}'
-                        | '\u{2022}'
-                        | '\u{2027}'
-                        | '\u{2219}'
-                        | '/'
-                        | '\\'
-                        | '-'
-                        | '\u{2013}'
-                        | '\u{2014}'
-                        | '\u{2010}'
-                        | '\u{203a}'
-                        | '\u{bb}'
-                        | '\u{ab}'
-                        | '\u{2039}'
-                        | '>'
-                        | '<'
-                        | ':'
-                        | ';'
-                        | ','
-                        | '.'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                )
-        })
+        && (line.separators || (!line.body.is_empty() && is_separator_text(&line.body)))
+}
+
+/// Whether a text line's joined text holds only separator characters.
+fn is_separator_text(text: &str) -> bool {
+    text.chars().all(|character| {
+        js::is_space(character)
+            || matches!(
+                character,
+                '|' | '\u{b7}'
+                    | '\u{2022}'
+                    | '\u{2027}'
+                    | '\u{2219}'
+                    | '/'
+                    | '\\'
+                    | '-'
+                    | '\u{2013}'
+                    | '\u{2014}'
+                    | '\u{2010}'
+                    | '\u{203a}'
+                    | '\u{bb}'
+                    | '\u{ab}'
+                    | '\u{2039}'
+                    | '>'
+                    | '<'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '.'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+            )
+    })
 }
 
 /// One option of a native select, and what its line inherits of an `aria-hidden` node above it.
