@@ -438,6 +438,10 @@ impl Drop for BoundedSender {
 enum Subscriber {
     Legacy(mpsc::UnboundedSender<CdpEvent>),
     Bounded(BoundedSender),
+    /// Test-only stand-in for a receiver that closes after the `retain` prune and before
+    /// `send` acquires its queue lock.
+    #[cfg(test)]
+    ClosedDuringSend,
 }
 
 impl Subscriber {
@@ -445,6 +449,8 @@ impl Subscriber {
         match self {
             Self::Legacy(sender) => sender.is_closed(),
             Self::Bounded(sender) => sender.queue.is_gone(),
+            #[cfg(test)]
+            Self::ClosedDuringSend => false,
         }
     }
 
@@ -453,6 +459,8 @@ impl Subscriber {
         match self {
             Self::Legacy(sender) => sender.send(event).map_err(|error| (error.0, None)),
             Self::Bounded(sender) => sender.queue.push(event, bytes),
+            #[cfg(test)]
+            Self::ClosedDuringSend => Err((event, None)),
         }
     }
 }
@@ -642,6 +650,7 @@ impl TargetedEvents {
         let last = senders.len() - 1;
         let mut event = Some(event);
         let mut taken = false;
+        let mut lagged_refusal = false;
         for (index, sender) in senders.iter().enumerate() {
             let outgoing = if index == last {
                 event.take().expect("last subscriber still holds the event")
@@ -655,6 +664,7 @@ impl TargetedEvents {
                 Ok(()) => taken = true,
                 Err((returned, reason)) => {
                     if let Some(reason) = reason {
+                        lagged_refusal = true;
                         let drops = dropped_by_method.entry(method.clone()).or_default();
                         match reason {
                             DropReason::EventsCap => drops.events_cap += 1,
@@ -671,11 +681,19 @@ impl TargetedEvents {
         if senders.is_empty() {
             subscribers.remove(&method);
         }
-        // A method with a live subscriber does not fall back to the broadcast: the event was
-        // counted as delivered to its targeted route, even when every subscriber refused it
-        // as lagged. That keeps a subscriber's drop count aligned with `delivered`, so the
-        // target watcher's progress fence cannot pass early or stall after re-subscribing.
+        // A closed receiver is gone, not lagged: when no live subscriber took the event, hand
+        // it back to the broadcast instead of silently discarding it. A lagged refusal stays
+        // dropped and counted as delivered so the subscriber's drop count remains aligned with
+        // `delivered`, keeping the target watcher's progress fence from passing early or
+        // stalling after resubscribing.
         if !taken {
+            if !lagged_refusal {
+                debug_assert!(
+                    event.is_some(),
+                    "the last subscriber returns a refused event to the router"
+                );
+                return event;
+            }
             drop(event);
         }
         *delivered.entry(method).or_default() += 1;
@@ -693,7 +711,7 @@ impl TargetedEvents {
 mod tests {
     use serde_json::json;
 
-    use super::{TargetedEvents, TargetedRecvError, TargetedTryRecvError, event_bytes};
+    use super::{Subscriber, TargetedEvents, TargetedRecvError, TargetedTryRecvError, event_bytes};
     use crate::CdpEvent;
 
     const CALLED: &str = "Runtime.bindingCalled";
@@ -735,6 +753,27 @@ mod tests {
         assert!(first.try_recv().is_ok() && first.try_recv().is_ok());
         assert!(second.try_recv().is_ok() && second.try_recv().is_err());
         assert_eq!(routes.delivered("Page.screencastFrame"), 0);
+    }
+
+    #[test]
+    fn a_receiver_closed_during_delivery_returns_the_event_to_the_broadcast() {
+        let routes = TargetedEvents::default();
+        {
+            let mut state = routes.routes();
+            state
+                .subscribers
+                .insert(CALLED.to_owned(), vec![Subscriber::ClosedDuringSend]);
+        }
+        let returned = routes.deliver(called());
+        assert!(
+            returned.is_some(),
+            "a closed receiver must hand the event back to the broadcast"
+        );
+        assert_eq!(
+            routes.delivered(CALLED),
+            0,
+            "an event the broadcast carries instead is not counted as delivered"
+        );
     }
 
     #[test]
