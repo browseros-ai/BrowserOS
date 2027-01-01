@@ -91,7 +91,8 @@ impl Default for MemoryThresholds {
 /// Startup configuration for the memory governor, the realm pool and the memory sampler.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MemoryConfig {
-    /// `NEO_MEMORY_LIMIT_BYTES`; `None` lets cgroup discovery decide.
+    /// `NEO_MEMORY_LIMIT_BYTES`; `None` lets cgroup discovery decide. When both are present,
+    /// the effective limit is the smaller of this value and the discovered cgroup ceiling.
     pub(crate) limit_bytes: Option<u64>,
     /// `NEO_MEMORY_POLICY`, default `observe`.
     pub(crate) policy: MemoryPolicy,

@@ -170,13 +170,13 @@ struct PressureMachine {
 }
 
 impl MemoryGovernor {
-    /// Builds the governor, discovering a cgroup limit when none is configured.
+    /// Builds the governor, using the smaller of the configured limit and any discovered cgroup
+    /// ceiling.
     #[must_use]
     pub(crate) fn new(config: MemoryConfig) -> Arc<Self> {
-        let (limit_bytes, limit_source) = match config.limit_bytes {
-            Some(bytes) => (Some(bytes), MemoryLimitSource::Config),
-            None => discover_cgroup_limit(),
-        };
+        let (discovered, discovered_source) = discover_cgroup_limit();
+        let (limit_bytes, limit_source) =
+            effective_limit(config.limit_bytes, discovered, discovered_source);
         let mut effective_policy = config.policy;
         if effective_policy == MemoryPolicy::Enforce && limit_bytes.is_none() {
             tracing::warn!(
@@ -578,6 +578,23 @@ fn percent(value: u64, limit: u64) -> u8 {
     u8::try_from(scaled.min(127)).unwrap_or(127)
 }
 
+/// The effective limit is the smaller of an explicitly configured limit and the cgroup ceiling
+/// the process runs under; either alone applies when the other is absent.
+fn effective_limit(
+    configured: Option<u64>,
+    discovered: Option<u64>,
+    discovered_source: MemoryLimitSource,
+) -> (Option<u64>, MemoryLimitSource) {
+    match (configured, discovered) {
+        (Some(configured), Some(discovered)) if discovered < configured => {
+            (Some(discovered), discovered_source)
+        }
+        (Some(configured), _) => (Some(configured), MemoryLimitSource::Config),
+        (None, Some(discovered)) => (Some(discovered), discovered_source),
+        (None, None) => (None, MemoryLimitSource::None),
+    }
+}
+
 /// Discovers a finite cgroup memory limit: cgroup v2 `memory.max` first, then cgroup v1
 /// `memory.limit_in_bytes` (ignoring the huge "unlimited" convention). Falls back to the root
 /// cgroup mount when `/proc/self/cgroup` names no usable path or the file is unreadable.
@@ -751,10 +768,35 @@ mod tests {
     use neo_telemetry::PressureState;
 
     use super::{
-        AdmissionDenial, MemoryGovernor, MemoryReading, parse_cgroup_paths, read_v1_limit,
-        read_v2_limit,
+        AdmissionDenial, MemoryGovernor, MemoryReading, effective_limit, parse_cgroup_paths,
+        read_v1_limit, read_v2_limit,
     };
     use crate::config::{MemoryConfig, MemoryPolicy};
+
+    #[test]
+    fn effective_limit_is_the_minimum_of_configured_and_cgroup() {
+        use neo_telemetry::MemoryLimitSource as Source;
+        assert_eq!(
+            effective_limit(Some(100), Some(80), Source::CgroupV2),
+            (Some(80), Source::CgroupV2)
+        );
+        assert_eq!(
+            effective_limit(Some(80), Some(100), Source::CgroupV2),
+            (Some(80), Source::Config)
+        );
+        assert_eq!(
+            effective_limit(Some(80), Some(80), Source::CgroupV2),
+            (Some(80), Source::Config)
+        );
+        assert_eq!(
+            effective_limit(None, Some(60), Source::CgroupV1),
+            (Some(60), Source::CgroupV1)
+        );
+        assert_eq!(
+            effective_limit(None, None, Source::None),
+            (None, Source::None)
+        );
+    }
 
     fn config(policy: MemoryPolicy) -> MemoryConfig {
         MemoryConfig {
