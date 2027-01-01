@@ -51,11 +51,25 @@ impl RunTool {
     ///   error, so the model reads why.
     #[must_use]
     pub(crate) fn result(reply: &RunReply) -> CallToolResult {
-        let mut result = match &reply.error {
-            None => CallToolResult::structured(json!({ "value": reply.value })),
-            Some(error) => CallToolResult::structured_error(json!({ "error": error })),
+        // Build the content and structured halves directly rather than through
+        // `CallToolResult::structured`, which serializes the envelope to a text block we
+        // immediately replace and serializes the value a second time.
+        let result = match &reply.error {
+            None => {
+                let mut structured = Map::new();
+                structured.insert("value".to_owned(), reply.value.clone());
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text(reply))]);
+                result.structured_content = Some(Value::Object(structured));
+                result
+            }
+            Some(error) => {
+                let mut structured = Map::new();
+                structured.insert("error".to_owned(), json!(error));
+                let mut result = CallToolResult::error(vec![ContentBlock::text(text(reply))]);
+                result.structured_content = Some(Value::Object(structured));
+                result
+            }
         };
-        result.content = vec![ContentBlock::text(text(reply))];
         let mut meta = MetaObject::new();
         meta.insert(RUN_META_KEY.to_owned(), run_meta(reply));
         result.with_meta(Some(meta))
@@ -87,38 +101,44 @@ fn run_meta(reply: &RunReply) -> Value {
 
 /// What the model reads.
 fn text(reply: &RunReply) -> String {
-    let mut lines = vec![match &reply.error {
+    let mut out = match &reply.error {
         None => reply.value.to_string(),
         Some(error) => error_line(error),
-    }];
+    };
     if !reply.logs.is_empty() || reply.logs_dropped > 0 {
-        lines.push("console:".to_owned());
-        lines.extend(reply.logs.iter().map(log_line));
+        out.push_str("\nconsole:");
+        for line in &reply.logs {
+            out.push('\n');
+            push_log_line(&mut out, line);
+        }
         if reply.logs_dropped > 0 {
-            lines.push(format!(
-                "[{} more console lines were dropped: a run keeps {} lines and {} KiB]",
+            use std::fmt::Write as _;
+            let _ = write!(
+                out,
+                "\n[{} more console lines were dropped: a run keeps {} lines and {} KiB]",
                 reply.logs_dropped,
                 Defaults::MAX_LOG_LINES,
                 Defaults::MAX_LOG_BYTES / 1024
-            ));
+            );
         }
     }
     for note in &reply.unknown {
-        lines.push(format!(
-            "[unknown outcome] {} was sent but not confirmed. Take a snapshot before repeating it.",
-            op_label(note)
-        ));
+        out.push_str("\n[unknown outcome] ");
+        push_op_label(&mut out, note);
+        out.push_str(" was sent but not confirmed. Take a snapshot before repeating it.");
     }
     for note in &reply.not_awaited {
-        lines.push(format!(
-            "[not awaited] {} was still running when the script returned; it was cancelled.",
-            op_label(note)
-        ));
+        out.push_str("\n[not awaited] ");
+        push_op_label(&mut out, note);
+        out.push_str(" was still running when the script returned; it was cancelled.");
     }
     // Last, each on its own line: the value above is JSON text, so page content cannot print a
     // line that reads as one.
-    lines.extend(reply.tips.iter().map(|tip| tip.line().to_owned()));
-    lines.join("\n")
+    for tip in &reply.tips {
+        out.push('\n');
+        out.push_str(tip.line());
+    }
+    out
 }
 
 /// `script / script_error: TypeError: x is not a function (run:2:5)`, plus the op and its
@@ -140,22 +160,37 @@ fn error_line(error: &ReplyError) -> String {
     }
 }
 
-fn log_line(line: &LogLine) -> String {
+fn push_log_line(out: &mut String, line: &LogLine) {
     match line.level {
-        LogLevel::Log => line.text.clone(),
-        LogLevel::Info => format!("[info] {}", line.text),
-        LogLevel::Warn => format!("[warn] {}", line.text),
-        LogLevel::Error => format!("[error] {}", line.text),
-        LogLevel::Debug => format!("[debug] {}", line.text),
+        LogLevel::Log => out.push_str(&line.text),
+        LogLevel::Info => {
+            out.push_str("[info] ");
+            out.push_str(&line.text);
+        }
+        LogLevel::Warn => {
+            out.push_str("[warn] ");
+            out.push_str(&line.text);
+        }
+        LogLevel::Error => {
+            out.push_str("[error] ");
+            out.push_str(&line.text);
+        }
+        LogLevel::Debug => {
+            out.push_str("[debug] ");
+            out.push_str(&line.text);
+        }
     }
 }
 
 /// `page.goto at run:3:7 (op 9)`.
-fn op_label(note: &OpNote) -> String {
-    match &note.site {
-        Some(site) => format!("{} at {site} (op {})", note.name, note.operation_id.seq),
-        None => format!("{} (op {})", note.name, note.operation_id.seq),
+fn push_op_label(out: &mut String, note: &OpNote) {
+    out.push_str(&note.name);
+    if let Some(site) = &note.site {
+        out.push_str(" at ");
+        out.push_str(site);
     }
+    use std::fmt::Write as _;
+    let _ = write!(out, " (op {})", note.operation_id.seq);
 }
 
 #[cfg(test)]
