@@ -119,19 +119,35 @@ struct EndingGuard {
     ending: Arc<StdMutex<HashMap<ConvoId, EndingEntry>>>,
     convo: ConvoId,
     notify: Arc<Notify>,
+    /// Some while this teardown runs untracked because the ending-marker cap was already full.
+    /// Its drop must not touch another teardown's marker, but it wakes waiters for untracked
+    /// teardowns so a handover can observe the teardown's retained group.
+    untracked: Option<Arc<UntrackedEndings>>,
 }
 
 impl Drop for EndingGuard {
     fn drop(&mut self) {
-        let mut ending = self
-            .ending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if ending
-            .get(&self.convo)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.notify, &self.notify))
-        {
-            ending.remove(&self.convo);
+        if let Some(untracked) = &self.untracked {
+            untracked.active.fetch_sub(1, Ordering::AcqRel);
+            untracked.done.notify_waiters();
+            return;
+        }
+        let removed = {
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ending
+                .get(&self.convo)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.notify, &self.notify))
+            {
+                ending.remove(&self.convo);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
             self.notify.notify_waiters();
         }
     }
@@ -178,7 +194,14 @@ impl Drop for ReapingGuard {
 
 struct EndingEntry {
     notify: Arc<Notify>,
-    seq: u64,
+}
+
+/// In-flight teardowns that began while the ending-marker cap was already full. They are not in
+/// the capped marker map, so handovers wait on this bounded-memory completion signal instead.
+#[derive(Default)]
+struct UntrackedEndings {
+    active: AtomicUsize,
+    done: Notify,
 }
 
 /// Why a session teardown invoked the stop hook.
@@ -301,10 +324,14 @@ pub struct Sessions {
     retained: RwLock<HashMap<ConvoId, RetainedSession>>,
     // One retained-group close per key may be in flight; failed attempts remain retryable.
     reaping_keys: Arc<StdMutex<HashSet<ConvoId>>>,
+    /// Test seam called after a retained-cap candidate is selected and before its reaping slot
+    /// is claimed, so a regression test can simulate another task claiming it in that window.
+    #[cfg(test)]
+    claim_test_hook: OnceLock<Arc<dyn Fn(&ConvoId) + Send + Sync>>,
     /// Conversations whose task was removed but whose teardown has not yet left its tab group
     /// retained, so a successor arriving in that window can wait for it.
     ending: Arc<StdMutex<HashMap<ConvoId, EndingEntry>>>,
-    ending_seq: AtomicU64,
+    ending_untracked: Arc<UntrackedEndings>,
     /// Serializes retries per session through terminal persistence without coupling unrelated Stops.
     cancellation_transitions: Arc<StdMutex<HashMap<SessionId, Arc<Mutex<()>>>>>,
     /// Serializes capacity admission for minting so the live/reserved caps are exact.
@@ -314,6 +341,7 @@ pub struct Sessions {
     capacity_refusals: AtomicU64,
     evicted_retired: AtomicU64,
     evicted_retained: AtomicU64,
+    /// Retained for metric compatibility; running ending markers are never evicted.
     evicted_ending: AtomicU64,
     retained_group_hook: OnceLock<RetainedGroupHook>,
     audit_flush_hook: OnceLock<SessionAuditFlushHook>,
@@ -392,8 +420,10 @@ impl Sessions {
             reserved_keys: Mutex::new(HashSet::new()),
             retained: RwLock::new(HashMap::new()),
             reaping_keys: Arc::new(StdMutex::new(HashSet::new())),
+            #[cfg(test)]
+            claim_test_hook: OnceLock::new(),
             ending: Arc::new(StdMutex::new(HashMap::new())),
-            ending_seq: AtomicU64::new(0),
+            ending_untracked: Arc::new(UntrackedEndings::default()),
             cancellation_transitions: Arc::new(StdMutex::new(HashMap::new())),
             mint_gate: Mutex::new(()),
             caps,
@@ -448,7 +478,8 @@ impl Sessions {
         self.reserved_keys.lock().await.len()
     }
 
-    /// Conversations currently ending with an in-flight teardown.
+    /// Conversations currently tracked as ending with an in-flight teardown. Additional
+    /// teardowns that start at the cap run untracked without growing this map.
     pub fn ending_count(&self) -> usize {
         self.ending
             .lock()
@@ -598,6 +629,23 @@ impl Sessions {
             self.sessions.write().await.insert(id, session.clone());
             return Ok(session);
         }
+        // Admit the live slot before writing the durable start row. If a concurrent insertion
+        // filled the cap after the pre-check above, the mint is refused without ever recording
+        // a start that would be left without a matching end.
+        let over_cap = {
+            let mut sessions = self.sessions.write().await;
+            if self.caps.max_live_sessions > 0 && sessions.len() >= self.caps.max_live_sessions {
+                true
+            } else {
+                sessions.insert(id.clone(), session.clone());
+                false
+            }
+        };
+        if over_cap {
+            self.reserved_keys.lock().await.remove(session.convo_id());
+            self.rejected_mints.fetch_add(1, Ordering::Relaxed);
+            return Err(self.capacity_error("live sessions", self.caps.max_live_sessions));
+        }
         let audit_result = self
             .audit_log
             .record_session_start(
@@ -612,6 +660,8 @@ impl Sessions {
         self.finish_mint(id, session, audit_result).await
     }
 
+    /// Commits a mint already admitted to the live map. A failed start audit rolls the live
+    /// entry and reserved key back so a refused mint leaves no durable start row.
     async fn finish_mint(
         &self,
         id: SessionId,
@@ -619,22 +669,9 @@ impl Sessions {
         audit_result: AppResult<()>,
     ) -> AppResult<Arc<Session>> {
         if let Err(error) = audit_result {
+            self.sessions.write().await.remove(&id);
             self.reserved_keys.lock().await.remove(session.convo_id());
             return Err(error);
-        }
-        let over_cap = {
-            let mut sessions = self.sessions.write().await;
-            if self.caps.max_live_sessions > 0 && sessions.len() >= self.caps.max_live_sessions {
-                true
-            } else {
-                sessions.insert(id, session.clone());
-                false
-            }
-        };
-        if over_cap {
-            self.reserved_keys.lock().await.remove(session.convo_id());
-            self.rejected_mints.fetch_add(1, Ordering::Relaxed);
-            return Err(self.capacity_error("live sessions", self.caps.max_live_sessions));
         }
         self.analytics.capture(
             events::AGENT_SESSION_STARTED,
@@ -736,15 +773,24 @@ impl Sessions {
             return;
         }
         while entries.len() >= self.caps.max_retired {
-            let Some(oldest) = entries
+            // A deliberate Stop (Cancelled) must keep refusing for as long as possible, so
+            // prefer evicting an unrequested Closed tombstone; age only breaks ties within a
+            // cause, and all-Cancelled maps still evict their oldest to preserve the cap.
+            let Some(victim) = entries
                 .iter()
                 .filter(|(id, _)| keep.is_none_or(|keep| *id != keep))
-                .min_by_key(|(_, entry)| entry.at)
+                .min_by_key(|(_, entry)| {
+                    let rank = match entry.cause {
+                        RetirementCause::Closed => 0u8,
+                        RetirementCause::Cancelled => 1u8,
+                    };
+                    (rank, entry.at)
+                })
                 .map(|(id, _)| id.clone())
             else {
                 break;
             };
-            entries.remove(&oldest);
+            entries.remove(&victim);
             self.evicted_retired.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -768,15 +814,18 @@ impl Sessions {
         }
         // A call can land between the predecessor's removal and the end of its teardown; its
         // group is only retained, and so only handed over, once that teardown has finished.
-        if !self.retained.read().await.contains_key(&origin.convo)
-            && !self.wait_until_ended(&origin.convo).await
-        {
-            warn!(
-                from = %retired.fingerprint(),
-                to = %successor.id().fingerprint(),
-                "the task being continued was still ending; its tab group stays with it"
-            );
-            return;
+        // Recheck the retained map after waiting: an untracked teardown (ending cap full) or a
+        // failed teardown has no marker to wait on, and must not be taken as a completed handover.
+        if !self.retained.read().await.contains_key(&origin.convo) {
+            let ended = self.wait_until_ended(&origin.convo).await;
+            if !ended || !self.retained.read().await.contains_key(&origin.convo) {
+                warn!(
+                    from = %retired.fingerprint(),
+                    to = %successor.id().fingerprint(),
+                    "the task being continued has no retained tab group to hand over; it stays with the predecessor"
+                );
+                return;
+            }
         }
         {
             // Claim the key's reaping slot for the move: a close already under way keeps the
@@ -950,30 +999,27 @@ impl Sessions {
             .ending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.caps.max_ending > 0 && ending.len() >= self.caps.max_ending {
-            if let Some(oldest) = ending
-                .iter()
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(key, _)| key.clone())
-            {
-                if let Some(evicted) = ending.remove(&oldest) {
-                    evicted.notify.notify_waiters();
-                    self.evicted_ending.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        let seq = self.ending_seq.fetch_add(1, Ordering::Relaxed);
-        ending.insert(
-            convo_id.clone(),
-            EndingEntry {
-                notify: notify.clone(),
-                seq,
-            },
-        );
+        // Every entry here is a still-running teardown: evicting the oldest and notifying its
+        // waiters would look like completion and let a handover skip the predecessor's tabs.
+        // At the cap keep every running marker and leave this teardown untracked (the map
+        // stays bounded); completion is still observable through the untracked counter/notify.
+        let untracked = if self.caps.max_ending > 0 && ending.len() >= self.caps.max_ending {
+            self.ending_untracked.active.fetch_add(1, Ordering::AcqRel);
+            Some(Arc::clone(&self.ending_untracked))
+        } else {
+            ending.insert(
+                convo_id.clone(),
+                EndingEntry {
+                    notify: Arc::clone(&notify),
+                },
+            );
+            None
+        };
         EndingGuard {
             ending: Arc::clone(&self.ending),
             convo: convo_id,
             notify,
+            untracked,
         }
     }
 
@@ -1030,24 +1076,42 @@ impl Sessions {
                 .ending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = ending.get(convo) else {
-                return true;
-            };
-            Arc::clone(&entry.notify)
+            ending.get(convo).map(|entry| Arc::clone(&entry.notify))
         };
-        let ended = ending.notified();
-        tokio::pin!(ended);
-        ended.as_mut().enable();
-        let still_same = self
-            .ending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(convo)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.notify, &ending));
-        if !still_same {
-            return true;
+        if let Some(ending) = ending {
+            let ended = ending.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            let still_same = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(convo)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.notify, &ending));
+            if !still_same {
+                return true;
+            }
+            return tokio::time::timeout(HAND_OVER_WAIT, ended).await.is_ok();
         }
-        tokio::time::timeout(HAND_OVER_WAIT, ended).await.is_ok()
+        // No marker: either nothing is ending, or the teardown ran untracked because the marker
+        // cap was full. Wait for untracked completions, checking this convo's retained group,
+        // instead of reporting an immediate end while the teardown is still running.
+        let wait = async {
+            loop {
+                let done = self.ending_untracked.done.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                if self.ending_untracked.active.load(Ordering::Acquire) == 0
+                    || self.retained.read().await.contains_key(convo)
+                {
+                    return true;
+                }
+                done.await;
+            }
+        };
+        tokio::time::timeout(HAND_OVER_WAIT, wait)
+            .await
+            .unwrap_or(false)
     }
 
     async fn restore_pending_operator_stop(&self, id: &SessionId, session: Arc<Session>) {
@@ -1335,13 +1399,19 @@ impl Sessions {
             let Some(key) = candidate else {
                 return;
             };
+            #[cfg(test)]
+            if let Some(hook) = self.claim_test_hook.get() {
+                hook(&key);
+            }
             let guard = {
                 let mut reaping = self
                     .reaping_keys
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !reaping.insert(key.clone()) {
-                    return;
+                    // Another task claimed this key after candidate selection; try the next
+                    // oldest group instead of abandoning the whole over-cap sweep.
+                    continue;
                 }
                 ReapingGuard {
                     reaping: Arc::clone(&self.reaping_keys),
@@ -1406,7 +1476,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        RetainedGroupAction, RetirementCause, Session, SessionCaps, Sessions, teardown_all,
+        RetainedGroupAction, RetainedSession, RetirementCause, Session, SessionCaps, Sessions,
+        teardown_all,
     };
     use crate::{
         analytics::{AnalyticsSink, events},
@@ -2102,11 +2173,7 @@ mod tests {
             "Codex".to_string(),
             Instant::now(),
         );
-        registry
-            .reserved_keys
-            .lock()
-            .await
-            .insert(failed_start.convo_id().clone());
+        registry.insert_for_testing(failed_start.clone()).await;
         assert!(
             registry
                 .finish_mint(
@@ -2118,6 +2185,7 @@ mod tests {
                 .is_err()
         );
         assert!(registry.lookup(failed_start.id()).await.is_none());
+        assert_eq!(registry.reserved_key_count().await, 0);
         assert!(analytics.snapshot().is_empty());
 
         let failed_end = Session::new(
@@ -2153,6 +2221,80 @@ mod tests {
                 }),
             )]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_mint_refused_by_the_live_cap_leaves_no_start_audit_row() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new_with_analytics_and_caps(
+            audit_log.clone(),
+            session_tabs,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            SessionCaps::new(1, 0, 0, 0, 0, 0),
+        );
+        // Hold the single database connection so the filler can fill the live cap while a mint
+        // is between its pre-check and its audit admission, deterministically reaching the race.
+        let pause = audit_log.hold_writes().await?;
+        let mint = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .mint_with_id(
+                        SessionId::new("mint-race"),
+                        ClientIdentity::Ephemeral {
+                            slug: "a1".to_string(),
+                            label: "A1".to_string(),
+                        },
+                        ClientInfo {
+                            name: "Codex".to_string(),
+                            version: "1".to_string(),
+                            title: None,
+                        },
+                        None,
+                        true,
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.reserved_key_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        registry.insert_for_testing(test_session("filler")).await;
+        drop(pause);
+        let outcome = mint.await?;
+        match outcome {
+            Ok(session) => {
+                assert!(registry.lookup(session.id()).await.is_some());
+                assert!(
+                    audit_log
+                        .get_task_summary(session.id().as_str())
+                        .await?
+                        .is_some(),
+                    "an admitted mint records its start row"
+                );
+            }
+            Err(error) => {
+                assert!(
+                    audit_log.get_task_summary("mint-race").await?.is_none(),
+                    "a mint refused by the live cap must not leave a start audit row: {error}"
+                );
+                assert!(
+                    registry
+                        .lookup(&SessionId::new("mint-race"))
+                        .await
+                        .is_none()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2740,6 +2882,208 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ending_cap_keeps_a_running_marker_and_handover_waits_for_it() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new_with_analytics_and_caps(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            SessionCaps::new(0, 0, 0, 0, 1, 0),
+        );
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_hook = release.clone();
+        registry.set_audit_flush_hook(Arc::new(move |session| {
+            if session.as_str() == "s1" {
+                let release_hook = release_hook.clone();
+                Box::pin(async move {
+                    release_hook.notified().await;
+                    Ok(())
+                })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
+        }));
+        let first = codex_session("s1", "agile-alpaca");
+        let first_key = first.convo_id().clone();
+        registry.insert_for_testing(first.clone()).await;
+        registry
+            .ownership()
+            .set_tab_group_ref(first_key.clone(), Some("group-4".to_string()))
+            .await;
+        let removing = tokio::spawn({
+            let registry = registry.clone();
+            let id = first.id().clone();
+            async move { registry.remove(&id, "closed", Some("completed")).await }
+        });
+        while registry.contains(first.id()).await {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.ending_count(), 1);
+        // Fill the ending cap with a second teardown while the first is still running.
+        let second = codex_session("s2", "witty-dolphin");
+        registry.insert_for_testing(second.clone()).await;
+        assert!(
+            registry
+                .remove(second.id(), "closed", Some("completed"))
+                .await?
+        );
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "the running marker must stay tracked at the cap"
+        );
+        assert_eq!(registry.evicted_ending_total(), 0);
+
+        let successor = codex_session("s3", "brave-otter");
+        registry.insert_for_testing(successor.clone()).await;
+        let handing = tokio::spawn({
+            let registry = registry.clone();
+            let retired = first.id().clone();
+            let successor = successor.clone();
+            async move { registry.hand_over(&retired, &successor).await }
+        });
+        let waited_while_running = tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.wait_until_ended(&first_key),
+        )
+        .await;
+        release.notify_one();
+        assert!(removing.await??);
+        handing.await?;
+        assert!(
+            waited_while_running.is_err(),
+            "an evicted running teardown must not report completion to its waiters"
+        );
+        assert_eq!(
+            registry
+                .ownership()
+                .tab_group_ref(successor.convo_id())
+                .await
+                .as_deref(),
+            Some("group-4"),
+            "the handover must wait for the predecessor's teardown and inherit its group"
+        );
+        assert_eq!(registry.ending_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handover_waits_for_an_untracked_teardown_started_at_the_ending_cap()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (audit_log, session_tabs) = repositories(&dir).await?;
+        let registry = Sessions::new_with_analytics_and_caps(
+            audit_log,
+            session_tabs,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            Arc::new(RecordingAnalytics::default()),
+            SessionCaps::new(0, 0, 0, 0, 1, 0),
+        );
+        let release_blocker = Arc::new(tokio::sync::Notify::new());
+        let release_predecessor = Arc::new(tokio::sync::Notify::new());
+        let blocker_hook = release_blocker.clone();
+        let predecessor_hook = release_predecessor.clone();
+        registry.set_audit_flush_hook(Arc::new(move |session| {
+            if session.as_str() == "s0" {
+                let blocker_hook = blocker_hook.clone();
+                Box::pin(async move {
+                    blocker_hook.notified().await;
+                    Ok(())
+                })
+            } else if session.as_str() == "s1" {
+                let predecessor_hook = predecessor_hook.clone();
+                Box::pin(async move {
+                    predecessor_hook.notified().await;
+                    Ok(())
+                })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
+        }));
+
+        let blocker = codex_session("s0", "calm-otter");
+        registry.insert_for_testing(blocker.clone()).await;
+        let blocker_removing = tokio::spawn({
+            let registry = registry.clone();
+            let id = blocker.id().clone();
+            async move { registry.remove(&id, "closed", Some("completed")).await }
+        });
+        while registry.contains(blocker.id()).await {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(registry.ending_count(), 1);
+
+        let predecessor = codex_session("s1", "agile-alpaca");
+        let predecessor_key = predecessor.convo_id().clone();
+        registry.insert_for_testing(predecessor.clone()).await;
+        registry
+            .ownership()
+            .set_tab_group_ref(predecessor_key.clone(), Some("group-4".to_string()))
+            .await;
+        let predecessor_removing = tokio::spawn({
+            let registry = registry.clone();
+            let id = predecessor.id().clone();
+            async move { registry.remove(&id, "closed", Some("completed")).await }
+        });
+        while registry.contains(predecessor.id()).await {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "the predecessor ran untracked because the cap was full"
+        );
+        assert_eq!(registry.ending_untracked.active.load(Ordering::Acquire), 1);
+
+        let successor = codex_session("s2", "witty-dolphin");
+        registry.insert_for_testing(successor.clone()).await;
+        let handing = tokio::spawn({
+            let registry = registry.clone();
+            let retired = predecessor.id().clone();
+            let successor = successor.clone();
+            async move { registry.hand_over(&retired, &successor).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !handing.is_finished(),
+            "handover must wait for the untracked predecessor teardown"
+        );
+        assert_eq!(
+            registry
+                .ownership()
+                .tab_group_ref(successor.convo_id())
+                .await,
+            None
+        );
+
+        release_predecessor.notify_one();
+        assert!(predecessor_removing.await??);
+        handing.await?;
+        assert_eq!(
+            registry
+                .ownership()
+                .tab_group_ref(successor.convo_id())
+                .await
+                .as_deref(),
+            Some("group-4")
+        );
+        assert_eq!(registry.ending_untracked.active.load(Ordering::Acquire), 0);
+
+        release_blocker.notify_one();
+        assert!(blocker_removing.await??);
+        assert_eq!(registry.ending_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_hand_over_during_the_predecessors_teardown_waits_for_it() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let (registry, _actions) = registry_recording_closes(&dir).await?;
@@ -3178,6 +3522,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_capacity_evicts_closed_before_cancelled_tombstones() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 2, 0, 0, 0, 0)).await?;
+        let cancelled = test_session("cancelled-old");
+        registry
+            .retire(&cancelled, RetirementCause::Cancelled)
+            .await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let closed = test_session("closed-new");
+        registry.retire(&closed, RetirementCause::Closed).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let admitted = test_session("new-closed");
+        registry.retire(&admitted, RetirementCause::Closed).await;
+
+        assert_eq!(registry.retired_count().await, 2);
+        assert_eq!(registry.evicted_retired_total(), 1);
+        assert_eq!(
+            registry.retirement_of(cancelled.id()).await,
+            Some(RetirementCause::Cancelled),
+            "a deliberate stop must keep refusing instead of aging out before a Closed tombstone"
+        );
+        assert_eq!(registry.retirement_of(closed.id()).await, None);
+        assert_eq!(
+            registry.retirement_of(admitted.id()).await,
+            Some(RetirementCause::Closed)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_capacity_stays_bounded_when_all_tombstones_are_cancelled() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 1, 0, 0, 0, 0)).await?;
+        let older = test_session("older-cancelled");
+        registry.retire(&older, RetirementCause::Cancelled).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let newer = test_session("newer-cancelled");
+        registry.retire(&newer, RetirementCause::Cancelled).await;
+
+        assert_eq!(registry.retired_count().await, 1);
+        assert_eq!(registry.evicted_retired_total(), 1);
+        assert_eq!(registry.retirement_of(older.id()).await, None);
+        assert_eq!(
+            registry.retirement_of(newer.id()).await,
+            Some(RetirementCause::Cancelled)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_cap_continues_past_a_candidate_claimed_during_selection() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let registry = registry_with_caps(&dir, SessionCaps::new(0, 8, 1, 8, 0, 0)).await?;
+        let now = Instant::now();
+        let oldest = ConvoId::new("oldest-retained");
+        let next = ConvoId::new("next-retained");
+        {
+            let mut retained = registry.retained.write().await;
+            retained.insert(oldest.clone(), RetainedSession { ended_at: now });
+            retained.insert(
+                next.clone(),
+                RetainedSession {
+                    ended_at: now + Duration::from_millis(1),
+                },
+            );
+        }
+        {
+            let mut reserved = registry.reserved_keys.lock().await;
+            reserved.insert(oldest.clone());
+            reserved.insert(next.clone());
+        }
+        let reaping = Arc::clone(&registry.reaping_keys);
+        let claimed_key = oldest.clone();
+        let _ = registry.claim_test_hook.set(Arc::new(move |key: &ConvoId| {
+            if key == &claimed_key {
+                reaping
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(claimed_key.clone());
+            }
+        }));
+
+        registry.enforce_retained_cap().await;
+
+        assert_eq!(registry.retained_count().await, 1);
+        assert!(registry.retained.read().await.contains_key(&oldest));
+        assert!(!registry.retained.read().await.contains_key(&next));
+        assert_eq!(registry.evicted_retained_total(), 1);
+        assert_eq!(registry.reserved_key_count().await, 1);
+        assert!(registry.reserved_keys.lock().await.contains(&oldest));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retained_groups_are_capped_by_closing_the_oldest() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let registry = registry_with_caps(&dir, SessionCaps::new(0, 8, 1, 0, 0, 0)).await?;
@@ -3224,12 +3664,39 @@ mod tests {
         let first = registry.begin_ending(ConvoId::new("convo-1"));
         assert_eq!(registry.ending_count(), 1);
         let second = registry.begin_ending(ConvoId::new("convo-2"));
-        assert_eq!(registry.ending_count(), 1);
-        assert_eq!(registry.evicted_ending_total(), 1);
-        drop(first);
-        assert_eq!(registry.ending_count(), 1);
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "the cap never evicts a running marker"
+        );
+        assert_eq!(registry.evicted_ending_total(), 0);
         drop(second);
+        assert_eq!(
+            registry.ending_count(),
+            1,
+            "dropping an untracked teardown must not remove another marker"
+        );
+        drop(first);
         assert_eq!(registry.ending_count(), 0);
+
+        let convo4 = ConvoId::new("convo-4");
+        let _tracked = registry.begin_ending(ConvoId::new("convo-3"));
+        let untracked = registry.begin_ending(convo4.clone());
+        let waited = tokio::time::timeout(
+            Duration::from_millis(20),
+            registry.wait_until_ended(&convo4),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "an untracked running teardown must not report an immediate end"
+        );
+        drop(untracked);
+        let ended =
+            tokio::time::timeout(Duration::from_secs(1), registry.wait_until_ended(&convo4))
+                .await?;
+        assert!(ended);
+        assert_eq!(registry.ending_count(), 1);
         Ok(())
     }
 }
