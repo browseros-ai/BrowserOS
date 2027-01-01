@@ -116,72 +116,99 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn opt_max(dst: &mut Option<u64>, src: Option<u64>) {
-    if let Some(value) = src {
-        *dst = Some(dst.map_or(value, |current| current.max(value)));
+fn opt_max(dst: &mut Option<u64>, src: Option<u64>) -> bool {
+    let Some(value) = src else {
+        return false;
+    };
+    let previous = *dst;
+    *dst = Some(previous.map_or(value, |current| current.max(value)));
+    *dst != previous
+}
+
+fn max_u64(dst: &mut u64, value: u64) -> bool {
+    if value > *dst {
+        *dst = value;
+        true
+    } else {
+        false
     }
 }
 
+/// Folds one sample into a window's running peak. The peak's `at_ms` describes the moment
+/// those maxima were observed, so it only moves when the incoming sample improves some peak
+/// field.
 fn merge_peak(peak: &mut Sample, sample: Option<&Sample>) {
     let Some(sample) = sample else {
         return;
     };
-    peak.at_ms = sample.at_ms;
-    peak.rss_bytes = peak.rss_bytes.max(sample.rss_bytes);
-    peak.vm_hwm_bytes = peak.vm_hwm_bytes.max(sample.vm_hwm_bytes);
-    peak.anon_bytes = peak.anon_bytes.max(sample.anon_bytes);
-    peak.file_bytes = peak.file_bytes.max(sample.file_bytes);
-    peak.threads = peak.threads.max(sample.threads);
-    peak.fds = peak.fds.max(sample.fds);
-    opt_max(&mut peak.pss_bytes, sample.pss_bytes);
-    opt_max(
+    let mut improved = false;
+    improved |= max_u64(&mut peak.rss_bytes, sample.rss_bytes);
+    improved |= max_u64(&mut peak.vm_hwm_bytes, sample.vm_hwm_bytes);
+    improved |= max_u64(&mut peak.anon_bytes, sample.anon_bytes);
+    improved |= max_u64(&mut peak.file_bytes, sample.file_bytes);
+    improved |= max_u64(&mut peak.threads, sample.threads);
+    improved |= max_u64(&mut peak.fds, sample.fds);
+    improved |= opt_max(&mut peak.pss_bytes, sample.pss_bytes);
+    improved |= opt_max(
         &mut peak.smaps_anonymous_bytes,
         sample.smaps_anonymous_bytes,
     );
-    opt_max(&mut peak.private_dirty_bytes, sample.private_dirty_bytes);
-    opt_max(&mut peak.cgroup_current_bytes, sample.cgroup_current_bytes);
-    opt_max(&mut peak.cgroup_peak_bytes, sample.cgroup_peak_bytes);
-    opt_max(&mut peak.js_heap_ready_bytes, sample.js_heap_ready_bytes);
-    opt_max(&mut peak.js_heap_active_bytes, sample.js_heap_active_bytes);
-    opt_max(&mut peak.js_realms_ready, sample.js_realms_ready);
-    opt_max(&mut peak.js_realms_active, sample.js_realms_active);
-    opt_max(&mut peak.js_pool_target, sample.js_pool_target);
-    opt_max(&mut peak.js_runs_active, sample.js_runs_active);
-    opt_max(&mut peak.js_runs_queued, sample.js_runs_queued);
-    opt_max(&mut peak.pressure_state, sample.pressure_state);
-    opt_max(&mut peak.memory_limit_bytes, sample.memory_limit_bytes);
-    opt_max(
+    improved |= opt_max(&mut peak.private_dirty_bytes, sample.private_dirty_bytes);
+    improved |= opt_max(&mut peak.cgroup_current_bytes, sample.cgroup_current_bytes);
+    improved |= opt_max(&mut peak.cgroup_peak_bytes, sample.cgroup_peak_bytes);
+    improved |= opt_max(&mut peak.js_heap_ready_bytes, sample.js_heap_ready_bytes);
+    improved |= opt_max(&mut peak.js_heap_active_bytes, sample.js_heap_active_bytes);
+    improved |= opt_max(&mut peak.js_realms_ready, sample.js_realms_ready);
+    improved |= opt_max(&mut peak.js_realms_active, sample.js_realms_active);
+    improved |= opt_max(&mut peak.js_pool_target, sample.js_pool_target);
+    improved |= opt_max(&mut peak.js_runs_active, sample.js_runs_active);
+    improved |= opt_max(&mut peak.js_runs_queued, sample.js_runs_queued);
+    improved |= opt_max(&mut peak.pressure_state, sample.pressure_state);
+    improved |= opt_max(&mut peak.memory_limit_bytes, sample.memory_limit_bytes);
+    improved |= opt_max(
         &mut peak.trace_sqlite_pool_connections,
         sample.trace_sqlite_pool_connections,
     );
-    opt_max(&mut peak.holder_feed_depth, sample.holder_feed_depth);
-    opt_max(&mut peak.confirm_queue_depth, sample.confirm_queue_depth);
-    opt_max(
+    improved |= opt_max(&mut peak.holder_feed_depth, sample.holder_feed_depth);
+    improved |= opt_max(&mut peak.confirm_queue_depth, sample.confirm_queue_depth);
+    improved |= opt_max(
         &mut peak.request_ledger_entries,
         sample.request_ledger_entries,
     );
-    opt_max(&mut peak.tab_registry_tabs, sample.tab_registry_tabs);
-    peak.counters.runs_admitted = peak
-        .counters
-        .runs_admitted
-        .max(sample.counters.runs_admitted);
-    peak.counters.runs_queued = peak.counters.runs_queued.max(sample.counters.runs_queued);
-    peak.counters.runs_refused_busy = peak
-        .counters
-        .runs_refused_busy
-        .max(sample.counters.runs_refused_busy);
-    peak.counters.runs_refused_oom = peak
-        .counters
-        .runs_refused_oom
-        .max(sample.counters.runs_refused_oom);
-    peak.counters.pressure_transitions = peak
-        .counters
-        .pressure_transitions
-        .max(sample.counters.pressure_transitions);
-    peak.counters.errors_total = peak.counters.errors_total.max(sample.counters.errors_total);
+    improved |= opt_max(&mut peak.tab_registry_tabs, sample.tab_registry_tabs);
+    improved |= max_u64(
+        &mut peak.counters.runs_admitted,
+        sample.counters.runs_admitted,
+    );
+    improved |= max_u64(
+        &mut peak.counters.runs_queued,
+        sample.counters.runs_queued,
+    );
+    improved |= max_u64(
+        &mut peak.counters.runs_refused_busy,
+        sample.counters.runs_refused_busy,
+    );
+    improved |= max_u64(
+        &mut peak.counters.runs_refused_oom,
+        sample.counters.runs_refused_oom,
+    );
+    improved |= max_u64(
+        &mut peak.counters.pressure_transitions,
+        sample.counters.pressure_transitions,
+    );
+    improved |= max_u64(
+        &mut peak.counters.errors_total,
+        sample.counters.errors_total,
+    );
+    improved |= sample.smaps_available && !peak.smaps_available;
+    improved |= sample.cgroup_available && !peak.cgroup_available;
+    improved |= sample.metrics_ok && !peak.metrics_ok;
     peak.smaps_available |= sample.smaps_available;
     peak.cgroup_available |= sample.cgroup_available;
     peak.metrics_ok |= sample.metrics_ok;
+    if improved {
+        peak.at_ms = sample.at_ms;
+    }
 }
 
 fn parse_proc_status(text: &str) -> (u64, u64, u64, u64, u64) {
@@ -559,8 +586,11 @@ fn snapshot_json(sample: &Sample) -> Value {
     })
 }
 
+/// A missing baseline stays missing instead of reading as zero: without a baseline there is no
+/// growth to report, and treating it as zero would present the full absolute value as a delta.
 fn delta_opt(peak: Option<u64>, baseline: Option<u64>) -> Option<u64> {
-    peak.map(|peak| peak.saturating_sub(baseline.unwrap_or(0)))
+    peak.zip(baseline)
+        .map(|(peak, baseline)| peak.saturating_sub(baseline))
 }
 
 fn window_json(window: &Window) -> Value {
@@ -610,6 +640,11 @@ fn response_json(observer: &MemoryObserver, reset: bool) -> Value {
 impl MemoryObserver {
     fn apply(&self, mut sample: Sample) {
         let mut window = lock(&self.state);
+        // Scrapes finish on separate tasks; a slower older sample (or one delayed before
+        // taking the lock) must not replace a newer `latest` or move the peak backwards.
+        if sample.at_ms < window.latest.at_ms {
+            return;
+        }
         if !sample.metrics_ok && window.latest.metrics_ok {
             // A failed scrape must not look like every gauge and counter dropped to zero.
             let previous = &window.latest;
@@ -730,9 +765,10 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use super::{
-        Counters, Sample, counters_delta_json, merge_peak, parse_neo_metrics, parse_proc_status,
-        parse_smaps_rollup,
+        Counters, MemoryObserver, Sample, Window, counters_delta_json, delta_opt, merge_peak,
+        parse_neo_metrics, parse_proc_status, parse_smaps_rollup, response_json,
     };
+    use std::sync::Mutex;
 
     #[test]
     fn proc_status_and_smaps_rollup_parse_kib_into_bytes() {
@@ -848,5 +884,105 @@ neo_errors_total{neo_errors_owner=\"neo\"} 5
         merge_peak(&mut peak_counters, Some(&later));
         assert_eq!(peak_counters.counters.runs_admitted, 42);
         assert_eq!(peak_counters.counters.runs_refused_oom, 3);
+    }
+
+    #[test]
+    fn peak_timestamp_tracks_only_samples_that_establish_the_peak() {
+        let mut peak = Sample::default();
+        let first = Sample {
+            at_ms: 100,
+            rss_bytes: 100,
+            threads: 4,
+            ..Sample::default()
+        };
+        let lower = Sample {
+            at_ms: 200,
+            rss_bytes: 80,
+            threads: 3,
+            ..Sample::default()
+        };
+        let higher = Sample {
+            at_ms: 300,
+            rss_bytes: 120,
+            threads: 3,
+            ..Sample::default()
+        };
+        merge_peak(&mut peak, Some(&first));
+        assert_eq!(peak.at_ms, 100);
+        merge_peak(&mut peak, Some(&lower));
+        assert_eq!(
+            peak.at_ms, 100,
+            "a sample that establishes no new maximum must not move the peak time"
+        );
+        merge_peak(&mut peak, Some(&higher));
+        assert_eq!(peak.at_ms, 300);
+        assert_eq!(peak.rss_bytes, 120);
+    }
+
+    #[test]
+    fn missing_baseline_stays_missing_in_optional_deltas() {
+        assert_eq!(delta_opt(Some(100), None), None);
+        assert_eq!(delta_opt(None, Some(100)), None);
+        assert_eq!(delta_opt(None, None), None);
+        assert_eq!(delta_opt(Some(100), Some(40)), Some(60));
+        assert_eq!(delta_opt(Some(40), Some(100)), Some(0));
+    }
+
+    #[test]
+    fn apply_rejects_an_older_sample_so_it_cannot_overwrite_latest_or_peak() {
+        let initial = Sample {
+            at_ms: 200,
+            rss_bytes: 500,
+            counters: Counters {
+                runs_admitted: 9,
+                ..Counters::default()
+            },
+            ..Sample::default()
+        };
+        let observer = MemoryObserver {
+            state: Mutex::new(Window {
+                latest: initial.clone(),
+                baseline: initial.clone(),
+                peak: initial,
+                samples: 1,
+                resets: 0,
+                started_ms: 0,
+            }),
+            host_port: 0,
+            token: String::new(),
+        };
+        observer.apply(Sample {
+            at_ms: 100,
+            rss_bytes: 900,
+            counters: Counters {
+                runs_admitted: 1,
+                ..Counters::default()
+            },
+            ..Sample::default()
+        });
+        {
+            let window = observer
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(window.latest.at_ms, 200);
+            assert_eq!(window.latest.rss_bytes, 500);
+            assert_eq!(window.latest.counters.runs_admitted, 9);
+            assert_eq!(window.peak.rss_bytes, 500);
+            assert_eq!(window.samples, 1);
+        }
+        let reset = response_json(&observer, true);
+        assert_eq!(
+            reset["window"]["baseline"]["atMs"].as_u64(),
+            Some(200)
+        );
+        assert_eq!(
+            reset["window"]["baseline"]["rssBytes"].as_u64(),
+            Some(500)
+        );
+        assert_eq!(
+            reset["window"]["baseline"]["counters"]["runsAdmitted"].as_u64(),
+            Some(9)
+        );
     }
 }
