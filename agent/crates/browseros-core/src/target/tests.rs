@@ -3929,8 +3929,6 @@ async fn open_returns_the_live_page_id_when_registry_prunes_and_readds_during_lo
     Ok(())
 }
 
-/// A creating view refreshes its page with one `Browser.getTabInfo`: the creation receipt
-/// check reuses the refresh's own reply instead of re-reading the same tab.
 /// A bound `page_session` validates the page's live scope once and reuses that same pass
 /// (and its fresh tab read) for the admission bracket around native attachment.
 #[tokio::test]
@@ -3952,17 +3950,20 @@ async fn bound_page_session_reuses_the_admission_pass_for_attachment() -> TestRe
     assert_eq!(after.0 - before.0, 1, "profile scope read");
     assert_eq!(after.1 - before.1, 1, "window scope read");
     assert_eq!(after.2 - before.2, 2, "before/after attachment tab reads");
-    // An already attached session keeps the same bracket without re-reading the catalog.
+    // An already attached session needs no native attachment, so one post-scope tab read
+    // admits the cached session instead of bracketing a second refresh around it.
     let before = counts(&native);
     let again = scoped.page_session(page).await?;
     assert_eq!(again.session_id, session.session_id);
     let after = counts(&native);
     assert_eq!(after.0 - before.0, 1);
     assert_eq!(after.1 - before.1, 1);
-    assert_eq!(after.2 - before.2, 2);
+    assert_eq!(after.2 - before.2, 1);
     Ok(())
 }
 
+/// A creating view refreshes its page with one `Browser.getTabInfo`: the creation receipt
+/// check reuses the refresh's own reply instead of re-reading the same tab.
 #[tokio::test]
 async fn creating_view_fresh_reuses_the_tab_read_for_the_creation_receipt() -> TestResult {
     let native = Native::new();

@@ -94,6 +94,12 @@ pub(crate) struct PageCreation {
 }
 
 #[derive(Debug, Clone)]
+struct AttachedSession {
+    session_id: SessionId,
+    recheck: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PageSession {
     pub target_id: TargetId,
     pub session_id: SessionId,
@@ -314,20 +320,23 @@ impl PageManager {
         admission: &dyn PageAdmission,
         guard: Option<crate::connection::EpochGuard>,
     ) -> Result<PageSession, CoreError> {
-        self.get_session_admitted_prefetched_with_epoch(page_id, None, admission, guard)
+        self.get_session_admitted_prefetched_with_epoch(page_id, None, admission, guard, true)
             .await
     }
 
     /// Acquisition with the first `Browser.getTabInfo` read already performed by the caller's
     /// admission pass. The prefetched incarnation still goes through `admission.admit` before
     /// attachment; a target replacement during attachment consumes the single retry with a
-    /// fresh read, exactly as for an unprefetched acquisition.
+    /// fresh read, exactly as for an unprefetched acquisition. With `recheck_cached` false the
+    /// caller has already refreshed the tab after its scope pass, so a cached attachment (no
+    /// native attach and no transfer interception awaited) needs no second tab read.
     pub(crate) async fn get_session_admitted_prefetched_with_epoch(
         &self,
         page_id: PageId,
         mut prefetched: Option<PageInfo>,
         admission: &dyn PageAdmission,
         guard: Option<crate::connection::EpochGuard>,
+        recheck_cached: bool,
     ) -> Result<PageSession, CoreError> {
         for _ in 0..2 {
             let before = match prefetched.take() {
@@ -338,9 +347,19 @@ impl PageManager {
                     .ok_or_else(|| CoreError::UnknownPage(page_id.clone()))?,
             };
             admission.admit(&before)?;
-            let session_id = self
-                .attach_with_epoch(before.target_id.clone(), page_id.clone(), guard.clone())
+            let attached = self
+                .attach_with_epoch_outcome(before.target_id.clone(), page_id.clone(), guard.clone())
                 .await?;
+            if !attached.recheck && !recheck_cached {
+                admission.admit(&before)?;
+                return Ok(PageSession {
+                    target_id: before.target_id,
+                    session_id: attached.session_id.clone(),
+                    session: ProtocolSession::for_session(self.cdp.clone(), attached.session_id)
+                        .with_epoch_guard(guard),
+                    url: before.url,
+                });
+            }
             let after = self
                 .refresh_with_epoch(page_id.clone(), guard.clone())
                 .await?
@@ -351,8 +370,8 @@ impl PageManager {
             admission.admit(&after)?;
             return Ok(PageSession {
                 target_id: after.target_id,
-                session_id: session_id.clone(),
-                session: ProtocolSession::for_session(self.cdp.clone(), session_id)
+                session_id: attached.session_id.clone(),
+                session: ProtocolSession::for_session(self.cdp.clone(), attached.session_id)
                     .with_epoch_guard(guard),
                 url: after.url,
             });
@@ -858,6 +877,21 @@ impl PageManager {
         page_id: PageId,
         guard: Option<crate::connection::EpochGuard>,
     ) -> Result<SessionId, CoreError> {
+        Ok(self
+            .attach_with_epoch_outcome(target_id, page_id, guard)
+            .await?
+            .session_id)
+    }
+
+    /// `recheck` is true when attachment performed native work or an awaited interception:
+    /// the acquisition must refresh the tab again after this boundary. A cached attachment
+    /// with nothing awaited returns false so the caller can reuse its post-scope tab read.
+    async fn attach_with_epoch_outcome(
+        &self,
+        target_id: TargetId,
+        page_id: PageId,
+        guard: Option<crate::connection::EpochGuard>,
+    ) -> Result<AttachedSession, CoreError> {
         self.ensure_connected_with_epoch(guard.as_ref()).await?;
         let (cached, owned) = {
             let state = self.state.lock().await;
@@ -869,12 +903,17 @@ impl PageManager {
         if let Some(cached) = cached {
             // The background tab registry can attach between native creation and our create
             // receipt. Once the receipt claims this tab, upgrade that cached session too.
+            let mut recheck = false;
             if owned && let Some(transfers) = &self.file_transfers {
                 let session = ProtocolSession::for_session(self.cdp.clone(), cached.clone())
                     .with_epoch_guard(guard.clone());
-                transfers.intercept(&session).await?;
+                let (_, touched) = transfers.intercept_work(&session).await?;
+                recheck = touched;
             }
-            return Ok(cached);
+            return Ok(AttachedSession {
+                session_id: cached,
+                recheck,
+            });
         }
 
         let root = ProtocolSession::root(self.cdp.clone()).with_epoch_guard(guard.clone());
@@ -933,7 +972,10 @@ impl PageManager {
         if let Some(callback) = &self.hooks.on_session_attached {
             callback(session, page_id, session_id.clone()).await?;
         }
-        Ok(session_id)
+        Ok(AttachedSession {
+            session_id,
+            recheck: true,
+        })
     }
 
     async fn ensure_connected_with_epoch(

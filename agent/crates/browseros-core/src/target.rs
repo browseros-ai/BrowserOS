@@ -1368,6 +1368,11 @@ impl BrowserView {
         Ok(())
     }
     pub async fn list_pages(&self) -> Result<PageListing, CoreError> {
+        Ok(self.list_pages_with_live().await?.0)
+    }
+    /// [`Self::list_pages`] plus the live scope that projected it, so a reply filter can use
+    /// that same admission pass instead of re-reading profiles and windows immediately after.
+    async fn list_pages_with_live(&self) -> Result<(PageListing, Option<LiveScope>), CoreError> {
         self.scope()?;
         // Reconciliation owns detachment and tab ownership. It must see every profile before
         // projection, otherwise listing one profile would erase the others from shared state.
@@ -1378,18 +1383,22 @@ impl BrowserView {
             .await?;
         let live_page_ids = all.iter().map(|page| page.page_id.clone()).collect();
         let count = all.len();
-        let pages = if let Some(live) = self.validate_live().await? {
+        let live = self.validate_live().await?;
+        let pages = if let Some(live) = &live {
             all.into_iter()
                 .filter(|page| live.scope.page_matches(page, &live.windows))
                 .collect()
         } else {
             all
         };
-        Ok(PageListing {
-            hidden: count - pages.len(),
-            pages,
-            live_page_ids,
-        })
+        Ok((
+            PageListing {
+                hidden: count - pages.len(),
+                pages,
+                live_page_ids,
+            },
+            live,
+        ))
     }
     pub async fn refresh_page(&self, page: PageId) -> Result<Option<PageInfo>, CoreError> {
         Ok(self.refresh_page_live(page).await?.0)
@@ -1852,8 +1861,9 @@ impl BrowserView {
         self.retain_created_page(creation.clone())?;
         // Seed the capability from the native create reply BEFORE its first refresh. Asking
         // page_access(PageId) here would adopt a replacement reconciled during that await.
-        let creating_view = self.with_expected_created_page(&creation.original)?;
-        let access = PageAccess::new(creating_view.clone(), creation.original);
+        let original = creation.original.clone();
+        let creating_view = self.with_expected_created_page(&original)?;
+        let access = PageAccess::new(creating_view.clone(), original.clone());
         if let Some(group) = tab_group_id {
             let fresh = access.fresh().await?;
             let joined = creating_view
@@ -1872,8 +1882,13 @@ impl BrowserView {
                 });
             }
         }
-        let settled = access.fresh().await?;
-        self.load_opened(settled, Arc::new(access), url).await
+        // A blank open returns the settled page; a navigation's own first admission already
+        // refreshes and validates the creation receipt, so a refresh here would be repeated.
+        if url.is_empty() || url == crate::pages::BLANK_URL {
+            let settled = access.fresh().await?;
+            return self.load_opened(settled, Arc::new(access), url).await;
+        }
+        self.load_opened(original, Arc::new(access), url).await
     }
 
     /// Loads `url` into a tab just opened on about:blank, reporting how the load went.

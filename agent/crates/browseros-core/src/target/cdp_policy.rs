@@ -771,7 +771,12 @@ impl BrowserView {
             "Browser.getTabs" | "Browser.getTabGroups" => {
                 if let Some(id) = params.get("windowId") {
                     let window = WindowId(id.as_i64().ok_or_else(|| unsupported(method))?);
-                    self.validate_window(window).await?;
+                    if let Some(live) = initial_live.as_ref() {
+                        validate_window_in_live(live, window)?;
+                    } else {
+                        self.validate_window(window).await?;
+                    }
+                    dispatch_live = initial_live.take();
                     admission.windows.push(window);
                 } else {
                     dispatch_live = initial_live.take();
@@ -972,21 +977,31 @@ impl BrowserView {
 
     async fn finish_root_reply(&self, method: &str, result: Value) -> Result<Value, CoreError> {
         // Closing one's own strict pin is allowed, but all later calls must fail closed.
-        if method != "Browser.closeWindow"
+        let live = if method != "Browser.closeWindow"
             && method != "Browser.closeTab"
             && method != "Browser.closeTabGroup"
         {
-            self.validate_live().await?;
-        }
-        self.project_reply(method, result).await
+            self.validate_live().await?
+        } else {
+            None
+        };
+        self.project_reply(method, result, live).await
     }
-    async fn project_reply(&self, method: &str, mut result: Value) -> Result<Value, CoreError> {
+    async fn project_reply(
+        &self,
+        method: &str,
+        mut result: Value,
+        prepaid_live: Option<LiveScope>,
+    ) -> Result<Value, CoreError> {
         match method {
             "Browser.getWindows" => {
-                let live = self
-                    .validate_live()
-                    .await?
-                    .ok_or_else(|| unsupported(method))?;
+                let live = match prepaid_live {
+                    Some(live) => live,
+                    None => self
+                        .validate_live()
+                        .await?
+                        .ok_or_else(|| unsupported(method))?,
+                };
                 let admitted = live
                     .windows
                     .iter()
@@ -1007,11 +1022,8 @@ impl BrowserView {
                 }
             }
             "Browser.getTabs" | "Target.getTargets" | "Browser.getTabGroups" => {
-                let listing = self.list_pages().await?;
-                let live = self
-                    .validate_live()
-                    .await?
-                    .ok_or_else(|| unsupported(method))?;
+                let (listing, live) = self.list_pages_with_live().await?;
+                let live = live.ok_or_else(|| unsupported(method))?;
                 match method {
                     "Browser.getTabs" => {
                         if let Some(tabs) = result["tabs"].as_array_mut() {
@@ -1100,7 +1112,11 @@ impl BrowserView {
                     .as_i64()
                     .map(WindowId)
                     .ok_or_else(|| unsupported(method))?;
-                self.validate_window(window).await?;
+                if let Some(live) = &prepaid_live {
+                    validate_window_in_live(live, window)?;
+                } else {
+                    self.validate_window(window).await?;
+                }
                 if let Ok(Some(scope)) = self.effective_scope()
                     && scope.placement_window.is_none()
                 {

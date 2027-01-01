@@ -276,6 +276,16 @@ impl TransferState {
     /// Returns whether this call installed interception. A borrowed user page restores only
     /// its own lease; pages created by the agent keep interception for subsequent actions.
     pub(crate) async fn intercept(&self, session: &ProtocolSession) -> Result<bool, CoreError> {
+        Ok(self.intercept_work(session).await?.0)
+    }
+
+    /// [`Self::intercept`] plus whether this call awaited any native endpoint command. Callers
+    /// that can reuse their post-scope tab read when admission performed no native work need
+    /// the distinction; promotion to permanent ownership still always runs.
+    pub(crate) async fn intercept_work(
+        &self,
+        session: &ProtocolSession,
+    ) -> Result<(bool, bool), CoreError> {
         let id = chooser_session(session)?;
         // Promotion to permanent ownership is ordered with last-borrower restoration.
         let turns = self.turns(id);
@@ -290,7 +300,7 @@ impl TransferState {
         &self,
         session: &ProtocolSession,
         parent: Option<&SessionId>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(bool, bool), CoreError> {
         let id = chooser_session(session)?;
         // Setup and restoration share the tab's setup turn: an attachment queued during
         // cleanup must recheck its parent after cleanup, never install a late child override
@@ -299,17 +309,19 @@ impl TransferState {
         let turns = self.turns(id);
         let _setup = turns.setup.lock().await;
         if parent.is_some_and(|parent| !self.lock().intercepted.contains_key(parent)) {
-            return Ok(false);
+            return Ok((false, false));
         }
         let installed = {
             let state = self.lock();
             !state.intercepted.contains_key(id) || state.setup_errors.contains_key(id)
         };
+        let mut touched = false;
         if installed {
             let cleanup = session.cancellation_endpoint();
             // Publish cleanup before awaiting the native acknowledgement. Cancellation can
             // drop this future after Chrome applies the override but before it replies.
             self.lock().intercepted.insert(id.clone(), cleanup.clone());
+            touched = true;
             let enabled = session
                 .send_value(
                     "Page.setInterceptFileChooserDialog",
@@ -364,6 +376,7 @@ impl TransferState {
                 .with_epoch_guard(session.cancellation_endpoint().epoch_guard().cloned());
             // A child frame whose session is gone holds no chooser, so it is forgotten rather
             // than failing its page: left in place, it would fail every later attachment.
+            touched = true;
             match endpoint.send_value("Page.enable", json!({})).await {
                 Err(error) if session_gone(&error) => {
                     self.forget_session(&child);
@@ -391,7 +404,7 @@ impl TransferState {
             self.lock().setup_errors.remove(&child);
         }
         self.lock().setup_errors.remove(id);
-        Ok(installed)
+        Ok((installed, touched))
     }
 
     pub(crate) async fn restore(&self, root: &SessionId) -> Result<(), CoreError> {
