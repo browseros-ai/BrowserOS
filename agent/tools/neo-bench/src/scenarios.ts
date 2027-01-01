@@ -28,6 +28,11 @@ export interface Scenario {
   kind?: 'run' | 'tools_list'
   /** Needs a real browser page (skipped with --no-browser). */
   needsBrowser?: boolean
+  /**
+   * Memory stress scenario: excluded from the default latency catalogue so latency baselines
+   * stay comparable. Run with `--memory-only`, `--include-memory-only`, or an explicit `--only`.
+   */
+  memoryOnly?: boolean
   setup?: ScriptStep[]
   steps: ScriptStep[]
   teardown?: ScriptStep[]
@@ -463,6 +468,152 @@ export const SCENARIOS: Scenario[] = [
       {
         label: 'find_page',
         code: `${taskPrefix} const p = neo.findPage('data:text/html'); return p ? p.tabId > 0 : false`,
+      },
+    ],
+    teardown: tablePage.teardown,
+  },
+  // ---------------------------------------------------------- memory-only stress scenarios
+  {
+    id: 'memory.alloc_peak',
+    group: 'memory',
+    memoryOnly: true,
+    title: 'JS heap peak: retain 32 MiB of strings',
+    description:
+      'Allocates and retains 16 x 2 MiB strings inside one run, then drops them at run end: measures JS active heap peak and realm teardown.',
+    note: 'Memory-only scenario; excluded from the default latency catalogue.',
+    steps: [
+      {
+        label: 'alloc_peak',
+        code: `const chunks = []; for (let i = 0; i < 16; i++) chunks.push('x'.repeat(2 * 1024 * 1024)); return chunks.length`,
+      },
+    ],
+  },
+  {
+    id: 'memory.alloc_churn',
+    group: 'memory',
+    memoryOnly: true,
+    title: 'JS heap churn: repeated 2 MiB allocations',
+    description:
+      'Allocates and replaces a 2 MiB string 32 times in one run: allocator reuse and RSS retention under churn.',
+    note: 'Memory-only scenario; excluded from the default latency catalogue.',
+    steps: [
+      {
+        label: 'alloc_churn',
+        code: `let total = 0; for (let i = 0; i < 32; i++) { const chunk = 'a'.repeat(2 * 1024 * 1024); total += chunk.length } return total`,
+      },
+    ],
+  },
+  {
+    id: 'memory.large_result',
+    group: 'memory',
+    memoryOnly: true,
+    title: 'Large result envelope (~150 KB)',
+    description:
+      'Returns a ~150 KB string: result fitting, reply copy and JSON encoding retention inside the per-run caps.',
+    note: 'Memory-only scenario; excluded from the default latency catalogue.',
+    steps: [
+      {
+        label: 'large_result',
+        code: `const rows = []; for (let i = 0; i < 1500; i++) rows.push('row-' + i + '-' + 'y'.repeat(80)); return rows.join('\\n')`,
+      },
+    ],
+  },
+  {
+    id: 'memory.trace_ops',
+    group: 'memory',
+    memoryOnly: true,
+    title: 'Trace operation churn: 80 task ops',
+    description:
+      'Creates and closes 40 tasks in one run (80 SDK operations): trace writer open-run maps and operation backlogs under churn.',
+    note: 'Memory-only scenario; excluded from the default latency catalogue.',
+    steps: [
+      {
+        label: 'trace_ops',
+        code: `let n = 0; for (let i = 0; i < 40; i++) { const t = await neo.createTask('bench-mem-' + i); await t.close(); n++ } return n`,
+      },
+    ],
+  },
+  {
+    id: 'memory.task_churn',
+    group: 'memory',
+    memoryOnly: true,
+    title: 'Task registry churn: 200 create/close cycles',
+    description:
+      'Creates and closes 200 tasks: task book, holder feed and trace operation retention return to steady state.',
+    note: 'Memory-only scenario; excluded from the default latency catalogue.',
+    steps: [
+      {
+        label: 'task_churn',
+        code: `let n = 0; for (let i = 0; i < 200; i++) { const t = await neo.createTask('mem-churn-' + i); await t.close(); n++ } return n`,
+      },
+    ],
+  },
+  {
+    id: 'memory.tab_churn',
+    group: 'memory',
+    memoryOnly: true,
+    needsBrowser: true,
+    title: 'Tab/session churn: 50 open/close cycles',
+    description:
+      'Opens and closes 50 tabs in one run: tab registry maps, page caches and CDP target teardown under churn.',
+    note: 'Memory-only browser scenario; excluded from the default latency catalogue.',
+    steps: [
+      {
+        label: 'tab_churn',
+        code: `let n = 0; for (let i = 0; i < 50; i++) { const p = await context.newPage(); await p.close(); n++ } return n`,
+      },
+    ],
+  },
+  {
+    id: 'memory.dom_snapshot',
+    group: 'memory',
+    memoryOnly: true,
+    needsBrowser: true,
+    title: 'Large DOM and ariaSnapshot',
+    description:
+      'Appends 3,000 table rows to the page, then takes an ariaSnapshot: snapshot construction and result fitting under a large DOM.',
+    note: 'Memory-only browser scenario; excluded from the default latency catalogue.',
+    setup: tablePage.setup,
+    steps: [
+      {
+        label: 'large_snapshot',
+        code: `${taskPrefix} await page.evaluate(() => { const table = document.createElement('table'); for (let i = 0; i < 3000; i++) { const row = document.createElement('tr'); row.innerHTML = '<td>Row ' + i + '</td><td><a href="#item-' + i + '">Item ' + i + '</a></td><td>Value ' + i + '</td>'; table.appendChild(row) } document.body.appendChild(table); return true }); return (await page.ariaSnapshot()).length`,
+      },
+    ],
+    teardown: tablePage.teardown,
+  },
+  {
+    id: 'memory.screenshot_stress',
+    group: 'memory',
+    memoryOnly: true,
+    needsBrowser: true,
+    title: 'Trace screenshot stress: 6 captures',
+    description:
+      'Takes six page screenshots in one run with trace screenshots per operation: camera queue, encode buffers and answer retention.',
+    note: 'Memory-only browser scenario; excluded from the default latency catalogue.',
+    setup: tablePage.setup,
+    steps: [
+      {
+        label: 'screenshots',
+        code: `${taskPrefix} let n = 0; for (let i = 0; i < 6; i++) { await page.screenshot(); n++ } return n`,
+      },
+    ],
+    teardown: tablePage.teardown,
+  },
+  {
+    id: 'memory.cdp_large_frame',
+    group: 'memory',
+    memoryOnly: true,
+    needsBrowser: true,
+    title: 'Large CDP Runtime.evaluate reply (4 MiB)',
+    description:
+      'Evaluates a script returning a 4 MiB string from the page: one large CDP WebSocket frame through the reader and reply path.',
+    note: 'Memory-only browser scenario; excluded from the default latency catalogue.',
+    setup: tablePage.setup,
+    steps: [
+      {
+        label: 'large_frame',
+        code: `${taskPrefix} const size = await page.evaluate(() => 'x'.repeat(4 * 1024 * 1024)); return size.length`,
       },
     ],
     teardown: tablePage.teardown,

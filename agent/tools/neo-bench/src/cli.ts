@@ -33,6 +33,9 @@ Options:
   --timeout <ms>             Per-request timeout (default 120000)
   --host-api <url>           Neo host API base for per-operation trace breakdown
   --host-token-file <path>   Bearer token file for --host-api
+  --memory-url <url>         neo-bench-server memory endpoint (default: $NEO_BENCH_MEMORY_URL)
+  --memory-only              Run only the memory stress scenarios (excluded by default)
+  --include-memory-only      Add the memory stress scenarios to the normal catalogue
   --json <path>              Write the JSON report
   --md <path>                Write the Markdown report
   --label <text>             Report title suffix (e.g. "upstream main d14b96e48")
@@ -66,6 +69,9 @@ const { values: args } = parseArgs({
     timeout: { type: 'string' },
     'host-api': { type: 'string' },
     'host-token-file': { type: 'string' },
+    'memory-url': { type: 'string' },
+    'memory-only': { type: 'boolean', default: false },
+    'include-memory-only': { type: 'boolean', default: false },
     json: { type: 'string' },
     md: { type: 'string' },
     label: { type: 'string' },
@@ -160,6 +166,20 @@ if (args['host-api']) {
   process.exit(2)
 }
 
+const memoryUrl = args['memory-url'] ?? process.env.NEO_BENCH_MEMORY_URL
+if (args['memory-only'] && args['include-memory-only']) {
+  console.error('neo-bench: --memory-only and --include-memory-only are exclusive')
+  process.exit(2)
+}
+if (args['memory-only'] && parallelMode) {
+  console.error('neo-bench: --memory-only runs the scenario catalogue, not --parallel')
+  process.exit(2)
+}
+if (memoryUrl && !/^https?:\/\//.test(memoryUrl)) {
+  console.error(`neo-bench: --memory-url must be an http(s) URL, got ${memoryUrl}`)
+  process.exit(2)
+}
+
 const mock = args.mock
 const mockServer = mock
   ? startMockServer({
@@ -199,6 +219,9 @@ try {
     noBrowser: args['no-browser'] || mock,
     vars: {},
     hostApi,
+    memoryUrl,
+    memoryOnly: args['memory-only'],
+    includeMemoryOnly: args['include-memory-only'],
     concurrency: parallelMode ? 1 : numberArg('concurrency', 1),
     parallel: parallelMode,
     parallelLevels: parallelMode ? levels : undefined,

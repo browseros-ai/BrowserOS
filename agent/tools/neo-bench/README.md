@@ -15,10 +15,15 @@ bun src/cli.ts --mock --runs 5 --md /tmp/mock-bench.md
 
 # 2. Offline real neo-server over its fake browser (Rust crate in ../crates/neo-sdk/tools/neo-bench-server)
 cargo run --release --manifest-path ../../crates/neo-sdk/tools/neo-bench-server/Cargo.toml
-# prints {"mcpUrl":"http://127.0.0.1:<port>/mcp","hostApi":"...","hostTokenFile":"..."}
+# prints {"mcpUrl":"http://127.0.0.1:<port>/mcp","hostApi":"...","hostTokenFile":"...","memoryUrl":"http://127.0.0.1:<port>/memory"}
 bun src/cli.ts --url http://127.0.0.1:<port>/mcp --no-browser \
   --host-api http://127.0.0.1:<hostport> --host-token-file /tmp/.../host-token \
+  --memory-url http://127.0.0.1:<memport>/memory \
   --runs 20 --json out/offline.json --md out/offline.md
+
+# 2b. Memory-only stress scenarios (JS heap/task/trace churn, plus browser tab/DOM/CDP stress)
+bun src/cli.ts --url http://127.0.0.1:<port>/mcp --memory-only --no-browser \
+  --memory-url http://127.0.0.1:<memport>/memory --runs 5 --md out/memory.md
 
 # 3. A running Neo (BrowserOS desktop app or `neo-server` on :9200)
 bun src/cli.ts --url http://127.0.0.1:9200/mcp --runs 20 --warmup 5 \
@@ -26,7 +31,8 @@ bun src/cli.ts --url http://127.0.0.1:9200/mcp --runs 20 --warmup 5 \
 
 # 4. Parallel concurrency sweep (fixed iterations per level, independent MCP clients)
 bun src/cli.ts --url http://127.0.0.1:<port>/mcp --no-browser --parallel \
-  --levels 1,2,4,8,16 --par-runs 24 --json out/parallel.json --md out/parallel.md
+  --levels 1,2,4,8,16 --par-runs 24 --memory-url http://127.0.0.1:<memport>/memory \
+  --json out/parallel.json --md out/parallel.md
 # (--concurrency 1,2,4,8,16 is accepted as the levels list when --parallel is set)
 ```
 
@@ -62,6 +68,9 @@ task names and closes them in teardown.
 | `--par-runs` | `max(runs,16)` | fixed scenario iterations per parallel level (same total work at every level) |
 | `--timeout` | `120000` | per-request timeout in ms |
 | `--host-api` + `--host-token-file` | off | fetch `GET /v1/runs/{id}?wait=5` for server-side operation breakdown |
+| `--memory-url` | `$NEO_BENCH_MEMORY_URL` | `memoryUrl` printed by `neo-bench-server`; resets/collects its memory window around each scenario or parallel level |
+| `--memory-only` | off | run only `memoryOnly` stress scenarios (not valid with `--parallel`) |
+| `--include-memory-only` | off | add the `memoryOnly` stress scenarios to the normal catalogue (exclusive with `--memory-only`) |
 | `--json` / `--md` | stdout | report files (parent dirs created) |
 | `--label` | none | suffix in report title |
 | `--keep-samples` | off | include per-iteration call records in JSON |
@@ -89,6 +98,20 @@ task names and closes them in teardown.
   concurrency-1 reference (throughput speedup, parallel efficiency %, per-call latency overhead
   %, wall-time saved %). With `--host-api` each level also samples up to 8 runs for server vs
   client overhead and SDK operation durations.
+- **Memory** (with `--memory-url`) — `neo-bench-server` samples its own process (`/proc/self`
+  RSS, `VmHWM`, anon/file, threads/fds, `smaps_rollup` Pss/Anonymous/Private_Dirty, cgroup
+  `memory.current`/`memory.peak`) and Neo's `/v1/metrics` gauges every
+  `NEO_BENCH_MEMORY_INTERVAL_MS` (default 200 ms) off the request path; for the benchmark process
+  only, Neo's own gauge snapshot cadence (`NEO_MEMORY_SAMPLE_INTERVAL_MS`, production default
+  5000 ms) is aligned to that same interval so `/v1/metrics` shows fresh gauges, and the memory
+  endpoint takes a fresh sample on reset/read so baselines and peaks do not trail the wall. The client resets the
+  server's window before measured work and reads it after, reporting baseline/peak RSS and delta,
+  peak cgroup, JS heap active/ready peaks, realm/run and queue depths (JS runs queued, confirm
+  queue, holder feed, request ledger), pressure state, and refused-busy/OOM/transition/error
+  counts per scenario and per parallel level, plus a report-level rollup. Latency measurement is
+  untouched. Fields are present in JSON (`ScenarioResult.memory`, `ParallelLevelResult.memory`,
+  `RunReport.memory`) only when `--memory-url` is supplied; requests to the memory endpoint fail
+  soft (the benchmark still reports latency).
 
 JSON output is the same data in machine-readable form (`RunReport` in `src/runner.ts`,
 `ParallelReport` in `src/parallel.ts`). Old runs (without `--parallel`) keep the previous JSON
@@ -118,6 +141,7 @@ Initial scenario groups:
 | `snapshot` | default, full, `ariaSnapshot` delta, links/URLs extraction |
 | `chain.*` vs `macro.*` | nav+snapshot, look→act→look, form fill, table extraction, link extraction |
 | `macro.find_page` | locate a tab by title/url across tasks |
+| `memory` | `memoryOnly` stress scenarios excluded from the default latency catalogue: `alloc_peak`, `alloc_churn`, `large_result`, `trace_ops`, `task_churn` (browser-free), plus browser-only `tab_churn`, `dom_snapshot`, `screenshot_stress`, `cdp_large_frame`. Run with `--memory-only`, `--include-memory-only`, or an explicit `--only memory.…` |
 
 ### Parallel scenarios (`--parallel`)
 
