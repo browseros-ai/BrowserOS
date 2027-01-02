@@ -138,8 +138,10 @@ function keptRef(node: AriaNodeJSON): boolean {
 /** 3,000 tokens: the longest text form returned when the script did not choose. */
 const TEXT_LIMIT_CHARS = 3_000 * CHARS_PER_TOKEN
 export const DEFAULT_MAX_TOKENS = 8_000
-/** A nameless control's own text, or a link's url label, is clipped to this without text. */
+/** A nameless control's own text is clipped to this without text, a link's url label always. */
 const OWN_TEXT_CLIP = 80
+/** A url label's clip keeps this many units of its end, where sibling links differ (a sku, an id, a slug). */
+const URL_CLIP_TAIL = 35
 /** Past this many options, a native select lists only its selected ones without text. */
 const LONG_SELECT = 12
 /**
@@ -634,10 +636,13 @@ class Printer {
       if (own !== '' && own !== node.name) value = own
     } else if (!node.name) {
       // A link with no words of its own still says where it goes, unless its `/url` line does.
-      const label =
-        ownText(node, this.inert) ||
-        (node.role === 'link' && !this.urls ? (node.url ?? '') : '')
-      if (label !== '') value = text ? label : clip(label, OWN_TEXT_CLIP)
+      // That url is clipped in every form, at its middle: it is not the page's text, a site's long
+      // cursor urls (DoorDash's nav links) made up a third of a text snapshot, and sibling links
+      // differ at their ends. `urls: true` prints each one whole.
+      const own = ownText(node, this.inert)
+      if (own !== '') value = text ? own : clip(own, OWN_TEXT_CLIP)
+      else if (node.role === 'link' && !this.urls && node.url)
+        value = clipMiddle(node.url, OWN_TEXT_CLIP)
     }
     const line = copy(node, { ref: true, urls: this.urls, text: value, hidden })
     const choices =
@@ -872,6 +877,19 @@ function clip(text: string, length: number): string {
   const last = text.charCodeAt(length - 1)
   if (last >= 0xd800 && last <= 0xdbff) length--
   return `${text.slice(0, length).trimEnd()}…`
+}
+
+/** `text` cut to `length` units at its middle: its start, "…", then its last `URL_CLIP_TAIL` units. */
+function clipMiddle(text: string, length: number): string {
+  if (text.length <= length) return text
+  let head = length - URL_CLIP_TAIL
+  let from = text.length - URL_CLIP_TAIL
+  // A lone surrogate cannot cross the JSON bridge that keeps the delta baseline.
+  const last = text.charCodeAt(head - 1)
+  if (last >= 0xd800 && last <= 0xdbff) head--
+  const first = text.charCodeAt(from)
+  if (first >= 0xdc00 && first <= 0xdfff) from++
+  return `${text.slice(0, head)}…${text.slice(from)}`
 }
 
 function partialComment(partial: PartialFrame): string {
