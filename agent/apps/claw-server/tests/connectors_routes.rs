@@ -1,6 +1,6 @@
-//! Acceptance tests for the ten `/api/v1/connectors*` cockpit HTTP routes (design section 9)
+//! Acceptance tests for the eight `/api/v1/connectors*` cockpit HTTP routes (proxy-only)
 //! and `/api/v1/help/events` request notifications, driven through `build_router(state)` with
-//! `oneshot` against the in-memory `Synthetic` provider (no live provider calls, no real keys).
+//! `oneshot` against the in-memory `Synthetic` provider (no live provider calls, no personal keys).
 
 use axum::{
     Router,
@@ -11,8 +11,8 @@ use browseros_core::TabId;
 use claw_api::models::{
     ApiError, ConnectorAccess, ConnectorAccountStatus, ConnectorAddAccountPolicy,
     ConnectorConnectPolicy, ConnectorEndedRequestStatus, ConnectorIdentityQuestion,
-    ConnectorRequestPauseReason, ConnectorRequestStatus, ConnectorsCatalog, ConnectorsKeySource,
-    ConnectorsOverview, ConnectorsSetupConflictError, ConnectorsSetupState,
+    ConnectorRequestPauseReason, ConnectorRequestStatus, ConnectorsCatalog, ConnectorsHostedState,
+    ConnectorsOverview, ConnectorsSetupState,
 };
 use claw_server::{
     AppState, build_router,
@@ -23,13 +23,14 @@ use claw_server::{
     },
     ids::SessionId,
     services::{
-        billing::{Billing, Secret},
+        billing::Billing,
         connectors::{
             Access, AccountId, ConnectAsk, ConnectorInfo, Connectors, Deps, FakePersonTabs,
             PlanRules, ProviderAccount, ProviderAccountId, ProviderAccountStatus, ProviderError,
-            RULES, SYNTHETIC_DEFAULT_KEY, Tier, Waits,
+            RULES, Tier, Waits,
             provider::synthetic::{
-                DEFAULT_PROJECT, RecordedRequest, Synthetic, SyntheticLinkOutcome,
+                DEFAULT_HOSTED_USER, DEFAULT_PROJECT, RecordedRequest, Synthetic,
+                SyntheticLinkOutcome,
             },
             reviewed::FEATURED_CONNECTORS,
         },
@@ -59,6 +60,7 @@ struct DefaultServer {
 struct SyntheticServer {
     router: Router,
     connectors: Arc<Connectors>,
+    billing: Billing,
     synthetic: Synthetic,
     tabs: Arc<FakePersonTabs>,
     cancel: CancellationToken,
@@ -113,7 +115,7 @@ async fn default_server() -> anyhow::Result<DefaultServer> {
 async fn synthetic_server(
     rules: PlanRules,
     waits: Waits,
-    env_key: Option<Secret>,
+    ultrafast: bool,
 ) -> anyhow::Result<SyntheticServer> {
     let dir = tempfile::tempdir()?;
     let mut state =
@@ -122,19 +124,18 @@ async fn synthetic_server(
     let data_dir = dir.path().join("connectors-data");
     tokio::fs::create_dir_all(&data_dir).await?;
     let db = Database::open(data_dir.join("connectors.sqlite")).await?;
+    let billing = Billing::for_test(ultrafast);
     let synthetic = Synthetic::with_default_fixture();
     let tabs = Arc::new(FakePersonTabs::new());
     let cancel = CancellationToken::new();
     let connectors = Arc::new(Connectors::new(Deps {
         db,
-        data_dir,
         tabs: tabs.clone(),
-        billing: Billing::default(),
+        billing: billing.clone(),
         rules,
         waits,
-        provider_factory: synthetic.factory(),
+        hosted_provider_factory: Some(synthetic.hosted_factory()),
         cancel: cancel.clone(),
-        env_key,
         read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
     }));
     state.connectors = connectors.clone();
@@ -142,6 +143,7 @@ async fn synthetic_server(
     Ok(SyntheticServer {
         router,
         connectors,
+        billing,
         synthetic,
         tabs,
         cancel,
@@ -151,26 +153,16 @@ async fn synthetic_server(
 
 impl SyntheticServer {
     async fn new() -> anyhow::Result<Self> {
-        synthetic_server(RULES, fast_waits(), None).await
+        synthetic_server(RULES, fast_waits(), true).await
     }
 
-    async fn save_key(&self, key: &str) -> anyhow::Result<ConnectorsOverview> {
-        let reply = send(
-            &self.router,
-            "PUT",
-            "/api/v1/connectors/setup",
-            &[("origin", COCKPIT_ORIGIN)],
-            Some(json!({ "key": key })),
-        )
-        .await?;
-        assert_eq!(
-            reply.status,
-            StatusCode::OK,
-            "save_key failed: {}",
-            reply.text()
-        );
-        assert_no_secrets(&reply.bytes, &[key]);
-        Ok(serde_json::from_slice(&reply.bytes)?)
+    async fn unentitled() -> anyhow::Result<Self> {
+        synthetic_server(RULES, fast_waits(), false).await
+    }
+
+    async fn set_ultrafast(&self, enabled: bool) {
+        self.billing.set_ultrafast_for_test(enabled).await;
+        self.connectors.sync_with_plan().await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -184,12 +176,11 @@ impl SyntheticServer {
         access: Access,
         needs_sign_in: bool,
     ) -> anyhow::Result<(AccountId, ProviderAccountId)> {
-        let user_id = self.connectors.provider_user_id().await;
         let local_id = AccountId::generate();
         let provider_id = ProviderAccountId::generate();
         self.synthetic.add_account(
             DEFAULT_PROJECT,
-            user_id,
+            DEFAULT_HOSTED_USER,
             ProviderAccount {
                 id: provider_id.clone(),
                 connector: connector.to_string(),
@@ -359,13 +350,13 @@ async fn next_help_version(body: &mut axum::body::BodyDataStream) -> anyhow::Res
 }
 
 // =========================================================================
-// 1. Default AppState (no key saved) + GET trusted-origin rule + 503 on mutations
+// 1. Default AppState (unconfigured) + GET trusted-origin rule + 404 on removed
+//    /setup routes + 503 on mutations
 // =========================================================================
 
 #[tokio::test]
-async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutations()
--> anyhow::Result<()> {
-    // Exercise the untouched default AppState.connectors instance constructed by ticket 04.
+async fn unconfigured_serves_not_set_up_404s_setup_and_503s_mutations() -> anyhow::Result<()> {
+    // Exercise the untouched default AppState.connectors instance constructed with no worker URL.
     let server = default_server().await?;
     let expected: ConnectorsOverview = serde_json::from_str(NOT_SET_UP_FIXTURE)?;
 
@@ -401,6 +392,11 @@ async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutat
         );
         let actual: ConnectorsOverview = serde_json::from_slice(&reply.bytes)?;
         assert_eq!(actual, expected, "{label}");
+        assert!(
+            serde_json::from_slice::<Value>(&reply.bytes)?
+                .get("keySource")
+                .is_none()
+        );
     }
 
     for (label, headers) in [
@@ -424,7 +420,17 @@ async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutat
         assert_eq!(err.code, "forbidden", "{label}");
     }
 
-    // DELETE /setup works even when no key is saved.
+    // Personal-key setup routes no longer exist in proxy-only mode.
+    let put_setup = send(
+        &server.router,
+        "PUT",
+        "/api/v1/connectors/setup",
+        &[("origin", COCKPIT_ORIGIN)],
+        Some(json!({ "key": "cmp_removed" })),
+    )
+    .await?;
+    assert_eq!(put_setup.status, StatusCode::NOT_FOUND);
+
     let del_setup = send(
         &server.router,
         "DELETE",
@@ -433,12 +439,9 @@ async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutat
         None,
     )
     .await?;
-    assert_eq!(del_setup.status, StatusCode::OK);
-    let del_ov: ConnectorsOverview = serde_json::from_slice(&del_setup.bytes)?;
-    assert_eq!(del_ov.setup, ConnectorsSetupState::NotSetUp);
-    assert_eq!(del_ov.key_source, ConnectorsKeySource::None);
+    assert_eq!(del_setup.status, StatusCode::NOT_FOUND);
 
-    // Every other state-changing route answers 503 not_set_up while no key is saved.
+    // Every state-changing connector route answers 503 not_set_up while unconfigured.
     let non_setup_mutations: &[(&str, &str, Option<Value>)] = &[
         (
             "POST",
@@ -477,20 +480,19 @@ async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutat
         assert_eq!(
             reply.status,
             StatusCode::SERVICE_UNAVAILABLE,
-            "{method} {uri} without key must answer 503"
+            "{method} {uri} while unconfigured must answer 503"
         );
         let err: ApiError = serde_json::from_slice(&reply.bytes)?;
         assert_eq!(err.code, "not_set_up", "{method} {uri}");
         assert!(err.request_id.is_some(), "{method} {uri}");
     }
 
-    // With synthetic provider and no key saved: PUT /setup works immediately without restart,
-    // and non-setup routes answer 503 beforehand and work immediately after.
-    let synth = SyntheticServer::new().await?;
-    assert_eq!(
-        synth.get_overview(None).await?.setup,
-        ConnectorsSetupState::NotSetUp
-    );
+    // With hosted factory and no Ultrafast plan: routes answer 503 beforehand and work
+    // immediately once Ultrafast activates without restart.
+    let synth = SyntheticServer::unentitled().await?;
+    let ov_before = synth.get_overview(None).await?;
+    assert_eq!(ov_before.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_before.hosted, ConnectorsHostedState::NeedsPlan);
     let before = send(
         &synth.router,
         "POST",
@@ -510,9 +512,10 @@ async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutat
         "not_set_up"
     );
 
-    let saved = synth.save_key(SYNTHETIC_DEFAULT_KEY).await?;
-    assert_eq!(saved.setup, ConnectorsSetupState::Ready);
-    assert_eq!(saved.key_source, ConnectorsKeySource::Page);
+    synth.set_ultrafast(true).await;
+    let ov_after_plan = synth.get_overview(None).await?;
+    assert_eq!(ov_after_plan.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ov_after_plan.hosted, ConnectorsHostedState::On);
 
     let after = send(
         &synth.router,
@@ -537,14 +540,13 @@ async fn no_key_saved_serves_not_set_up_allows_setup_routes_and_503s_other_mutat
 }
 
 // =========================================================================
-// 2. Origin gating blocks all 8 mutation routes BEFORE handlers or provider run
+// 2. Origin gating blocks all 6 mutation routes BEFORE handlers or provider run
 // =========================================================================
 
 #[tokio::test]
 async fn every_state_changing_connector_route_refuses_bad_origins_before_handler_runs()
 -> anyhow::Result<()> {
     let s = SyntheticServer::new().await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
     let (acc_id, _) = s
         .seed_account(
             "gmail",
@@ -586,12 +588,6 @@ async fn every_state_changing_connector_route_refuses_bad_origins_before_handler
     let address_uri = format!("/api/v1/connectors/accounts/{}/address", acc_id.as_str());
 
     let mutations: Vec<(&str, &str, Option<Value>)> = vec![
-        (
-            "PUT",
-            "/api/v1/connectors/setup",
-            Some(json!({ "key": SYNTHETIC_DEFAULT_KEY })),
-        ),
-        ("DELETE", "/api/v1/connectors/setup", None),
         (
             "POST",
             "/api/v1/connectors/requests",
@@ -690,7 +686,7 @@ async fn preflight_options_on_connector_mutations_respects_origin_rule() -> anyh
     let allowed = send(
         &server.router,
         "OPTIONS",
-        "/api/v1/connectors/setup",
+        "/api/v1/connectors/requests",
         &[("origin", COCKPIT_ORIGIN)],
         None,
     )
@@ -709,7 +705,7 @@ async fn preflight_options_on_connector_mutations_respects_origin_rule() -> anyh
         let denied = send(
             &server.router,
             "OPTIONS",
-            "/api/v1/connectors/setup",
+            "/api/v1/connectors/requests",
             headers,
             None,
         )
@@ -727,248 +723,69 @@ async fn preflight_options_on_connector_mutations_respects_origin_rule() -> anyh
 }
 
 // =========================================================================
-// 3. Setup: PUT/DELETE, rejected key, different project + replaceProject,
-//    env key override, and planted canary redaction across every response
+// 3. Hosted setup lifecycle: /setup returns 404, unreachable & plan transitions
 // =========================================================================
 
 #[tokio::test]
-async fn setup_key_lifecycle_errors_env_override_and_canary_redaction() -> anyhow::Result<()> {
-    const CANARY_A: &str = "sk_canary_proj_a_9f3c7e11";
-    const CANARY_B: &str = "sk_canary_proj_b_4d8a2b66";
-    const CANARY_BAD: &str = "sk_canary_rejected_00ffaa22";
-    const ALL_CANARIES: &[&str] = &[CANARY_A, CANARY_B, CANARY_BAD];
+async fn hosted_setup_lifecycle_404s_personal_key_routes_and_handles_unreachable()
+-> anyhow::Result<()> {
+    let s = SyntheticServer::unentitled().await?;
 
-    let s = SyntheticServer::new().await?;
-    s.synthetic.accept_key(CANARY_A, DEFAULT_PROJECT);
-    s.synthetic.accept_key(CANARY_B, "proj_other");
+    // PUT and DELETE /api/v1/connectors/setup return 404 in proxy-only mode.
+    for (method, body) in [
+        ("PUT", Some(json!({ "key": "cmp_rejected_ignored" }))),
+        ("DELETE", None),
+    ] {
+        let reply = send(
+            &s.router,
+            method,
+            "/api/v1/connectors/setup",
+            &[("origin", COCKPIT_ORIGIN)],
+            body,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} /setup");
+    }
 
-    // Malformed JSON carrying a canary key never echoes the key in the 400 body.
-    let malformed = send_raw(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(format!(
-            r#"{{"key":"{CANARY_BAD}","replaceProject":"not-a-bool"}}"#
-        )),
-    )
-    .await?;
-    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
-    assert_no_secrets(&malformed.bytes, ALL_CANARIES);
-
-    // Rejected key -> 422 key_rejected and NEVER answers ready.
-    let rejected = send(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": CANARY_BAD })),
-    )
-    .await?;
-    assert_eq!(rejected.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_no_secrets(&rejected.bytes, ALL_CANARIES);
-    let rej_err: ApiError = serde_json::from_slice(&rejected.bytes)?;
-    assert_eq!(rej_err.code, "key_rejected");
-    assert_eq!(
-        s.get_overview(None).await?.setup,
-        ConnectorsSetupState::NotSetUp
+    // Without Ultrafast: overview reports not_set_up + needs_plan and omits keySource.
+    let ov_unentitled = s.get_overview(None).await?;
+    assert_eq!(ov_unentitled.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_unentitled.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(
+        serde_json::to_value(&ov_unentitled)?
+            .get("keySource")
+            .is_none()
     );
 
-    // Blank key -> 422 key_rejected.
-    let blank = send(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": "   " })),
-    )
-    .await?;
-    assert_eq!(blank.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        serde_json::from_slice::<ApiError>(&blank.bytes)?.code,
-        "key_rejected"
-    );
+    // Activating Ultrafast flips overview to ready + on without restart.
+    s.set_ultrafast(true).await;
+    let ov_ready = s.get_overview(None).await?;
+    assert_eq!(ov_ready.setup, ConnectorsSetupState::Ready);
+    assert_eq!(ov_ready.hosted, ConnectorsHostedState::On);
+    assert!(serde_json::to_value(&ov_ready)?.get("keySource").is_none());
 
-    // Provider unreachable during PUT /setup -> 503 provider_unreachable; key not saved.
+    // Unreachable hosted relay/provider reports `setup: unreachable`, `hosted: on`.
     s.synthetic.set_unreachable(true);
-    let unreach = send(
+    let ov_unreach_reply = send(
         &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": CANARY_A })),
-    )
-    .await?;
-    assert_eq!(unreach.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_no_secrets(&unreach.bytes, ALL_CANARIES);
-    assert_eq!(
-        serde_json::from_slice::<ApiError>(&unreach.bytes)?.code,
-        "provider_unreachable"
-    );
-    assert_eq!(
-        s.get_overview(None).await?.setup,
-        ConnectorsSetupState::NotSetUp
-    );
-    s.synthetic.set_unreachable(false);
-
-    // Good key -> 200 setup: ready, keySource: page, no restart, no canary leaked.
-    let saved_reply = send(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": CANARY_A })),
-    )
-    .await?;
-    assert_eq!(saved_reply.status, StatusCode::OK);
-    assert_no_secrets(&saved_reply.bytes, ALL_CANARIES);
-    let saved_ov: ConnectorsOverview = serde_json::from_slice(&saved_reply.bytes)?;
-    assert_eq!(saved_ov.setup, ConnectorsSetupState::Ready);
-    assert_eq!(saved_ov.key_source, ConnectorsKeySource::Page);
-
-    // Seed two connected accounts under DEFAULT_PROJECT.
-    s.seed_account(
-        "gmail",
-        "work",
-        Some("work@example.test"),
-        true,
-        ProviderAccountStatus::Active,
-        Access::ReadAndChange,
-        false,
-    )
-    .await?;
-    s.seed_account(
-        "googlecalendar",
-        "work",
-        Some("work@example.test"),
-        true,
-        ProviderAccountStatus::Active,
-        Access::Read,
-        false,
-    )
-    .await?;
-
-    // Valid key from another project without replaceProject -> 409 different_project with accountCount: 2.
-    let diff = send(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": CANARY_B })),
-    )
-    .await?;
-    assert_eq!(diff.status, StatusCode::CONFLICT);
-    assert_no_secrets(&diff.bytes, ALL_CANARIES);
-    let diff_err: ConnectorsSetupConflictError = serde_json::from_slice(&diff.bytes)?;
-    assert_eq!(diff_err.code, "different_project");
-    assert_eq!(diff_err.account_count, Some(2));
-    assert!(diff_err.request_id.is_some());
-
-    // Original key still active, accounts still connected.
-    let still_a = s.get_overview(None).await?;
-    assert_eq!(still_a.setup, ConnectorsSetupState::Ready);
-    let gmail_a = still_a
-        .connectors
-        .iter()
-        .find(|c| c.id == "gmail")
-        .ok_or_else(|| anyhow::anyhow!("gmail missing"))?;
-    assert_eq!(
-        gmail_a.accounts[0].status,
-        ConnectorAccountStatus::Connected
-    );
-
-    // With replaceProject: true -> 200 ready, key kept, old accounts now read as expired.
-    let replaced = send(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": CANARY_B, "replaceProject": true })),
-    )
-    .await?;
-    assert_eq!(replaced.status, StatusCode::OK);
-    assert_no_secrets(&replaced.bytes, ALL_CANARIES);
-    let replaced_ov: ConnectorsOverview = serde_json::from_slice(&replaced.bytes)?;
-    assert_eq!(replaced_ov.setup, ConnectorsSetupState::Ready);
-    assert_eq!(replaced_ov.key_source, ConnectorsKeySource::Page);
-    let gmail_b = replaced_ov
-        .connectors
-        .iter()
-        .find(|c| c.id == "gmail")
-        .ok_or_else(|| anyhow::anyhow!("gmail missing"))?;
-    assert_eq!(gmail_b.accounts[0].status, ConnectorAccountStatus::Expired);
-
-    // DELETE /setup -> 200 setup: not_set_up, keySource: none.
-    let removed = send(
-        &s.router,
-        "DELETE",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        None,
-    )
-    .await?;
-    assert_eq!(removed.status, StatusCode::OK);
-    assert_no_secrets(&removed.bytes, ALL_CANARIES);
-    let removed_ov: ConnectorsOverview = serde_json::from_slice(&removed.bytes)?;
-    assert_eq!(removed_ov.setup, ConnectorsSetupState::NotSetUp);
-    assert_eq!(removed_ov.key_source, ConnectorsKeySource::None);
-
-    // Environment-supplied key: DELETE /setup keeps setup: ready and keySource: environment.
-    let env_server = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
-    let env_ov = env_server.get_overview(None).await?;
-    assert_eq!(env_ov.setup, ConnectorsSetupState::Ready);
-    assert_eq!(env_ov.key_source, ConnectorsKeySource::Environment);
-
-    let env_del = send(
-        &env_server.router,
-        "DELETE",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        None,
-    )
-    .await?;
-    assert_eq!(env_del.status, StatusCode::OK);
-    assert_no_secrets(&env_del.bytes, &[SYNTHETIC_DEFAULT_KEY]);
-    let env_del_ov: ConnectorsOverview = serde_json::from_slice(&env_del.bytes)?;
-    assert_eq!(env_del_ov.setup, ConnectorsSetupState::Ready);
-    assert_eq!(env_del_ov.key_source, ConnectorsKeySource::Environment);
-
-    // GET /api/v1/connectors reports `key_rejected` and `unreachable` setup states cleanly.
-    let bad_env = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(CANARY_BAD.to_string())),
-    )
-    .await?;
-    let bad_env_reply = send(
-        &bad_env.router,
         "GET",
         "/api/v1/connectors",
-        &[("sec-fetch-site", "none")],
+        &[("sec-fetch-site", "none"), ("cache-control", "no-cache")],
         None,
     )
     .await?;
-    assert_eq!(bad_env_reply.status, StatusCode::OK);
-    assert_no_secrets(&bad_env_reply.bytes, ALL_CANARIES);
-    let bad_env_ov: ConnectorsOverview = serde_json::from_slice(&bad_env_reply.bytes)?;
-    assert_eq!(bad_env_ov.setup, ConnectorsSetupState::KeyRejected);
-    assert_eq!(bad_env_ov.key_source, ConnectorsKeySource::Environment);
+    assert_eq!(ov_unreach_reply.status, StatusCode::OK);
+    let ov_unreach: ConnectorsOverview = serde_json::from_slice(&ov_unreach_reply.bytes)?;
+    assert_eq!(ov_unreach.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(ov_unreach.hosted, ConnectorsHostedState::On);
 
-    let unreach_env = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
-    unreach_env.synthetic.set_unreachable(true);
-    let unreach_env_ov = unreach_env.get_overview(None).await?;
-    assert_eq!(unreach_env_ov.setup, ConnectorsSetupState::Unreachable);
-    assert_eq!(unreach_env_ov.key_source, ConnectorsKeySource::Environment);
+    // Ending Ultrafast flips back to not_set_up + needs_plan with zero provider calls.
+    s.synthetic.set_unreachable(false);
+    s.set_ultrafast(false).await;
+    let ov_ended = s.get_overview(None).await?;
+    assert_eq!(ov_ended.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_ended.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(ov_ended.connectors.is_empty());
     Ok(())
 }
 
@@ -979,10 +796,7 @@ async fn setup_key_lifecycle_errors_env_override_and_canary_redaction() -> anyho
 
 #[tokio::test]
 async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> anyhow::Result<()> {
-    const CANARY_KEY: &str = "sk_canary_flow_key_77aa33cc";
     let s = SyntheticServer::new().await?;
-    s.synthetic.accept_key(CANARY_KEY, DEFAULT_PROJECT);
-    s.save_key(CANARY_KEY).await?;
 
     // A) Agent ask -> confirm { access, tabId } -> authorizing -> connected.
     s.synthetic.push_link_outcome(SyntheticLinkOutcome::Finish {
@@ -1020,7 +834,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(wrong_phase.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_no_secrets(&wrong_phase.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&wrong_phase.bytes, &[]);
 
     // Continue the agent's ask with { access, tabId }.
     let cont_reply = send(
@@ -1032,7 +846,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(cont_reply.status, StatusCode::OK, "{}", cont_reply.text());
-    assert_no_secrets(&cont_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&cont_reply.bytes, &[]);
     let cont_ov: ConnectorsOverview = serde_json::from_slice(&cont_reply.bytes)?;
     assert_eq!(
         cont_ov.request.as_ref().map(|r| r.status),
@@ -1149,7 +963,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(start_reply.status, StatusCode::OK, "{}", start_reply.text());
-    assert_no_secrets(&start_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&start_reply.bytes, &[]);
     let start_ov: ConnectorsOverview = serde_json::from_slice(&start_reply.bytes)?;
     let personal_req_id = start_ov
         .request
@@ -1211,7 +1025,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
         "{}",
         reopen_reply.text()
     );
-    assert_no_secrets(&reopen_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&reopen_reply.bytes, &[]);
     let reopen_ov: ConnectorsOverview = serde_json::from_slice(&reopen_reply.bytes)?;
     assert_eq!(
         reopen_ov.request.as_ref().map(|r| r.status),
@@ -1241,7 +1055,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
         "{}",
         restart_reply.text()
     );
-    assert_no_secrets(&restart_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&restart_reply.bytes, &[]);
     let restart_ov: ConnectorsOverview = serde_json::from_slice(&restart_reply.bytes)?;
     assert_eq!(
         restart_ov.request.as_ref().map(|r| r.status),
@@ -1261,7 +1075,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(cancel_reply.status, StatusCode::OK);
-    assert_no_secrets(&cancel_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&cancel_reply.bytes, &[]);
     let cancel_ov: ConnectorsOverview = serde_json::from_slice(&cancel_reply.bytes)?;
     assert!(cancel_ov.request.is_none());
     assert_eq!(
@@ -1280,7 +1094,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(dismiss_reply.status, StatusCode::OK);
-    assert_no_secrets(&dismiss_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&dismiss_reply.bytes, &[]);
     let dismiss_ov: ConnectorsOverview = serde_json::from_slice(&dismiss_reply.bytes)?;
     assert!(dismiss_ov.ended.is_none());
 
@@ -1344,7 +1158,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(recon_reply.status, StatusCode::OK, "{}", recon_reply.text());
-    assert_no_secrets(&recon_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&recon_reply.bytes, &[]);
     let recon_req_id = serde_json::from_slice::<ConnectorsOverview>(&recon_reply.bytes)?
         .request
         .ok_or_else(|| anyhow::anyhow!("missing reconnect request"))?
@@ -1394,7 +1208,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
             "{desc}: {}",
             reply.text()
         );
-        assert_no_secrets(&reply.bytes, &[CANARY_KEY]);
+        assert_no_secrets(&reply.bytes, &[]);
     }
     // Mixing sameAccount and tabId answers 400.
     let mixed_confirm = send(
@@ -1430,7 +1244,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
         "{}",
         sign_in_again.text()
     );
-    assert_no_secrets(&sign_in_again.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&sign_in_again.bytes, &[]);
     assert_eq!(count_links(&s.synthetic), links_before_sign_in_again + 1);
     assert!(!s.synthetic.has_account(&signed_in_before));
 
@@ -1454,7 +1268,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(same_reply.status, StatusCode::OK, "{}", same_reply.text());
-    assert_no_secrets(&same_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&same_reply.bytes, &[]);
     let same_ov: ConnectorsOverview = serde_json::from_slice(&same_reply.bytes)?;
     assert!(same_ov.request.is_none());
     let gcal_after_same = same_ov
@@ -1512,7 +1326,7 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
     )
     .await?;
     assert_eq!(diff_reply.status, StatusCode::OK, "{}", diff_reply.text());
-    assert_no_secrets(&diff_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&diff_reply.bytes, &[]);
     let diff_ov: ConnectorsOverview = serde_json::from_slice(&diff_reply.bytes)?;
     let gcal_after_diff = diff_ov
         .connectors
@@ -1581,15 +1395,14 @@ async fn connect_confirm_and_cancel_routes_cover_all_flows_and_error_rows() -> a
 }
 
 // =========================================================================
-// 5. Open request blocks PUT/DELETE /setup (409 request_open) and reserves
-//    its label against rename (409 label_taken)
+// 5. Open request reserves its label against rename (409 label_taken) and
+//    clears cleanly on plan loss
 // =========================================================================
 
 #[tokio::test]
-async fn open_request_blocks_setup_changes_and_reserves_label_against_rename() -> anyhow::Result<()>
+async fn open_request_reserves_label_against_rename_and_clears_on_plan_loss() -> anyhow::Result<()>
 {
     let s = SyntheticServer::new().await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
     let (personal_id, _) = s
         .seed_account(
             "gmail",
@@ -1622,35 +1435,6 @@ async fn open_request_blocks_setup_changes_and_reserves_label_against_rename() -
         .ok_or_else(|| anyhow::anyhow!("missing open request"))?
         .id;
 
-    // PUT /setup and DELETE /setup both answer 409 request_open.
-    let put_setup = send(
-        &s.router,
-        "PUT",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        Some(json!({ "key": SYNTHETIC_DEFAULT_KEY })),
-    )
-    .await?;
-    assert_eq!(put_setup.status, StatusCode::CONFLICT);
-    assert_eq!(
-        serde_json::from_slice::<ApiError>(&put_setup.bytes)?.code,
-        "request_open"
-    );
-
-    let del_setup = send(
-        &s.router,
-        "DELETE",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        None,
-    )
-    .await?;
-    assert_eq!(del_setup.status, StatusCode::CONFLICT);
-    assert_eq!(
-        serde_json::from_slice::<ApiError>(&del_setup.bytes)?.code,
-        "request_open"
-    );
-
     // Renaming `personal` to the open request's label `work` answers 409 label_taken.
     let rename_taken = send(
         &s.router,
@@ -1666,7 +1450,7 @@ async fn open_request_blocks_setup_changes_and_reserves_label_against_rename() -
         "label_taken"
     );
 
-    // Cancel the request: now rename to "work" and DELETE /setup both succeed.
+    // Cancel the request: now rename to "work" succeeds with zero provider requests.
     let cancel = send(
         &s.router,
         "POST",
@@ -1692,19 +1476,26 @@ async fn open_request_blocks_setup_changes_and_reserves_label_against_rename() -
         "rename must be strictly local with zero provider requests"
     );
 
-    let del_ok = send(
+    // Opening another request and then ending Ultrafast clears the open request cleanly.
+    let open2 = send(
         &s.router,
-        "DELETE",
-        "/api/v1/connectors/setup",
+        "POST",
+        "/api/v1/connectors/requests",
         &[("origin", COCKPIT_ORIGIN)],
-        None,
+        Some(json!({
+            "connector": "googlecalendar",
+            "label": "work",
+            "access": "read_and_change",
+            "tabId": COCKPIT_TAB.0
+        })),
     )
     .await?;
-    assert_eq!(del_ok.status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<ConnectorsOverview>(&del_ok.bytes)?.setup,
-        ConnectorsSetupState::NotSetUp
-    );
+    assert_eq!(open2.status, StatusCode::OK);
+    s.set_ultrafast(false).await;
+    let ov_after = s.get_overview(None).await?;
+    assert_eq!(ov_after.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_after.hosted, ConnectorsHostedState::NeedsPlan);
+    assert!(ov_after.request.is_none());
     Ok(())
 }
 
@@ -1715,10 +1506,7 @@ async fn open_request_blocks_setup_changes_and_reserves_label_against_rename() -
 
 #[tokio::test]
 async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result<()> {
-    const CANARY_KEY: &str = "sk_canary_accounts_88bb22dd";
     let s = SyntheticServer::new().await?;
-    s.synthetic.accept_key(CANARY_KEY, DEFAULT_PROJECT);
-    s.save_key(CANARY_KEY).await?;
 
     let (work_id, work_prov) = s
         .seed_account(
@@ -1757,7 +1545,7 @@ async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result
     )
     .await?;
     assert_eq!(renamed.status, StatusCode::OK);
-    assert_no_secrets(&renamed.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&renamed.bytes, &[]);
     assert!(s.synthetic.requests().is_empty());
     let renamed_ov: ConnectorsOverview = serde_json::from_slice(&renamed.bytes)?;
     let gmail = renamed_ov
@@ -1831,7 +1619,7 @@ async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result
     )
     .await?;
     assert_eq!(access_reply.status, StatusCode::OK);
-    assert_no_secrets(&access_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&access_reply.bytes, &[]);
     let access_ov: ConnectorsOverview = serde_json::from_slice(&access_reply.bytes)?;
     let work_acc = access_ov
         .connectors
@@ -1877,7 +1665,7 @@ async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result
     )
     .await?;
     assert_eq!(addr_reply.status, StatusCode::OK, "{}", addr_reply.text());
-    assert_no_secrets(&addr_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&addr_reply.bytes, &[]);
     assert_eq!(
         s.synthetic.run_count(),
         1,
@@ -1943,7 +1731,7 @@ async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result
     )
     .await?;
     assert_eq!(removing_reply.status, StatusCode::OK);
-    assert_no_secrets(&removing_reply.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&removing_reply.bytes, &[]);
     let removing_ov: ConnectorsOverview = serde_json::from_slice(&removing_reply.bytes)?;
     let rem_acc = removing_ov
         .connectors
@@ -1963,7 +1751,7 @@ async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result
     )
     .await?;
     assert_eq!(del_work.status, StatusCode::OK);
-    assert_no_secrets(&del_work.bytes, &[CANARY_KEY]);
+    assert_no_secrets(&del_work.bytes, &[]);
     let del_ov: ConnectorsOverview = serde_json::from_slice(&del_work.bytes)?;
     assert!(
         !del_ov
@@ -1976,20 +1764,14 @@ async fn account_routes_rename_access_address_and_disconnect() -> anyhow::Result
 }
 
 // =========================================================================
-// 7. Plan rule Ultrafast: 403 not_entitled on second account; list, reconnect,
-//    and disconnect still answer 200
+// 7. Plan loss: connect, reconnect, and disconnect fail closed (503 not_set_up)
+//    with zero provider calls, preserving local rows until the plan returns
 // =========================================================================
 
 #[tokio::test]
-async fn plan_rule_ultrafast_refuses_second_account_with_403_while_list_and_disconnect_stay_200()
--> anyhow::Result<()> {
-    let gated = PlanRules {
-        use_connectors: Tier::Free,
-        extra_accounts: Tier::Ultrafast,
-        changes: Tier::Free,
-    };
-    let s = synthetic_server(gated, fast_waits(), None).await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
+async fn plan_loss_503s_mutations_and_preserves_accounts_until_plan_returns() -> anyhow::Result<()>
+{
+    let s = SyntheticServer::new().await?;
     let (work_id, _) = s
         .seed_account(
             "gmail",
@@ -2002,17 +1784,23 @@ async fn plan_rule_ultrafast_refuses_second_account_with_403_while_list_and_disc
         )
         .await?;
 
-    // Listing answers 200 and advertises addAccount: plan_required for gmail.
     let ov = s.get_overview(None).await?;
     let gmail = ov
         .connectors
         .iter()
         .find(|c| c.id == "gmail")
         .ok_or_else(|| anyhow::anyhow!("gmail missing"))?;
-    assert_eq!(gmail.add_account, ConnectorAddAccountPolicy::PlanRequired);
+    assert_eq!(gmail.add_account, ConnectorAddAccountPolicy::Allowed);
 
-    // Starting a second gmail account answers 403 not_entitled and hits no provider link.
+    // End Ultrafast entitlement: overview flips to not_set_up + needs_plan; connect, reconnect,
+    // and disconnect fail closed with 503 not_set_up and zero provider requests.
+    s.set_ultrafast(false).await;
     s.synthetic.clear_requests();
+
+    let ov_down = s.get_overview(None).await?;
+    assert_eq!(ov_down.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(ov_down.hosted, ConnectorsHostedState::NeedsPlan);
+
     let second = send(
         &s.router,
         "POST",
@@ -2026,12 +1814,48 @@ async fn plan_rule_ultrafast_refuses_second_account_with_403_while_list_and_disc
         })),
     )
     .await?;
-    assert_eq!(second.status, StatusCode::FORBIDDEN);
-    let err: ApiError = serde_json::from_slice(&second.bytes)?;
-    assert_eq!(err.code, "not_entitled");
-    assert_eq!(count_links(&s.synthetic), 0);
+    assert_eq!(second.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<ApiError>(&second.bytes)?.code,
+        "not_set_up"
+    );
 
-    // Disconnecting still answers 200 (never plan-gated).
+    let reconn = send(
+        &s.router,
+        "POST",
+        "/api/v1/connectors/requests",
+        &[("origin", COCKPIT_ORIGIN)],
+        Some(json!({
+            "accountId": work_id.as_str(),
+            "access": "read_and_change",
+            "tabId": COCKPIT_TAB.0
+        })),
+    )
+    .await?;
+    assert_eq!(reconn.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<ApiError>(&reconn.bytes)?.code,
+        "not_set_up"
+    );
+
+    let disc_down = send(
+        &s.router,
+        "DELETE",
+        &format!("/api/v1/connectors/accounts/{}", work_id.as_str()),
+        &[("origin", COCKPIT_ORIGIN)],
+        None,
+    )
+    .await?;
+    assert_eq!(disc_down.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<ApiError>(&disc_down.bytes)?.code,
+        "not_set_up"
+    );
+    assert_eq!(count_links(&s.synthetic), 0);
+    assert!(s.synthetic.requests().is_empty());
+
+    // Restore Ultrafast: saved account is preserved and disconnect now answers 200.
+    s.set_ultrafast(true).await;
     let disc = send(
         &s.router,
         "DELETE",
@@ -2059,7 +1883,6 @@ async fn plan_rule_ultrafast_refuses_second_account_with_403_while_list_and_disc
 #[tokio::test]
 async fn help_events_stream_emits_when_request_opens_changes_and_ends() -> anyhow::Result<()> {
     let s = SyntheticServer::new().await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
 
     let sse_response = s
         .router
@@ -2164,7 +1987,6 @@ async fn help_events_stream_emits_when_request_opens_changes_and_ends() -> anyho
 async fn idle_polling_makes_zero_provider_calls_and_non_featured_requested_connector_is_named()
 -> anyhow::Result<()> {
     let s = SyntheticServer::new().await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
 
     // Register a non-featured connector BEFORE warm-up (in catalog, yet not featured).
     s.synthetic.register_connector(ConnectorInfo {
@@ -2312,7 +2134,6 @@ fn count_links(synthetic: &Synthetic) -> usize {
 async fn foreground_refresh_honors_30s_ttl_and_recovers_from_unreachable_while_idle_stays_local()
 -> anyhow::Result<()> {
     let s = SyntheticServer::new().await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
     let (_acc_id, prov_id) = s
         .seed_account(
             "gmail",
@@ -2451,7 +2272,6 @@ async fn foreground_refresh_honors_30s_ttl_and_recovers_from_unreachable_while_i
 async fn partial_provider_outage_keeps_account_and_catalog_failures_independent()
 -> anyhow::Result<()> {
     let s = SyntheticServer::new().await?;
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
     let (_acc_id, prov_id) = s
         .seed_account(
             "gmail",
@@ -2715,7 +2535,6 @@ async fn catalog_returns_all_300_apps_ordered_without_accounts_or_key_metadata()
     let s = SyntheticServer::new().await?;
     let (provider_items, expected_non_featured) = make_300_provider_apps();
     s.synthetic.set_catalog(provider_items);
-    s.save_key(SYNTHETIC_DEFAULT_KEY).await?;
 
     // Seed an account and an open ask to verify catalog never carries accounts or request state.
     s.seed_account(
@@ -2751,7 +2570,7 @@ async fn catalog_returns_all_300_apps_ordered_without_accounts_or_key_metadata()
     )
     .await?;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-    assert_no_secrets(&reply.bytes, &[SYNTHETIC_DEFAULT_KEY]);
+    assert_no_secrets(&reply.bytes, &[]);
 
     // Check raw JSON shape: no request, ended, keySource, providerName, or per-app accounts.
     let raw: Value = serde_json::from_slice(&reply.bytes)?;
@@ -2817,13 +2636,8 @@ async fn catalog_returns_all_300_apps_ordered_without_accounts_or_key_metadata()
 #[tokio::test]
 async fn catalog_cache_freshness_respects_idle_six_hour_foreground_and_manual_retry()
 -> anyhow::Result<()> {
-    // Use env_key so the server starts configured with a cold catalog_cache.
-    let s = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    // Server starts entitled with a cold catalog_cache.
+    let s = synthetic_server(RULES, fast_waits(), true).await?;
     let (provider_items, _) = make_300_provider_apps();
     s.synthetic.set_catalog(provider_items);
 
@@ -2910,12 +2724,7 @@ async fn catalog_cache_freshness_respects_idle_six_hour_foreground_and_manual_re
 async fn catalog_unreachable_returns_200_with_cached_or_empty_list_and_reuses_cooldown_and_401()
 -> anyhow::Result<()> {
     // 1. Cold cache + unreachable provider -> 200, setup: unreachable, apps: [] (never 5xx).
-    let cold_server = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let cold_server = synthetic_server(RULES, fast_waits(), true).await?;
     cold_server.synthetic.set_unreachable(true);
 
     let cold_reply = send(
@@ -3080,9 +2889,11 @@ async fn catalog_unreachable_returns_200_with_cached_or_empty_list_and_reuses_co
     assert_eq!(spurious_cat.setup, ConnectorsSetupState::Unreachable);
     assert_eq!(spurious_cat.apps.len(), 3);
 
-    //    (b) catalog 401 when key is actually revoked -> KeyRejected + cached apps kept,
-    //        and subsequent retries send zero provider calls.
-    cold_server.synthetic.revoke_key(SYNTHETIC_DEFAULT_KEY);
+    //    (b) catalog 401 when accounts() also 401s stays Unreachable (no KeyRejected in
+    //        proxy-only mode), keeps cached apps, and respects cooldown for idle reads.
+    cold_server
+        .synthetic
+        .set_persistent_accounts_error(Some(ProviderError::Unauthorized));
     let rejected_401 = send(
         &cold_server.router,
         "GET",
@@ -3093,7 +2904,7 @@ async fn catalog_unreachable_returns_200_with_cached_or_empty_list_and_reuses_co
     .await?;
     assert_eq!(rejected_401.status, StatusCode::OK);
     let rejected_cat: ConnectorsCatalog = serde_json::from_slice(&rejected_401.bytes)?;
-    assert_eq!(rejected_cat.setup, ConnectorsSetupState::KeyRejected);
+    assert_eq!(rejected_cat.setup, ConnectorsSetupState::Unreachable);
     assert_eq!(rejected_cat.apps.len(), 3);
 
     cold_server.synthetic.clear_requests();
@@ -3101,13 +2912,13 @@ async fn catalog_unreachable_returns_200_with_cached_or_empty_list_and_reuses_co
         &cold_server.router,
         "GET",
         "/api/v1/connectors/catalog",
-        &[("sec-fetch-site", "none"), ("cache-control", "no-cache")],
+        &[("sec-fetch-site", "none")],
         None,
     )
     .await?;
     assert_eq!(after_rejected.status, StatusCode::OK);
     let after_rejected_cat: ConnectorsCatalog = serde_json::from_slice(&after_rejected.bytes)?;
-    assert_eq!(after_rejected_cat.setup, ConnectorsSetupState::KeyRejected);
+    assert_eq!(after_rejected_cat.setup, ConnectorsSetupState::Unreachable);
     assert!(cold_server.synthetic.requests().is_empty());
 
     Ok(())
@@ -3116,9 +2927,14 @@ async fn catalog_unreachable_returns_200_with_cached_or_empty_list_and_reuses_co
 #[tokio::test]
 async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
 -> anyhow::Result<()> {
-    // 1. No key saved: setup: not_set_up, empty apps, zero provider calls, matches fixture.
-    let s = SyntheticServer::new().await?;
-    let expected_not_set_up: ConnectorsCatalog = serde_json::from_str(CATALOG_NOT_SET_UP_FIXTURE)?;
+    // 1. Unentitled (hosted: needs_plan): setup: not_set_up, connect: plan_required, empty apps,
+    //    zero provider calls.
+    let s = SyntheticServer::unentitled().await?;
+    let expected_needs_plan = ConnectorsCatalog::new(
+        ConnectorsSetupState::NotSetUp,
+        ConnectorConnectPolicy::PlanRequired,
+        Vec::new(),
+    );
 
     for (label, headers) in [
         ("idle", &[("sec-fetch-site", "none")][..]),
@@ -3151,11 +2967,11 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
             "{label}"
         );
         let actual: ConnectorsCatalog = serde_json::from_slice(&reply.bytes)?;
-        assert_eq!(actual, expected_not_set_up, "{label}");
+        assert_eq!(actual, expected_needs_plan, "{label}");
     }
     assert!(
         s.synthetic.requests().is_empty(),
-        "no-key catalog reads must make zero provider calls"
+        "unentitled catalog reads must make zero provider calls"
     );
 
     // 2. Origin gating: non-cockpit origins get the same 403 forbidden as overview.
@@ -3199,14 +3015,15 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
         assert_eq!(cat_err.message, ov_err.message, "{label}");
     }
 
-    // 3. Plan gating: connect is plan_required iff PlanRules refuses UseConnectors.
+    // 3. Plan gating: with Ultrafast entitlement active, connect is allowed even under
+    //    `use_connectors: Tier::Ultrafast`.
     let gated_use = synthetic_server(
         PlanRules {
             use_connectors: Tier::Ultrafast,
             ..RULES
         },
         fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
+        true,
     )
     .await?;
     let gated_reply = send(
@@ -3219,33 +3036,13 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
     .await?;
     assert_eq!(gated_reply.status, StatusCode::OK);
     let gated_cat: ConnectorsCatalog = serde_json::from_slice(&gated_reply.bytes)?;
-    assert_eq!(gated_cat.connect, ConnectorConnectPolicy::PlanRequired);
+    assert_eq!(gated_cat.connect, ConnectorConnectPolicy::Allowed);
 
-    let gated_other_only = synthetic_server(
-        PlanRules {
-            use_connectors: Tier::Free,
-            extra_accounts: Tier::Ultrafast,
-            changes: Tier::Ultrafast,
-        },
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
-    let other_reply = send(
-        &gated_other_only.router,
-        "GET",
-        "/api/v1/connectors/catalog",
-        &[("origin", COCKPIT_ORIGIN)],
-        None,
-    )
-    .await?;
-    assert_eq!(other_reply.status, StatusCode::OK);
-    let other_cat: ConnectorsCatalog = serde_json::from_slice(&other_reply.bytes)?;
-    assert_eq!(other_cat.connect, ConnectorConnectPolicy::Allowed);
-
-    // 4. Overview byte-for-byte parity against existing fixtures before and after catalog reads.
+    // 4. Overview byte-for-byte parity against existing fixtures before and after catalog reads,
+    //    and builds without a hosted offer (`hosted: off`) stay distinct from `needs_plan`.
     let expected_not_set_up_ov: ConnectorsOverview = serde_json::from_str(NOT_SET_UP_FIXTURE)?;
     let expected_not_set_up_bytes = serde_json::to_vec(&expected_not_set_up_ov)?;
+    let expected_off_catalog: ConnectorsCatalog = serde_json::from_str(CATALOG_NOT_SET_UP_FIXTURE)?;
     let default_srv = default_server().await?;
     let ov_not_set_up = send(
         &default_srv.router,
@@ -3258,9 +3055,21 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
     assert_eq!(ov_not_set_up.status, StatusCode::OK);
     assert_eq!(ov_not_set_up.bytes, expected_not_set_up_bytes);
 
+    let off_cat_reply = send(
+        &default_srv.router,
+        "GET",
+        "/api/v1/connectors/catalog",
+        &[("origin", COCKPIT_ORIGIN)],
+        None,
+    )
+    .await?;
+    assert_eq!(off_cat_reply.status, StatusCode::OK);
+    let off_cat: ConnectorsCatalog = serde_json::from_slice(&off_cat_reply.bytes)?;
+    assert_eq!(off_cat, expected_off_catalog);
+
     let expected_ready_empty: ConnectorsOverview = serde_json::from_str(READY_EMPTY_FIXTURE)?;
     let expected_ready_empty_bytes = serde_json::to_vec(&expected_ready_empty)?;
-    let parity = SyntheticServer::new().await?;
+    let parity = SyntheticServer::unentitled().await?;
     parity.synthetic.set_provider_name("Composio");
     let mut fixture_catalog: Vec<ConnectorInfo> = expected_ready_empty
         .connectors
@@ -3284,7 +3093,7 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
         });
     }
     parity.synthetic.set_catalog(fixture_catalog);
-    parity.save_key(SYNTHETIC_DEFAULT_KEY).await?;
+    parity.set_ultrafast(true).await;
 
     // Warm/read the full catalog route first, then check GET /api/v1/connectors byte-for-byte.
     let full_cat_reply = send(
@@ -3318,18 +3127,11 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
     assert_eq!(search_reply.connectors.len(), 1);
     assert_eq!(search_reply.connectors[0].id, "extra-app-042");
 
-    // 5. Key lifecycle: DELETE /setup clears cached catalog to not_set_up + empty apps.
-    let del_reply = send(
-        &parity.router,
-        "DELETE",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        None,
-    )
-    .await?;
-    assert_eq!(del_reply.status, StatusCode::OK);
+    // 5. Plan lifecycle: ending Ultrafast clears cached catalog to not_set_up + plan_required +
+    //    empty apps, and returning Ultrafast restores allowed.
+    parity.set_ultrafast(false).await;
     parity.synthetic.clear_requests();
-    let after_delete = send(
+    let after_loss = send(
         &parity.router,
         "GET",
         "/api/v1/connectors/catalog",
@@ -3337,25 +3139,36 @@ async fn catalog_not_set_up_plan_gating_origin_gating_and_overview_byte_parity()
         None,
     )
     .await?;
-    assert_eq!(after_delete.status, StatusCode::OK);
-    let after_delete_cat: ConnectorsCatalog = serde_json::from_slice(&after_delete.bytes)?;
-    assert_eq!(after_delete_cat.setup, ConnectorsSetupState::NotSetUp);
-    assert!(after_delete_cat.apps.is_empty());
+    assert_eq!(after_loss.status, StatusCode::OK);
+    let after_loss_cat: ConnectorsCatalog = serde_json::from_slice(&after_loss.bytes)?;
+    assert_eq!(after_loss_cat.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(after_loss_cat.connect, ConnectorConnectPolicy::PlanRequired);
+    assert!(after_loss_cat.apps.is_empty());
     assert!(parity.synthetic.requests().is_empty());
+
+    parity.set_ultrafast(true).await;
+    let after_return = send(
+        &parity.router,
+        "GET",
+        "/api/v1/connectors/catalog",
+        &[("origin", COCKPIT_ORIGIN), ("cache-control", "no-cache")],
+        None,
+    )
+    .await?;
+    assert_eq!(after_return.status, StatusCode::OK);
+    let after_return_cat: ConnectorsCatalog = serde_json::from_slice(&after_return.bytes)?;
+    assert_eq!(after_return_cat.setup, ConnectorsSetupState::Ready);
+    assert_eq!(after_return_cat.connect, ConnectorConnectPolicy::Allowed);
+    assert_eq!(after_return_cat.apps.len(), 153);
 
     Ok(())
 }
 
 #[tokio::test]
-async fn catalog_coalesces_concurrent_cold_reads_and_ignores_stale_provider_after_forget_key()
+async fn catalog_coalesces_concurrent_cold_reads_and_ignores_stale_provider_after_plan_loss()
 -> anyhow::Result<()> {
     // 1. Concurrent cold GET /api/v1/connectors + GET /api/v1/connectors/catalog triggers one walk.
-    let cold = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let cold = synthetic_server(RULES, fast_waits(), true).await?;
     let (provider_items, _) = make_300_provider_apps();
     cold.synthetic.set_catalog(provider_items);
 
@@ -3410,9 +3223,8 @@ async fn catalog_coalesces_concurrent_cold_reads_and_ignores_stale_provider_afte
         "concurrent cold overview and catalog reads must coalesce into one provider walk"
     );
 
-    // 2. Removing the key while a catalog fetch is in flight never leaves cached apps or key_rejected.
+    // 2. Ending Ultrafast while a catalog fetch is in flight never leaves cached apps.
     let race = SyntheticServer::new().await?;
-    race.save_key(SYNTHETIC_DEFAULT_KEY).await?;
     let race_started = Arc::new(tokio::sync::Notify::new());
     let race_release = Arc::new(tokio::sync::Notify::new());
     race.synthetic
@@ -3431,21 +3243,14 @@ async fn catalog_coalesces_concurrent_cold_reads_and_ignores_stale_provider_afte
     });
     race_started.notified().await;
 
-    let del = send(
-        &race.router,
-        "DELETE",
-        "/api/v1/connectors/setup",
-        &[("origin", COCKPIT_ORIGIN)],
-        None,
-    )
-    .await?;
-    assert_eq!(del.status, StatusCode::OK);
+    race.set_ultrafast(false).await;
     race_release.notify_waiters();
 
     let raced_reply = inflight.await??;
     assert_eq!(raced_reply.status, StatusCode::OK);
     let raced_cat: ConnectorsCatalog = serde_json::from_slice(&raced_reply.bytes)?;
     assert_eq!(raced_cat.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(raced_cat.connect, ConnectorConnectPolicy::PlanRequired);
     assert!(raced_cat.apps.is_empty());
 
     let follow_up = send(
@@ -3459,6 +3264,7 @@ async fn catalog_coalesces_concurrent_cold_reads_and_ignores_stale_provider_afte
     assert_eq!(follow_up.status, StatusCode::OK);
     let follow_up_cat: ConnectorsCatalog = serde_json::from_slice(&follow_up.bytes)?;
     assert_eq!(follow_up_cat.setup, ConnectorsSetupState::NotSetUp);
+    assert_eq!(follow_up_cat.connect, ConnectorConnectPolicy::PlanRequired);
     assert!(follow_up_cat.apps.is_empty());
 
     Ok(())
@@ -3498,12 +3304,7 @@ async fn catalog_concurrent_cold_outage_and_post_cooldown_recovery_stay_consiste
     // 1. Cold page open with failing catalog: concurrent foreground overview + catalog
     //    reads make exactly one provider catalog walk and both report Unreachable.
     for round in 0..6 {
-        let s = synthetic_server(
-            RULES,
-            fast_waits(),
-            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-        )
-        .await?;
+        let s = synthetic_server(RULES, fast_waits(), true).await?;
         s.synthetic
             .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
 
@@ -3526,12 +3327,7 @@ async fn catalog_concurrent_cold_outage_and_post_cooldown_recovery_stay_consiste
     // 2. Post-cooldown recovery on concurrent page open: once catalog succeeds while
     //    overview checks accounts, both replies reconcile to Ready with one catalog walk.
     for round in 0..6 {
-        let s = synthetic_server(
-            RULES,
-            fast_waits(),
-            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-        )
-        .await?;
+        let s = synthetic_server(RULES, fast_waits(), true).await?;
         s.synthetic
             .set_persistent_catalog_error(Some(ProviderError::NotSent("catalog down".into())));
         assert_eq!(
@@ -3563,12 +3359,7 @@ async fn catalog_concurrent_cold_outage_and_post_cooldown_recovery_stay_consiste
 
     // 3. Independent account failure stays Unreachable during concurrent partial recovery
     //    even when the catalog endpoint recovers.
-    let s = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let s = synthetic_server(RULES, fast_waits(), true).await?;
     s.synthetic
         .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
     s.synthetic
@@ -3630,12 +3421,7 @@ async fn catalog_preserves_last_ready_snapshot_during_account_outage_and_recover
     // 1. Warm three apps while Ready, fail accounts only, add a fourth app upstream, and
     //    retry catalog: unreachable reply must preserve the three-app ready snapshot until
     //    accounts recover.
-    let s = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let s = synthetic_server(RULES, fast_waits(), true).await?;
     assert_eq!(
         get_overview_cc(&s.router, "max-age=30").await?.setup,
         ConnectorsSetupState::Ready
@@ -3680,12 +3466,7 @@ async fn catalog_preserves_last_ready_snapshot_during_account_outage_and_recover
 
     // 2. Starting with accounts down and no prior ready list returns an empty list while
     //    Unreachable, then serves the apps once both sides become Ready.
-    let cold_down = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let cold_down = synthetic_server(RULES, fast_waits(), true).await?;
     cold_down
         .synthetic
         .set_persistent_accounts_error(Some(ProviderError::NotSent("accounts down".into())));
@@ -3746,12 +3527,7 @@ async fn catalog_warm_refresh_failure_keeps_overview_ready_and_search_working() 
     //    Unreachable with the last-ready snapshot and cooldown while overview stays Ready
     //    with featured apps and working ?query= search.
     for round in 0..6usize {
-        let s = synthetic_server(
-            RULES,
-            fast_waits(),
-            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-        )
-        .await?;
+        let s = synthetic_server(RULES, fast_waits(), true).await?;
         s.seed_account(
             "gmail",
             "work",
@@ -3891,12 +3667,7 @@ async fn catalog_warm_refresh_failure_keeps_overview_ready_and_search_working() 
     }
 
     // 2. Sequential warm refresh failure followed by overview read and direct search.
-    let seq = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let seq = synthetic_server(RULES, fast_waits(), true).await?;
     seq.seed_account(
         "gmail",
         "work",
@@ -3972,9 +3743,11 @@ async fn catalog_warm_refresh_failure_keeps_overview_ready_and_search_working() 
         ConnectorsSetupState::Ready
     );
 
-    // Revoked key during warm six-hour catalog refresh marks both routes KeyRejected.
+    // 401 on accounts + catalog during warm six-hour refresh marks both routes Unreachable
+    // (no personal-key KeyRejected state in proxy-only mode) while keeping cached apps.
     advance_clock(Duration::from_secs(6 * 3600 + 1)).await;
-    seq.synthetic.revoke_key(SYNTHETIC_DEFAULT_KEY);
+    seq.synthetic
+        .set_persistent_accounts_error(Some(ProviderError::Unauthorized));
     seq.synthetic
         .set_persistent_catalog_error(Some(ProviderError::Unauthorized));
     let (rej_ov, rej_cat) = tokio::join!(
@@ -3982,8 +3755,8 @@ async fn catalog_warm_refresh_failure_keeps_overview_ready_and_search_working() 
         list_cc(seq.router.clone(), "max-age=21600")
     );
     let (rej_ov, rej_cat) = (rej_ov?, rej_cat?);
-    assert_eq!(rej_ov.setup, ConnectorsSetupState::KeyRejected);
-    assert_eq!(rej_cat.setup, ConnectorsSetupState::KeyRejected);
+    assert_eq!(rej_ov.setup, ConnectorsSetupState::Unreachable);
+    assert_eq!(rej_cat.setup, ConnectorsSetupState::Unreachable);
     assert_eq!(rej_cat.apps.len(), 3);
 
     Ok(())
@@ -4025,12 +3798,7 @@ async fn cold_account_failure_preserves_saved_app_metadata_without_publishing_ca
     };
 
     // 1. Cold sidebar (idle) followed by foreground page open during cooldown when only accounts fail.
-    let s = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let s = synthetic_server(RULES, fast_waits(), true).await?;
     s.seed_account(
         "googlecalendar",
         "work",
@@ -4096,12 +3864,7 @@ async fn cold_account_failure_preserves_saved_app_metadata_without_publishing_ca
     assert_eq!(recovered_cat.apps[0].id, "googlecalendar");
 
     // 2. Cold foreground overview alone reproduces and keeps saved app details.
-    let fg_only = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let fg_only = synthetic_server(RULES, fast_waits(), true).await?;
     fg_only
         .seed_account(
             "googlecalendar",
@@ -4133,12 +3896,7 @@ async fn cold_account_failure_preserves_saved_app_metadata_without_publishing_ca
 
     // 3. Concurrent cold page open with accounts failing preserves details with one catalog walk.
     for round in 0..6 {
-        let par = synthetic_server(
-            RULES,
-            fast_waits(),
-            Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-        )
-        .await?;
+        let par = synthetic_server(RULES, fast_waits(), true).await?;
         par.seed_account(
             "googlecalendar",
             "work",
@@ -4180,12 +3938,7 @@ async fn cold_account_failure_preserves_saved_app_metadata_without_publishing_ca
     }
 
     // 4. Cold dual failure (both accounts and catalog fail) still coalesces to one walk and honors cooldown.
-    let dual = synthetic_server(
-        RULES,
-        fast_waits(),
-        Some(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string())),
-    )
-    .await?;
+    let dual = synthetic_server(RULES, fast_waits(), true).await?;
     dual.seed_account(
         "googlecalendar",
         "work",

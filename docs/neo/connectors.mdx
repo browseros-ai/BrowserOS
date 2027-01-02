@@ -12,23 +12,38 @@ You choose which accounts to connect and what agents may do with each one.
 
 Each app you connect is a **connector**, and each sign-in to it is an **account** with a label you pick, such as `work` or `personal`. You can connect several accounts to the same app. Agents say which label they are using every time, and BrowserOS neo never switches to another account on its own.
 
-BrowserOS neo uses a service called Composio to sign in to your apps and act in them. What your agents search for, send, and receive in these apps passes through Composio, and Composio keeps the sign-ins. [Privacy and data](/neo/privacy#connectors) has the details.
+BrowserOS neo uses a service called Composio to sign in to your apps and act in them. What your agents search for, send, and receive in these apps passes through a service we run and through Composio, and Composio keeps the sign-ins. [Privacy and data](/neo/privacy#connectors) has the details.
 
-## Set up connectors
+## Get connectors
 
-You need a project key from your own Composio project. Composio's plan and usage limits apply to it.
+Connectors come with the Ultrafast plan, and there's nothing to set up. Open a new tab in BrowserOS neo and click **Connectors** in the sidebar. What you see depends on your plan:
 
-1. Open a new tab in BrowserOS neo and click **Connectors** in the sidebar.
-2. On the **Connect your apps** card, click **Where is my key?** to open the key page in Composio. The key is under Settings, Project Settings, API Keys, and starts with `ak_`. Composio shows a key in full only once, when it's created, so make a new one if you didn't save yours.
-3. Paste it into **Composio project key** and click **Save**.
+| The page shows | What it means |
+| --- | --- |
+| Your apps, and **Included with ultrafast** below them | Connectors are on. [Connect an account](#connect-an-account). |
+| **Connect your apps** | Your plan doesn't include connectors. Click **Get ultrafast** to see the plan. |
+| **Couldn't check your apps** | Connectors are on, but the service behind them can't be reached right now. Your accounts are still saved. Click **Try again**. |
+| **Connectors aren't available** | This version of BrowserOS neo doesn't include connectors. |
 
-BrowserOS neo checks the key with Composio before it keeps it. When the page says **Key saved**, connectors are on.
+Without connectors, your agents can still use your apps by opening their pages.
 
-The key is stored on this computer in an owner-only file, `~/.browserclaw/connectors.json`. The page never shows it again, and scripts that agents run in BrowserOS neo can't read it. Use **Replace** or **Remove** next to **Key saved** to change it. Removing the key turns connectors off but keeps your accounts saved, so [disconnect](#disconnect-an-account) any account you no longer want first.
+### If your plan ends
+
+Agents can't use your apps, and your accounts leave the Connectors page. BrowserOS neo keeps their labels and settings on your computer, so they come back to the page if you renew.
+
+You can't disconnect an account while connectors are off. [Disconnect](#disconnect-an-account) any you no longer want before the plan ends, or [remove the permission at the app](#remove-the-permission-at-the-app) afterwards.
+
+### If you used your own Composio key
+
+Earlier test versions could run on a key from your own Composio project. BrowserOS neo no longer uses a key of yours, on any plan.
+
+Accounts you connected that way didn't move to Ultrafast. They show **Sign-in expired**, and agents can't use them. To use one again, [reconnect it](#reconnect-an-account), which signs you in from the start.
+
+The old sign-ins are still in your own Composio project, where BrowserOS neo can't reach them. Delete the ones you no longer want in Composio. The key you saved is still on your computer too: [What's kept on your computer](/neo/privacy#what’s-kept-on-your-computer) says where.
 
 ## Connect an account
 
-1. Under **More apps**, find the app and click **Connect**. Use **Search apps** if you don't see it.
+1. Under **More apps**, find the app and click **Connect**. Type in **Search apps** to find one by name, or click the **Show all** button under the list to see every app.
 2. Pick a **Label**. Agents use it to find the account, as in "check my work Gmail". Labels use lowercase letters, numbers, and hyphens.
 3. Under **Access**, choose [what agents may do](#choose-what-agents-may-do).
 4. Click **Continue to sign in**. A new tab shows Composio first, then the app's own sign-in page. That page may name Composio too.
@@ -89,7 +104,7 @@ If the account it needs is already connected under another label, click **Not no
 
 ## Reconnect an account
 
-When a sign-in stops working, the row says **Sign-in expired** and agents can't use that account. Your other accounts keep working. Click **Reconnect**, check the access, and sign in again.
+When a sign-in stops working, the row says **Sign-in expired** and agents can't use that account. Your other accounts keep working. Accounts you [connected with your own Composio key](#if-you-used-your-own-composio-key) say it too. Click **Reconnect**, check the access, and sign in again.
 
 If the app confirms the same address as before, you're done. Otherwise BrowserOS neo asks which account came back and what agents may do with it:
 
@@ -121,7 +136,7 @@ Click **History** in the sidebar and open a task. Each connector step names the 
 
 <CardGroup cols={2}>
   <Card title="Privacy and data" icon="lock" href="/neo/privacy">
-    What passes through the connector provider, and what's kept on your computer.
+    What passes through our service and the connector provider, and what's kept on your computer.
   </Card>
   <Card title="Audit and replay" icon="play" href="/neo/audit-and-replay">
     Go back through any task, step by step.

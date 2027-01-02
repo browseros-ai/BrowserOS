@@ -732,6 +732,16 @@ impl HostError {
             message,
         )))
     }
+
+    /// A trusted upstream boundary confirmed no side effect was sent, even though the host had
+    /// already marked the operation sent.
+    #[must_use]
+    pub fn confirmed_not_sent(message: String) -> Self {
+        Self(LeafError::confirmed_not_sent(OperationError::host(
+            ErrorCode::HOST_ERROR,
+            message,
+        )))
+    }
 }
 
 impl From<String> for HostError {

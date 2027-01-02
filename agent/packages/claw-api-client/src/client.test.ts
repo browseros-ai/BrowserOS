@@ -556,15 +556,9 @@ describe('ClawApiClient', () => {
     for (const method of methods) expect(client[method]).toBeFunction()
   })
 
-  it('calls all nine connector routes against contract fixtures, including both confirm bodies', async () => {
+  it('calls all seven proxy-only connector overview, request, and account routes against contract fixtures, including both confirm bodies', async () => {
     const accountsFixture = loadFixture<ConnectorsOverview>(
       'connectors-accounts.json',
-    )
-    const readyEmptyFixture = loadFixture<ConnectorsOverview>(
-      'connectors-ready-empty.json',
-    )
-    const notSetUpFixture = loadFixture<ConnectorsOverview>(
-      'connectors-not-set-up.json',
     )
     const authorizingFixture = loadFixture<ConnectorsOverview>(
       'connectors-request-authorizing.json',
@@ -583,8 +577,6 @@ describe('ClawApiClient', () => {
     const responses: ConnectorsOverview[] = [
       accountsFixture,
       accountsFixture,
-      readyEmptyFixture,
-      notSetUpFixture,
       authorizingFixture,
       authorizingFixture,
       authorizingFixture,
@@ -613,15 +605,6 @@ describe('ClawApiClient', () => {
     await expect(client.getConnectors()).resolves.toEqual(accountsFixture)
     await expect(client.getConnectors({ query: 'gmail' })).resolves.toEqual(
       accountsFixture,
-    )
-    await expect(
-      client.saveConnectorsSetup({
-        key: 'test-project-secret',
-        replaceProject: true,
-      }),
-    ).resolves.toEqual(readyEmptyFixture)
-    await expect(client.removeConnectorsSetup()).resolves.toEqual(
-      notSetUpFixture,
     )
     await expect(
       client.createConnectorRequest({
@@ -676,12 +659,6 @@ describe('ClawApiClient', () => {
       ['GET', '/api/v1/connectors', ''],
       ['GET', '/api/v1/connectors?query=gmail', ''],
       [
-        'PUT',
-        '/api/v1/connectors/setup',
-        '{"key":"test-project-secret","replaceProject":true}',
-      ],
-      ['DELETE', '/api/v1/connectors/setup', ''],
-      [
         'POST',
         '/api/v1/connectors/requests',
         '{"connector":"gmail","label":"work","access":"read_and_change","tabId":42}',
@@ -713,25 +690,29 @@ describe('ClawApiClient', () => {
   })
 
   it('surfaces connector error fixtures via ApiResponseError', async () => {
-    const conflictBody = loadFixture<Record<string, unknown>>(
-      'connectors-error-different-project.json',
+    const labelTakenBody = loadFixture<Record<string, unknown>>(
+      'connectors-error-label-taken.json',
     )
     const notSetUpBody = loadFixture<Record<string, unknown>>(
       'connectors-error-not-set-up.json',
     )
 
-    const conflictClient = new ClawApiClient(baseUrl, {
-      fetch: async () => Response.json(conflictBody, { status: 409 }),
+    const labelTakenClient = new ClawApiClient(baseUrl, {
+      fetch: async () => Response.json(labelTakenBody, { status: 409 }),
     })
-    const conflictError = await conflictClient
-      .saveConnectorsSetup({ key: 'other-project-secret' })
+    const labelTakenError = await labelTakenClient
+      .createConnectorRequest({
+        connector: 'gmail',
+        label: 'work',
+        access: 'read',
+        tabId: 1,
+      })
       .catch((caught: unknown) => caught)
 
-    expect(conflictError).toBeInstanceOf(ApiResponseError)
-    const conflictApi = conflictError as ApiResponseError
-    expect(conflictApi.response.status).toBe(409)
-    expect(conflictApi.code).toBe('different_project')
-    expect(conflictApi.details).toEqual({ accountCount: 3 })
+    expect(labelTakenError).toBeInstanceOf(ApiResponseError)
+    const labelTakenApi = labelTakenError as ApiResponseError
+    expect(labelTakenApi.response.status).toBe(409)
+    expect(labelTakenApi.code).toBe('label_taken')
 
     const notSetUpClient = new ClawApiClient(baseUrl, {
       fetch: async () => Response.json(notSetUpBody, { status: 503 }),
@@ -831,6 +812,34 @@ describe('ClawApiClient', () => {
         cacheControl: 'no-cache',
       },
     ])
+  })
+
+  it('reads all four proxy-only connector overview states without keySource', async () => {
+    const hostedOn = loadFixture<ConnectorsOverview>(
+      'connectors-hosted-on.json',
+    )
+    const unreachable = loadFixture<ConnectorsOverview>(
+      'connectors-unreachable.json',
+    )
+    const hostedNeedsPlan = loadFixture<ConnectorsOverview>(
+      'connectors-hosted-needs-plan.json',
+    )
+    const hostedOff = loadFixture<ConnectorsOverview>(
+      'connectors-not-set-up.json',
+    )
+    const responses = [hostedOn, unreachable, hostedNeedsPlan, hostedOff]
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async () => {
+        const next = responses.shift()
+        if (!next) throw new Error('unexpected extra hosted request')
+        return Response.json(next)
+      },
+    })
+
+    await expect(client.getConnectors()).resolves.toEqual(hostedOn)
+    await expect(client.getConnectors()).resolves.toEqual(unreachable)
+    await expect(client.getConnectors()).resolves.toEqual(hostedNeedsPlan)
+    await expect(client.getConnectors()).resolves.toEqual(hostedOff)
   })
 })
 

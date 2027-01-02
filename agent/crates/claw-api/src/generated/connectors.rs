@@ -454,10 +454,6 @@ pub enum ConnectorErrorCode {
     NotEntitled,
     #[serde(rename = "not_set_up")]
     NotSetUp,
-    #[serde(rename = "key_rejected")]
-    KeyRejected,
-    #[serde(rename = "different_project")]
-    DifferentProject,
     #[serde(rename = "provider_unreachable")]
     ProviderUnreachable,
 }
@@ -471,8 +467,6 @@ impl std::fmt::Display for ConnectorErrorCode {
             Self::InvalidLabel => write!(f, "invalid_label"),
             Self::NotEntitled => write!(f, "not_entitled"),
             Self::NotSetUp => write!(f, "not_set_up"),
-            Self::KeyRejected => write!(f, "key_rejected"),
-            Self::DifferentProject => write!(f, "different_project"),
             Self::ProviderUnreachable => write!(f, "provider_unreachable"),
         }
     }
@@ -589,41 +583,41 @@ impl ConnectorsCatalog {
     }
 }
 
-/// ConnectorsKeySource : Where the active provider project key comes from. page: saved from the Connectors page. environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
-/// Where the active provider project key comes from. page: saved from the Connectors page. environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
+/// ConnectorsHostedState : Whether hosted connectors are active or available on this computer. on: connectors run through the BrowserOS hosted relay. needs_plan: this build offers hosted connectors and the current plan does not include them. off: this build has no hosted connectors.
+/// Whether hosted connectors are active or available on this computer. on: connectors run through the BrowserOS hosted relay. needs_plan: this build offers hosted connectors and the current plan does not include them. off: this build has no hosted connectors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum ConnectorsKeySource {
-    #[serde(rename = "page")]
-    Page,
-    #[serde(rename = "environment")]
-    Environment,
-    #[serde(rename = "none")]
-    None,
+pub enum ConnectorsHostedState {
+    #[serde(rename = "on")]
+    On,
+    #[serde(rename = "needs_plan")]
+    NeedsPlan,
+    #[serde(rename = "off")]
+    Off,
 }
 
-impl std::fmt::Display for ConnectorsKeySource {
+impl std::fmt::Display for ConnectorsHostedState {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Page => write!(f, "page"),
-            Self::Environment => write!(f, "environment"),
-            Self::None => write!(f, "none"),
+            Self::On => write!(f, "on"),
+            Self::NeedsPlan => write!(f, "needs_plan"),
+            Self::Off => write!(f, "off"),
         }
     }
 }
 
-impl Default for ConnectorsKeySource {
-    fn default() -> ConnectorsKeySource {
-        Self::Page
+impl Default for ConnectorsHostedState {
+    fn default() -> ConnectorsHostedState {
+        Self::On
     }
 }
 
-/// ConnectorsOverview : Canonical state rendered by the Connectors page and returned by every connector route. Never carries the provider key, a consent link, or a provider account id.
+/// ConnectorsOverview : Canonical state rendered by the Connectors page and returned by every connector route. Never carries a credential, consent link, or provider account id.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConnectorsOverview {
     #[serde(rename = "setup")]
     pub setup: models::ConnectorsSetupState,
-    #[serde(rename = "keySource")]
-    pub key_source: models::ConnectorsKeySource,
+    #[serde(rename = "hosted")]
+    pub hosted: models::ConnectorsHostedState,
     /// Display name of the configured provider, such as \"Composio\".
     #[serde(rename = "providerName")]
     pub provider_name: String,
@@ -642,10 +636,10 @@ pub struct ConnectorsOverview {
 }
 
 impl ConnectorsOverview {
-    /// Canonical state rendered by the Connectors page and returned by every connector route. Never carries the provider key, a consent link, or a provider account id.
+    /// Canonical state rendered by the Connectors page and returned by every connector route. Never carries a credential, consent link, or provider account id.
     pub fn new(
         setup: models::ConnectorsSetupState,
-        key_source: models::ConnectorsKeySource,
+        hosted: models::ConnectorsHostedState,
         provider_name: String,
         account_limit: i32,
         connectors: Vec<models::Connector>,
@@ -654,7 +648,7 @@ impl ConnectorsOverview {
     ) -> ConnectorsOverview {
         ConnectorsOverview {
             setup,
-            key_source,
+            hosted,
             provider_name,
             account_limit,
             connectors,
@@ -672,42 +666,14 @@ impl ConnectorsOverview {
     }
 }
 
-/// ConnectorsSetupConflictError : A conflict from saving a provider key. different_project carries accountCount (the number of accounts belonging to the previous project) so the page can confirm replacement with replaceProject: true. request_open carries no accountCount.
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ConnectorsSetupConflictError {
-    #[serde(rename = "code")]
-    pub code: String,
-    #[serde(rename = "message")]
-    pub message: String,
-    #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-    /// Present only when code is different_project.
-    #[serde(rename = "accountCount", skip_serializing_if = "Option::is_none")]
-    pub account_count: Option<i32>,
-}
-
-impl ConnectorsSetupConflictError {
-    /// A conflict from saving a provider key. different_project carries accountCount (the number of accounts belonging to the previous project) so the page can confirm replacement with replaceProject: true. request_open carries no accountCount.
-    pub fn new(code: String, message: String) -> ConnectorsSetupConflictError {
-        ConnectorsSetupConflictError {
-            code,
-            message,
-            request_id: None,
-            account_count: None,
-        }
-    }
-}
-
-/// ConnectorsSetupState : Whether connectors are ready on this computer. not_set_up: no provider key is saved. key_rejected: the saved key was rejected by the provider. unreachable: the provider could not be reached when building the overview.
-/// Whether connectors are ready on this computer. not_set_up: no provider key is saved. key_rejected: the saved key was rejected by the provider. unreachable: the provider could not be reached when building the overview.
+/// ConnectorsSetupState : Whether connectors are ready on this computer. ready: hosted connectors are active and reachable. not_set_up: hosted connectors are unavailable on this build or require an active Ultrafast plan. unreachable: the hosted connector relay could not be reached when building the overview.
+/// Whether connectors are ready on this computer. ready: hosted connectors are active and reachable. not_set_up: hosted connectors are unavailable on this build or require an active Ultrafast plan. unreachable: the hosted connector relay could not be reached when building the overview.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ConnectorsSetupState {
     #[serde(rename = "ready")]
     Ready,
     #[serde(rename = "not_set_up")]
     NotSetUp,
-    #[serde(rename = "key_rejected")]
-    KeyRejected,
     #[serde(rename = "unreachable")]
     Unreachable,
 }
@@ -717,7 +683,6 @@ impl std::fmt::Display for ConnectorsSetupState {
         match self {
             Self::Ready => write!(f, "ready"),
             Self::NotSetUp => write!(f, "not_set_up"),
-            Self::KeyRejected => write!(f, "key_rejected"),
             Self::Unreachable => write!(f, "unreachable"),
         }
     }
@@ -785,27 +750,6 @@ impl ReconnectConnectorAccountRequest {
             account_id,
             access,
             tab_id,
-        }
-    }
-}
-
-/// SaveConnectorsSetupRequest : Save or replace the provider project key from the Connectors page.
-#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SaveConnectorsSetupRequest {
-    /// The provider project key. Write only. Verified with the provider, stored in an owner-only file, and never returned, logged or audited.
-    #[serde(rename = "key")]
-    pub key: String,
-    /// Set to true only after the person confirms replacing the key with one belonging to a different provider project.
-    #[serde(rename = "replaceProject", skip_serializing_if = "Option::is_none")]
-    pub replace_project: Option<bool>,
-}
-
-impl SaveConnectorsSetupRequest {
-    /// Save or replace the provider project key from the Connectors page.
-    pub fn new(key: String) -> SaveConnectorsSetupRequest {
-        SaveConnectorsSetupRequest {
-            key,
-            replace_project: None,
         }
     }
 }

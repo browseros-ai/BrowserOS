@@ -12,8 +12,56 @@ import type {
   ConnectorAccess,
   ConnectorAccount,
   ConnectorsCatalog,
+  ConnectorsOverview,
 } from '@browseros/claw-api'
 import { ApiResponseError } from '@browseros/claw-api-client'
+
+/**
+ * What the page is, worked out from the overview's plan state (`hosted`) and
+ * reachability (`setup`). BrowserOS's own service is the only way to reach the
+ * apps, so without it there is nothing to set up instead:
+ *
+ *   ready        the apps, the search and the accounts
+ *   unreachable  the plan includes connectors, but the service can't be reached
+ *   needs_plan   this computer's plan doesn't include them
+ *   unavailable  this build has none to offer
+ */
+export type ConnectorsState =
+  | 'ready'
+  | 'unreachable'
+  | 'needs_plan'
+  | 'unavailable'
+
+export function connectorsState({
+  hosted,
+  setup,
+}: Pick<ConnectorsOverview, 'hosted' | 'setup'>): ConnectorsState {
+  if (hosted === 'needs_plan') return 'needs_plan'
+  // Anything but a clear yes shows no apps: none of them could be connected.
+  if (hosted !== 'on') return 'unavailable'
+  return setup === 'ready' ? 'ready' : 'unreachable'
+}
+
+/** Whether connectors are off here, rather than on and out of reach for now. */
+export function connectorsAreOff(state: ConnectorsState | undefined): boolean {
+  return state === 'needs_plan' || state === 'unavailable'
+}
+
+/** Who handles what agents do in the apps. Said before a plan is bought and after. */
+export function trafficLine(providerName: string): string {
+  return `What your agents search for, send and receive in these apps passes through BrowserOS’s service and ${providerName}.`
+}
+
+/**
+ * Said by screen readers when the page turns into something else under the
+ * person, who may be anywhere on it. An outage has its own alert.
+ */
+export const STATE_CHANGE: Record<ConnectorsState, string> = {
+  ready: 'Your apps are ready.',
+  unreachable: '',
+  needs_plan: 'Connectors are off. They come with ultrafast.',
+  unavailable: 'Connectors aren’t available.',
+}
 
 export const ACCESS_LABEL: Record<ConnectorAccess, string> = {
   read_and_change: 'Can read and change',
@@ -120,46 +168,7 @@ export function connectedOn(connectedAt: string, now = new Date()): string {
   })
 }
 
-/** A login key is the usual wrong paste, and its prefix gives it away before anything is sent. */
-export function isLoginKey(key: string): boolean {
-  return key.toLowerCase().startsWith('uak_')
-}
-
 /** The code of a refused request, as the connector routes name it. */
 export function connectorErrorCode(error: unknown): string | undefined {
   return error instanceof ApiResponseError ? error.code : undefined
-}
-
-/**
- * Why a key wasn't saved. Always this page's own words, never the server's
- * message, so nothing a reply carries can end up on screen.
- */
-export function saveKeyFailure(error: unknown, providerName: string): string {
-  switch (connectorErrorCode(error)) {
-    case 'key_rejected':
-      return keyRefused(providerName)
-    case 'provider_unreachable':
-      return `Couldn’t reach ${providerName}, so the key wasn’t saved. Try again.`
-    case 'request_open':
-      return 'Finish or cancel the open sign-in first, then save the key.'
-    default:
-      return 'Couldn’t save the key. Check that BrowserOS is running, then try again.'
-  }
-}
-
-export function keyRefused(providerName: string): string {
-  return `${providerName} didn’t accept that key. Copy it again and paste it here.`
-}
-
-/** What keeping a key from another project would cost, from the `different_project` reply. */
-export function differentProjectLine(error: unknown): string {
-  const count =
-    error instanceof ApiResponseError ? error.details?.accountCount : undefined
-  const accounts =
-    typeof count !== 'number'
-      ? 'accounts'
-      : count === 1
-        ? '1 account'
-        : `${count} accounts`
-  return `This key belongs to a different project. Your ${accounts} would need to be connected again.`
 }

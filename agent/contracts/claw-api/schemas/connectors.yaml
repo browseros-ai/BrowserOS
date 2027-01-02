@@ -1,16 +1,18 @@
 ConnectorsSetupState:
   type: string
-  enum: [ready, not_set_up, key_rejected, unreachable]
+  enum: [ready, not_set_up, unreachable]
   description: >-
-    Whether connectors are ready on this computer. not_set_up: no provider key is saved.
-    key_rejected: the saved key was rejected by the provider. unreachable: the provider
-    could not be reached when building the overview.
-ConnectorsKeySource:
+    Whether connectors are ready on this computer. ready: hosted connectors are active and
+    reachable. not_set_up: hosted connectors are unavailable on this build or require an active
+    Ultrafast plan. unreachable: the hosted connector relay could not be reached when building
+    the overview.
+ConnectorsHostedState:
   type: string
-  enum: [page, environment, none]
+  enum: ['on', needs_plan, 'off']
   description: >-
-    Where the active provider project key comes from. page: saved from the Connectors page.
-    environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
+    Whether hosted connectors are active or available on this computer. on: connectors run
+    through the BrowserOS hosted relay. needs_plan: this build offers hosted connectors and the
+    current plan does not include them. off: this build has no hosted connectors.
 ConnectorAccess:
   type: string
   enum: [read, read_and_change]
@@ -72,8 +74,6 @@ ConnectorErrorCode:
     - invalid_label
     - not_entitled
     - not_set_up
-    - key_rejected
-    - different_project
     - provider_unreachable
   description: Machine-readable error codes returned by connector routes in ApiError.code.
 ConnectorAccountAddress:
@@ -297,7 +297,7 @@ ConnectorsOverview:
   additionalProperties: false
   required:
     - setup
-    - keySource
+    - hosted
     - providerName
     - accountLimit
     - connectors
@@ -305,12 +305,12 @@ ConnectorsOverview:
     - ended
   description: >-
     Canonical state rendered by the Connectors page and returned by every connector route.
-    Never carries the provider key, a consent link, or a provider account id.
+    Never carries a credential, consent link, or provider account id.
   properties:
     setup:
       $ref: '#/ConnectorsSetupState'
-    keySource:
-      $ref: '#/ConnectorsKeySource'
+    hosted:
+      $ref: '#/ConnectorsHostedState'
     providerName:
       type: string
       minLength: 1
@@ -339,24 +339,6 @@ ConnectorsOverview:
       description: >-
         The most recent request that ended without connecting (remembered for ten minutes),
         or null.
-SaveConnectorsSetupRequest:
-  type: object
-  additionalProperties: false
-  required: [key]
-  description: Save or replace the provider project key from the Connectors page.
-  properties:
-    key:
-      type: string
-      minLength: 1
-      maxLength: 256
-      description: >-
-        The provider project key. Write only. Verified with the provider, stored in an
-        owner-only file, and never returned, logged or audited.
-    replaceProject:
-      type: boolean
-      description: >-
-        Set to true only after the person confirms replacing the key with one belonging to a
-        different provider project.
 StartConnectorAccountRequest:
   type: object
   additionalProperties: false
@@ -455,23 +437,3 @@ UpdateConnectorAccountRequest:
       description: New label unique per connector among active accounts.
     access:
       $ref: '#/ConnectorAccess'
-ConnectorsSetupConflictError:
-  type: object
-  additionalProperties: false
-  required: [code, message]
-  description: >-
-    A conflict from saving a provider key. different_project carries accountCount (the
-    number of accounts belonging to the previous project) so the page can confirm
-    replacement with replaceProject: true. request_open carries no accountCount.
-  properties:
-    code:
-      type: string
-    message:
-      type: string
-    requestId:
-      type: string
-    accountCount:
-      type: integer
-      format: int32
-      minimum: 0
-      description: Present only when code is different_project.

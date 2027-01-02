@@ -69,7 +69,6 @@ export function ConnectDialog({
       ? connectFailure(error, {
           connectorName: step.connector.name,
           label,
-          providerName,
           accountLimit,
         })
       : {}

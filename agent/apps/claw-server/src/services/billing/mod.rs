@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 use store::{BillingStore, Install};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use tokio_util::sync::CancellationToken;
 
 /// `POST /api/v1/plan/refresh` reaches the gateway at most this often.
@@ -117,6 +117,7 @@ struct Inner {
     /// One licence refresh at a time; the scheduled one skips a tick while another runs.
     refreshing: Mutex<()>,
     pricing: Mutex<PricingCache>,
+    plan_changes: watch::Sender<u64>,
     cancel: CancellationToken,
 }
 
@@ -177,6 +178,7 @@ impl Billing {
                 register: Mutex::new(()),
                 refreshing: Mutex::new(()),
                 pricing: Mutex::new(PricingCache::default()),
+                plan_changes: watch::channel(0u64).0,
                 cancel,
             })),
         }
@@ -190,7 +192,20 @@ impl Billing {
     /// Opens or closes sales to computers without a licence. A computer that already has one
     /// keeps its plan either way.
     pub fn set_offered(&self, offered: bool) {
-        self.offered.store(offered, Ordering::Relaxed);
+        let previous = self.offered.swap(offered, Ordering::Relaxed);
+        if previous != offered
+            && let Some(inner) = &self.inner
+        {
+            inner.notify_plan_change();
+        }
+    }
+
+    /// Watch channel bumped whenever the stored licence, install, or offer state changes.
+    #[must_use]
+    pub fn subscribe_plan(&self) -> Option<watch::Receiver<u64>> {
+        self.inner
+            .as_ref()
+            .map(|inner| inner.plan_changes.subscribe())
     }
 
     /// The plan, available only while ultrafast is on sale here or this computer already has it.
@@ -238,6 +253,135 @@ impl Billing {
             Some(inner) => inner.state.read().await.signed.clone(),
             None => None,
         }
+    }
+
+    /// Test-only helper creating an in-memory billing handle with no network gateway whose
+    /// `claw.ultrafast` entitlement can be toggled live via [`Self::set_ultrafast_for_test`].
+    #[cfg(any(test, debug_assertions))]
+    #[must_use]
+    pub fn for_test(entitled: bool) -> Self {
+        let Some(gateway) = url::Url::parse("http://127.0.0.1:1").ok() else {
+            return Self::default();
+        };
+        let Ok(client) = GatewayClient::new(gateway.clone()) else {
+            return Self::default();
+        };
+        let config = BillingConfig {
+            gateway,
+            keys: Vec::new(),
+            release: false,
+        };
+        let now = now_epoch_ms();
+        let mut state = State::default();
+        if entitled {
+            state.licence = Some(Licence {
+                plan: Some("ultrafast".to_string()),
+                features: vec![ULTRAFAST_FEATURE.to_string()],
+                status: Status::Active,
+                period_end: Some(now + 30 * 24 * 60 * 60 * 1000),
+                ends_at: None,
+                grace_until: None,
+                trial: Some(false),
+                trial_kind: None,
+                trial_ends_at: None,
+                issued_at: now,
+                expires_at: now + 30 * 24 * 60 * 60 * 1000,
+            });
+            state.checked_at = Some(now);
+        }
+        let (plan_changes, _) = watch::channel(0u64);
+        Self {
+            inner: Some(Arc::new(Inner {
+                config,
+                client,
+                store: BillingStore::new(PathBuf::new()),
+                state: RwLock::new(state),
+                register: Mutex::new(()),
+                refreshing: Mutex::new(()),
+                pricing: Mutex::new(PricingCache::default()),
+                plan_changes,
+                cancel: CancellationToken::new(),
+            })),
+            offered: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Test-only helper toggling `claw.ultrafast` on a [`Self::for_test`] handle and broadcasting
+    /// the plan change to all [`Self::subscribe_plan`] watchers.
+    #[cfg(any(test, debug_assertions))]
+    pub async fn set_ultrafast_for_test(&self, entitled: bool) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let now = now_epoch_ms();
+        {
+            let mut state = inner.state.write().await;
+            state.licence = entitled.then(|| Licence {
+                plan: Some("ultrafast".to_string()),
+                features: vec![ULTRAFAST_FEATURE.to_string()],
+                status: Status::Active,
+                period_end: Some(now + 30 * 24 * 60 * 60 * 1000),
+                ends_at: None,
+                grace_until: None,
+                trial: Some(false),
+                trial_kind: None,
+                trial_ends_at: None,
+                issued_at: now,
+                expires_at: now + 30 * 24 * 60 * 60 * 1000,
+            });
+            state.checked_at = Some(now);
+        }
+        inner
+            .plan_changes
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    /// Asks the gateway for a newer signed licence after `used` was refused, returning it only
+    /// when the refreshed bearer actually changed.
+    pub async fn refreshed_bearer(&self, used: &str) -> Option<String> {
+        let _ = self.refresh().await;
+        let fresh = self.signed_licence().await?.bearer();
+        (fresh != used).then_some(fresh)
+    }
+
+    /// Refreshes the signed licence after a confirmed `401` (`x-neo-delivery: not_sent`) from
+    /// the connector relay without letting the 60-second UI refresh throttle suppress an
+    /// independent call's retry.
+    ///
+    /// Serialized behind `inner.refreshing`: if a concurrent refresh already installed a newer
+    /// bearer than `used`, reuses it without calling the gateway again. Returns `Some` only
+    /// while `claw.ultrafast` remains enabled on the current plan.
+    pub async fn refreshed_bearer_for_relay_401(&self, used: &str) -> Option<String> {
+        let inner = self.inner.as_ref()?;
+        let _refreshing = inner.refreshing.lock().await;
+        let current = {
+            let state = inner.state.read().await;
+            state.signed.as_ref().map(|signed| {
+                let entitled = state
+                    .snapshot(now_epoch_ms())
+                    .features
+                    .iter()
+                    .any(|feature| feature == ULTRAFAST_FEATURE);
+                (signed.bearer(), entitled)
+            })
+        };
+        if let Some((bearer, entitled)) = current
+            && bearer != used
+        {
+            return entitled.then_some(bearer);
+        }
+        if self.refresh_now().await != RefreshOutcome::Refreshed {
+            return None;
+        }
+        let state = inner.state.read().await;
+        let entitled = state
+            .snapshot(now_epoch_ms())
+            .features
+            .iter()
+            .any(|feature| feature == ULTRAFAST_FEATURE);
+        entitled
+            .then(|| state.signed.as_ref().map(SignedLicence::bearer))
+            .flatten()
     }
 
     /// [`Self::has_feature`] for a caller that cannot wait, such as building a tool list. Reads no
@@ -698,7 +842,14 @@ impl Inner {
         {
             tracing::warn!(error = %error, "could not save the billing licence");
         }
+        drop(state);
+        self.notify_plan_change();
         Ok(())
+    }
+
+    pub(super) fn notify_plan_change(&self) {
+        self.plan_changes
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     async fn set_on_key(&self, on_key: bool) {
@@ -712,6 +863,8 @@ impl Inner {
         {
             tracing::warn!(error = %error, "could not save the billing licence");
         }
+        drop(state);
+        self.notify_plan_change();
     }
 
     /// A licence with no plan cannot say whether this computer is still on a key whose ultrafast

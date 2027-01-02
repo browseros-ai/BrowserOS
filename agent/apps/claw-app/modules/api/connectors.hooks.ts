@@ -3,9 +3,11 @@
  * Copyright 2026 BrowserOS
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * Connectors: the apps agents can use without a page, their accounts, and the
- * provider key they run on. Every route but the catalog answers the whole
- * overview, so a mutation's reply goes into the cache through `storeConnectors`.
+ * Connectors: the apps agents can use without a page, their accounts, and
+ * whether this computer's plan includes them. The local server reaches the
+ * provider through BrowserOS's service for all of it, searches included; the
+ * page never does. Every route but the catalog answers the whole overview, so a
+ * mutation's reply goes into the cache through `storeConnectors`.
  */
 
 import type {
@@ -17,7 +19,7 @@ import type {
   StartConnectorAccountRequest,
   UpdateConnectorAccountRequest,
 } from '@browseros/claw-api'
-import type { QueryClient } from '@tanstack/react-query'
+import { hashKey, type Query, type QueryClient } from '@tanstack/react-query'
 import { createMutation, createQuery } from 'react-query-kit'
 import { apiClient } from './client'
 
@@ -57,16 +59,6 @@ export const useConnectorSearch = createQuery<
   queryKey: ['api', 'connectors', 'search'],
   fetcher: async ({ query }) => (await apiClient()).getConnectors({ query }),
 })
-
-interface SaveConnectorsKeyVariables {
-  /**
-   * Hands over the pasted key at the moment it is sent. The query client keeps
-   * a mutation's variables, so they hold this function and never the key.
-   */
-  readKey: () => string
-  /** Only after the person agreed to a key from a different project. */
-  replaceProject?: boolean
-}
 
 /**
  * This page's own browser tab. The server opens the sign-in page in that tab's
@@ -148,23 +140,6 @@ export const useDisconnectConnectorAccount = createMutation<
     (await apiClient()).disconnectConnectorAccount({ id }),
 })
 
-export const useSaveConnectorsKey = createMutation<
-  ConnectorsOverview,
-  SaveConnectorsKeyVariables
->({
-  mutationFn: async ({ readKey, replaceProject }) => {
-    const key = readKey()
-    const client = await apiClient()
-    return client.saveConnectorsSetup(
-      replaceProject ? { key, replaceProject } : { key },
-    )
-  },
-})
-
-export const useRemoveConnectorsKey = createMutation<ConnectorsOverview>({
-  mutationFn: async () => (await apiClient()).removeConnectorsSetup(),
-})
-
 /** Declines an open request, or dismisses one that ended. Never stops the agent's task. */
 export const useCancelConnectorRequest = createMutation<
   ConnectorsOverview,
@@ -196,4 +171,116 @@ export async function storeConnectors(
 export function rereadConnectors(queryClient: QueryClient): void {
   // The search key starts with the overview's, so this covers both.
   void queryClient.invalidateQueries({ queryKey: useConnectors.getKey() })
+}
+
+/**
+ * Drops the list of apps and every search from under an open page, whose plan
+ * turns out to have ended. `followPlan` does the same for a closed one.
+ */
+export function forgetConnectorLists(queryClient: QueryClient): void {
+  void queryClient.resetQueries({ queryKey: useConnectorsCatalog.getKey() })
+  void queryClient.resetQueries({ queryKey: useConnectorSearch.getKey() })
+}
+
+/**
+ * Applies a fresh off-plan (`hosted !== 'on'`) fallback search reply to both
+ * idle and page overviews and invalidates/drops cached app lists and searches.
+ * Replies older than a newer idle or page overview are ignored.
+ */
+export function applyOffPlanSearch(
+  queryClient: QueryClient,
+  overview: ConnectorsOverview,
+  updatedAt: number,
+): void {
+  if (overview.hosted === 'on') return
+  const idleKey = useConnectors.getKey()
+  const pageKey = useConnectorsPage.getKey()
+  const newestKnown = Math.max(
+    queryClient.getQueryState(idleKey)?.dataUpdatedAt ?? 0,
+    queryClient.getQueryState(pageKey)?.dataUpdatedAt ?? 0,
+  )
+  if (updatedAt < newestKnown) return
+
+  const hadPage = queryClient.getQueryState(pageKey) !== undefined
+  const predicate = (query: Query) => query.getObserversCount() === 0
+  void queryClient.cancelQueries({ queryKey: idleKey, exact: true })
+  void queryClient.cancelQueries({ queryKey: pageKey, exact: true })
+  queryClient.setQueryData(idleKey, overview, { updatedAt })
+  if (hadPage && queryClient.getQueryData(pageKey) !== overview) {
+    queryClient.setQueryData(pageKey, overview, { updatedAt })
+  }
+  for (const queryKey of [
+    useConnectorsCatalog.getKey(),
+    useConnectorSearch.getKey(),
+  ]) {
+    void queryClient.invalidateQueries({ queryKey, refetchType: 'none' })
+    queryClient.removeQueries({ queryKey, predicate })
+  }
+}
+
+/**
+ * Keeps what was read under one plan from being used under the next. The cache
+ * outlasts the Connectors page, and a plan that ended and came back while the
+ * page was closed looks the same at both ends. So this follows every overview
+ * that reaches the cache, from whichever screen (and off-plan fallback
+ * searches):
+ *
+ *   connectors off ► what the page left behind is dropped
+ *   out of reach   ► the list of apps is kept, and read again before long
+ *
+ * It only ever drops or marks, and never reads, so the sidebar's poll costs no
+ * more than before. A change that no overview caught can't be seen here; the
+ * list's own ten minutes are the limit on that.
+ */
+export function followPlan(queryClient: QueryClient): () => void {
+  const pageKey = useConnectorsPage.getKey()
+  const searchKey = useConnectorSearch.getKey()
+  const idleHash = hashKey(useConnectors.getKey())
+  const pageHash = hashKey(pageKey)
+  // An open page swaps its own lists as it redraws; taking one from under it
+  // would only have it read again while the plan is off.
+  const predicate = (query: Query) => query.getObserversCount() === 0
+  const isSearchKey = (queryKey: readonly unknown[]) =>
+    searchKey.every((part, index) => queryKey[index] === part)
+
+  return queryClient.getQueryCache().subscribe((event) => {
+    if (event.type !== 'updated' || event.action.type !== 'success') return
+    const { queryHash, queryKey, state } = event.query
+    const isSearch = isSearchKey(queryKey)
+    if (queryHash !== idleHash && queryHash !== pageHash && !isSearch) return
+    const overview = state.data as ConnectorsOverview
+
+    if (overview.hosted === 'on') {
+      // An isolated search outage keeps the page up and the search retryable.
+      if (isSearch || overview.setup === 'ready') return
+      void queryClient.invalidateQueries({
+        queryKey: useConnectorsCatalog.getKey(),
+        refetchType: 'none',
+      })
+      return
+    }
+
+    if (isSearch) {
+      applyOffPlanSearch(queryClient, overview, state.dataUpdatedAt)
+      return
+    }
+
+    // Removing also cancels a read that set out before the plan ended.
+    for (const queryKey of [
+      useConnectorsCatalog.getKey(),
+      useConnectorSearch.getKey(),
+    ]) {
+      queryClient.removeQueries({ queryKey, predicate })
+    }
+    if (queryHash === pageHash) return
+    // The page's overview has accounts and featured apps of its own. This one
+    // takes its place, so the page opens on it instead of on a blank.
+    const hadPage = queryClient.getQueryData(pageKey) !== undefined
+    queryClient.removeQueries({ queryKey: pageKey, exact: true, predicate })
+    if (hadPage && queryClient.getQueryState(pageKey) === undefined) {
+      queryClient.setQueryData(pageKey, overview, {
+        updatedAt: state.dataUpdatedAt,
+      })
+    }
+  })
 }

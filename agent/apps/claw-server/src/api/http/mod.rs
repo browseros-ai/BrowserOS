@@ -164,10 +164,6 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/v1/connectors", get(connectors::overview))
         .route("/api/v1/connectors/catalog", get(connectors::catalog))
         .route(
-            "/api/v1/connectors/setup",
-            put(connectors::save_setup).delete(connectors::remove_setup),
-        )
-        .route(
             "/api/v1/connectors/requests",
             post(connectors::create_request),
         )
@@ -326,7 +322,7 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
     let connectors_write = is_connectors && !connectors_read;
     // These routes require the actual extension Origin. A headerless native
     // client or an opaque origin cannot request Watch metadata, focus, or any
-    // state-changing connectors route (setup routes included).
+    // state-changing connectors route.
     let cockpit_only = path == "/api/v1/cockpit/live"
         || (path.starts_with("/api/v1/sessions/") && path.ends_with("/watch"))
         || connectors_write;
@@ -400,7 +396,7 @@ fn is_plan_path(path: &str) -> bool {
     path == "/api/v1/plan" || path.starts_with("/api/v1/plan/")
 }
 
-/// Connectors routes manage provider keys, sign-in requests, and per-account access.
+/// Connectors routes manage hosted sign-in requests and per-account access.
 /// State-changing methods require the exact cockpit extension Origin; GET joins the
 /// trusted-origin group beside `/api/v1/plan`.
 fn is_connectors_path(path: &str) -> bool {

@@ -74,6 +74,8 @@ let pageReadFails: boolean
 /** The full list of apps, or nothing while it can't be read. */
 let catalog: ConnectorsCatalog | undefined
 let catalogReads: number
+/** Set while the page's own reads are kept waiting. */
+let pageReadWaits: Promise<void> | undefined
 let toasts: { title?: ReactNode; description?: ReactNode }[]
 let opened: unknown[]
 let captured: unknown[]
@@ -105,10 +107,12 @@ mock.module('@/modules/api/client', () => ({
         if (refresh === 'foreground') {
           pageReads += 1
           if (pageReadFails) throw new TypeError('Failed to fetch')
+          await pageReadWaits
         }
         return overview
       }
       const everything = [...overview.connectors, NOTION]
+      if (overview.hosted !== 'on') return overview
       const connectors = everything.filter(
         ({ id, name }) =>
           id.includes(query) || name.toLowerCase().includes(query),
@@ -142,6 +146,7 @@ const { connectToastHost } = await import('@/modules/toast/toast')
 const { useWaitingConnectAsk } = await import(
   '@/modules/attention/attention.hooks'
 )
+const { followPlan } = await import('@/modules/api/connectors.hooks')
 const { Connectors } = await import('./Connectors')
 
 /** An app only a search knows: no account, and not featured. */
@@ -178,6 +183,7 @@ beforeEach(async () => {
   reads = 0
   pageReads = 0
   pageReadFails = false
+  pageReadWaits = undefined
   catalog = undefined
   catalogReads = 0
   toasts = []
@@ -318,6 +324,7 @@ async function mount(
 ) {
   if (name) overview = fixture(name)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  followPlan(client)
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
@@ -587,7 +594,12 @@ describe('connecting from More apps', () => {
       'Slack already has 5 of 5 accounts. Disconnect one to add another.',
     ],
     [403, 'not_entitled', 'This needs the ultrafast plan.'],
-    [503, 'provider_unreachable', 'Couldn’t reach Composio. Try again.'],
+    [
+      503,
+      'provider_unreachable',
+      'The service behind your apps can’t be reached. Try again.',
+    ],
+    [503, 'not_set_up', 'Connectors are off on this computer.'],
     [
       500,
       'internal',
@@ -840,7 +852,9 @@ describe('while signing in', () => {
     await mount('request-authorizing')
     reply = refusal(503, 'provider_unreachable')
     await click(button('Open sign-in again'))
-    expect(alertText()).toBe('Couldn’t reach Composio. Try again.')
+    expect(alertText()).toBe(
+      'The service behind your apps can’t be reached. Try again.',
+    )
     await poll(fixture('request-asked'))
     expect(heading()).toBe('Connect Google Calendar')
     expect(alertText()).toBe('')
@@ -1435,6 +1449,457 @@ describe('connecting from the full list of apps', () => {
     })
     await settle()
     expect([reads, pageReads, catalogReads]).toEqual([1, 0, 0])
+  })
+})
+
+/**
+ * The plan can start or end while the page stays in front, and so can an
+ * outage. The page doesn't poll, so the sidebar's poll brings the word.
+ */
+describe('connectors going off and on under an open page', () => {
+  const NEEDS_PLAN = 'hosted-needs-plan'
+  const LISTS = ['api', 'connectors-catalog']
+  const apps = () =>
+    [...container.querySelectorAll('section h2')].map((title) => clean(title))
+  const page = () => clean(container)
+  const search = () =>
+    container.querySelector('input[type="search"]') as HTMLInputElement
+  const said = () =>
+    [...container.querySelectorAll('p[role="status"]')]
+      .map(clean)
+      .filter(Boolean)
+
+  function everyApp(): ConnectorsCatalog {
+    return JSON.parse(
+      readFileSync(join(FIXTURES, 'connectors-catalog-ready.json'), 'utf8'),
+    ) as ConnectorsCatalog
+  }
+
+  async function searchFor(value: string) {
+    await act(async () => {
+      search().value = value
+      fire(search(), 'input')
+    })
+    await settle(300)
+  }
+
+  async function open(name = 'accounts') {
+    catalog = everyApp()
+    await mount(name, '/connectors', <Sidebar />)
+  }
+
+  const show = (beside: ReactNode) =>
+    act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/connectors']}>
+            <Sidebar />
+            {beside}
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+  /** Goes to another page. The sidebar stays, and so does the query cache. */
+  const leave = () => show(null)
+  const comeBack = () => show(<Connectors />)
+
+  const LATER = { id: 'later', name: 'Later', summary: 'Added since.' }
+
+  /** Keeps the page's own reads waiting. The sidebar's poll answers as before. */
+  function holdReads() {
+    let release: (list: ConnectorsCatalog) => void = () => undefined
+    const list = new Promise<ConnectorsCatalog>((resolve) => {
+      release = resolve
+    })
+    catalog = list as unknown as ConnectorsCatalog
+    pageReadWaits = list.then(() => {
+      pageReadWaits = undefined
+    })
+    return { release: (next: ConnectorsCatalog) => release(next) }
+  }
+
+  function expectNoApps() {
+    expect(apps()).toEqual([])
+    expect(container.querySelectorAll('li')).toHaveLength(0)
+    expect(search()).toBeNull()
+    expect(page()).not.toMatch(/example\.test|Slack|Gmail|Couldn’t/)
+  }
+
+  for (const [name, says] of [
+    [NEEDS_PLAN, 'Get ultrafast'],
+    ['not-set-up', 'Connectors aren’t available'],
+  ] as const) {
+    it(`tests that ${name} takes every app off the page at the next poll`, async () => {
+      await open()
+      expect(apps()).toEqual(['Your apps', 'More apps · 148'])
+      expect(pageReads).toBe(1)
+
+      await sidebarPoll(fixture(name))
+      expectNoApps()
+      expect(page()).toContain(says)
+      expect(pageReads).toBe(2)
+      expect(client.getQueryData(LISTS)).toBeUndefined()
+
+      // It has caught up, so further polls ask for nothing.
+      const before = catalogReads
+      await sidebarPoll(fixture(name))
+      await sidebarPoll(fixture(name))
+      expect([pageReads, catalogReads]).toEqual([2, before])
+    })
+  }
+
+  it('tests that apps don’t wait on the page’s own read, which can fail', async () => {
+    await open()
+    pageReadFails = true
+    await sidebarPoll(fixture(NEEDS_PLAN))
+    expect(apps()).toEqual([])
+    expect(page()).toContain('Get ultrafast')
+    expect(page()).not.toContain('example.test')
+
+    // Asked again at the next poll, and then it is settled.
+    const before = pageReads
+    pageReadFails = false
+    await sidebarPoll(fixture(NEEDS_PLAN))
+    expect(pageReads).toBe(before + 1)
+    expectNoApps()
+  })
+
+  it('tests that a plan that comes back shows a new list and new matches, never the ones from before', async () => {
+    await open()
+    await searchFor('jira')
+    expect(page()).toContain('Jira')
+    await searchFor('')
+    await sidebarPoll(fixture(NEEDS_PLAN))
+
+    let arrive: () => void = () => undefined
+    const later = { ...everyApp(), apps: everyApp().apps.slice(0, 20) }
+    catalog = new Promise<ConnectorsCatalog>((resolve) => {
+      arrive = () => resolve(later)
+    }) as unknown as ConnectorsCatalog
+    const before = catalogReads
+    await sidebarPoll(fixture('accounts'))
+    expect(catalogReads).toBe(before + 1)
+    // Only what the new overview brought, until the new list is here.
+    expect(apps()).toEqual(['Your apps', 'More apps'])
+    expect(tileNames()).toEqual(['Slack'])
+
+    await act(async () => arrive())
+    await settle()
+    expect(apps()).toEqual(['Your apps', 'More apps · 18'])
+    expect(clean(row('work'))).toContain('work@example.test')
+  })
+
+  const tileNames = () =>
+    [
+      ...container.querySelectorAll('section[aria-label="More apps"] button'),
+    ].map((tile) => nameOf(tile).replace('Connect ', ''))
+
+  it('tests that getting the plan opens the apps without a click or a reload', async () => {
+    catalog = undefined
+    await mount(NEEDS_PLAN, '/connectors', <Sidebar />)
+    expectNoApps()
+
+    catalog = everyApp()
+    await sidebarPoll(fixture('ready-empty'))
+    expect(apps()).toEqual(['Your apps', 'More apps · 150'])
+    expect(page()).not.toContain('Get ultrafast')
+    expect(page()).toContain('Included with ultrafast.')
+  })
+
+  it('tests that an outage a poll brings keeps the saved accounts, and the list is read again after it', async () => {
+    await open()
+    await sidebarPoll({ ...fixture('accounts'), setup: 'unreachable' })
+    expect(apps()).toEqual(['Your apps'])
+    expect(page()).toContain('Couldn’t check your apps')
+    expect(clean(row('work'))).toContain('work@example.test')
+    expect(clean(row('personal'))).toContain('personal@example.test')
+    expect(page()).not.toContain('Get ultrafast')
+
+    const before = catalogReads
+    await sidebarPoll(fixture('accounts'))
+    expect(apps()).toEqual(['Your apps', 'More apps · 148'])
+    expect(catalogReads).toBe(before + 1)
+  })
+
+  it('tests that someone coming back to the page never sees the apps of a plan that ended meanwhile', async () => {
+    await open()
+    await leave()
+    await sidebarPoll(fixture(NEEDS_PLAN))
+    expect(pageReads).toBe(1)
+
+    // Without this read the page has only its cache and the poll to go by.
+    pageReadFails = true
+    await comeBack()
+    expect(apps()).toEqual([])
+    expect(page()).toContain('Get ultrafast')
+    await settle()
+    expect(apps()).toEqual([])
+    expect(client.getQueryData(LISTS)).toBeUndefined()
+  })
+
+  /**
+   * The plan ends and is back again while the page is closed, within the ten
+   * minutes a list is kept. Before and after look alike to the page, so only
+   * what was seen in between can say that its lists are from another time.
+   */
+  describe('while the page is closed', () => {
+    /** Someone else's plan year: other featured apps, accounts and list. */
+    function renewed(): ConnectorsOverview {
+      const next = fixture('accounts')
+      const gmail = next.connectors.find(({ id }) => id === 'gmail')
+      return {
+        ...next,
+        connectors: [
+          ...(gmail
+            ? [{ ...gmail, accounts: gmail.accounts.slice(0, 1) }]
+            : []),
+          NOTION,
+        ],
+      }
+    }
+    const OLD = /Slack|Jira|personal@example/
+
+    for (const [name, off] of [
+      ['ended', NEEDS_PLAN],
+      ['was not on offer', 'not-set-up'],
+    ] as const) {
+      it(`tests that nothing from before is on screen again after the plan ${name} and came back`, async () => {
+        await open()
+        await searchFor('jira')
+        expect(page()).toContain('Jira')
+        await searchFor('')
+        await leave()
+
+        const [pagesBefore, listsBefore] = [pageReads, catalogReads]
+        await sidebarPoll(fixture(off))
+        await sidebarPoll(renewed())
+        // The closed page asks for nothing, whatever the poll brings.
+        expect([pageReads, catalogReads]).toEqual([pagesBefore, listsBefore])
+
+        // Neither of the page's own reads answers, so all it has is its cache.
+        const { release } = holdReads()
+        await comeBack()
+        expect(page()).not.toMatch(OLD)
+        expect(tileNames()).toEqual(['Notion'])
+        expect(clean(row('work'))).toContain('work@example.test')
+
+        await act(async () => release({ ...everyApp(), apps: [LATER] }))
+        await settle()
+        expect(apps()).toEqual(['Your apps', 'More apps · 1'])
+        expect(tileNames()).toEqual(['Later'])
+        expect(page()).not.toMatch(OLD)
+        // One read of each, as for anyone who opens the page.
+        expect([pageReads, catalogReads]).toEqual([
+          pagesBefore + 1,
+          listsBefore + 1,
+        ])
+      })
+    }
+
+    it('tests that a read still on its way when the page closed can’t bring the old list back', async () => {
+      const { release } = holdReads()
+      await mount('accounts', '/connectors', <Sidebar />)
+      await leave()
+      await sidebarPoll(fixture(NEEDS_PLAN))
+      await act(async () => release(everyApp()))
+      await settle()
+      await sidebarPoll(renewed())
+
+      // It never got as far as an overview, so this is a first visit again.
+      const later = holdReads()
+      await comeBack()
+      expect(apps()).toEqual([])
+      expect(page()).not.toMatch(OLD)
+      await act(async () => later.release({ ...everyApp(), apps: [LATER] }))
+      await settle()
+      expect(tileNames()).toEqual(['Later'])
+      expect(page()).not.toMatch(OLD)
+    })
+
+    it('tests that the page’s own late word that the plan ended counts too', async () => {
+      await open()
+      const { release } = holdReads()
+      await act(async () => {
+        void client.refetchQueries({ queryKey: ['api', 'connectors', 'page'] })
+      })
+      await leave()
+      overview = fixture(NEEDS_PLAN)
+      await act(async () => release(everyApp()))
+      await settle()
+      expect(client.getQueryData(LISTS)).toBeUndefined()
+    })
+
+    it('tests that an outage meanwhile keeps the list to show, and has it read again', async () => {
+      await open()
+      await leave()
+      const before = catalogReads
+      await sidebarPoll({ ...fixture('accounts'), setup: 'unreachable' })
+      await sidebarPoll(fixture('accounts'))
+      expect(catalogReads).toBe(before)
+
+      const { release } = holdReads()
+      await comeBack()
+      expect(apps()).toEqual(['Your apps', 'More apps · 148'])
+      await act(async () => release({ ...everyApp(), apps: [LATER] }))
+      await settle()
+      expect(catalogReads).toBe(before + 1)
+      expect(tileNames()).toEqual(['Later'])
+    })
+
+    it('tests that a visit elsewhere with nothing changed still uses the list again', async () => {
+      await open()
+      await leave()
+      const before = catalogReads
+      await sidebarPoll(fixture('accounts'))
+      await sidebarPoll(fixture('accounts'))
+      await comeBack()
+      await settle()
+      expect(apps()).toEqual(['Your apps', 'More apps · 148'])
+      expect(catalogReads).toBe(before)
+    })
+  })
+
+  for (const [name, says] of [
+    [NEEDS_PLAN, 'Get ultrafast'],
+    ['not-set-up', 'Connectors aren’t available'],
+  ] as const) {
+    it(`tests that a fallback search observing ${name} clears accounts and tiles before any poll arrives`, async () => {
+      catalog = undefined
+      await mount('accounts', '/connectors', <Sidebar />)
+      const pagesBefore = pageReads
+      const readsBefore = reads
+
+      overview = fixture(name)
+      await searchFor('slack')
+
+      // Cleared immediately on the search reply without waiting for a poll or extra idle/page reads.
+      expect(page()).toContain(says)
+      expectNoApps()
+      expect(page()).not.toContain('Couldn’t search')
+      expect(pageReads).toBe(pagesBefore)
+      expect(reads).toBe(readsBefore)
+      expect(client.getQueryData(LISTS)).toBeUndefined()
+      expect(
+        client.getQueryData<ConnectorsOverview>(['api', 'connectors'])?.hosted,
+      ).toBe(fixture(name).hosted)
+
+      // Subsequent matching polls stay quiet.
+      await sidebarPoll(fixture(name))
+      expect(pageReads).toBe(pagesBefore)
+      expectNoApps()
+
+      // When the plan returns, the page recovers cleanly with the kept search
+      // applied to the fresh list, and clearing it shows every app and account.
+      catalog = everyApp()
+      await sidebarPoll(fixture('accounts'))
+      expect(search().value).toBe('slack')
+      expect(apps()).toEqual(['More apps · 1'])
+      expect(page()).toContain('Slack')
+
+      await searchFor('')
+      expect(apps()).toEqual(['Your apps', 'More apps · 148'])
+      expect(clean(row('work'))).toContain('work@example.test')
+    })
+  }
+
+  it('tests that a fallback search observing an isolated outage stays retryable and keeps accounts', async () => {
+    catalog = undefined
+    await mount('accounts', '/connectors', <Sidebar />)
+    overview = { ...fixture('accounts'), setup: 'unreachable' }
+    await searchFor('slack')
+    expect(page()).toContain('Couldn’t search for “slack”.')
+    expect(search()).not.toBeNull()
+    expect(clean(row('work'))).toContain('work@example.test')
+    expect(page()).not.toContain('Get ultrafast')
+
+    overview = fixture('accounts')
+    await click(button('Try again'))
+    expect(page()).not.toContain('Couldn’t search')
+    expect(page()).toContain('Slack')
+  })
+
+  it('tests that an older poll never undoes what the page has read since', async () => {
+    await open()
+    await act(async () => {
+      client.setQueryData(['api', 'connectors'], fixture(NEEDS_PLAN), {
+        updatedAt: Date.now() - 60_000,
+      })
+    })
+    await settle()
+    expect(apps()).toEqual(['Your apps', 'More apps · 148'])
+    expect(pageReads).toBe(1)
+  })
+
+  it('tests that dialogs about an app close with it, send nothing, and leave focus on what is there now', async () => {
+    const openers: [string, () => Promise<void>][] = [
+      ['connect', () => click(button('Connect Slack'))],
+      ['reconnect', () => click(button('Reconnect personal on Gmail'))],
+      [
+        'rename',
+        async () => {
+          await click(button('More for work on Gmail'))
+          await click(button('Rename'))
+        },
+      ],
+      [
+        'disconnect',
+        async () => {
+          await click(button('More for work on Gmail'))
+          await click(button('Disconnect'))
+        },
+      ],
+    ]
+    for (const [name, opens] of openers) {
+      await open()
+      await opens()
+      expect([name, dialog() !== null]).toEqual([name, true])
+      await sidebarPoll(fixture(NEEDS_PLAN))
+      expect([name, dialog() !== null]).toEqual([name, false])
+      expect(clean(document.activeElement)).toBe('Connect your apps')
+
+      // The plan coming back doesn't bring the dialog back with it.
+      await sidebarPoll(fixture('accounts'))
+      expect([name, dialog() !== null]).toEqual([name, false])
+      await act(async () => root.render(null))
+    }
+    expect(sent).toEqual([])
+  })
+
+  it('tests that an open sign-in goes with the plan, without a word that it was refused', async () => {
+    await open('request-authorizing')
+    expect(heading()).toBe('Waiting for you to finish signing in')
+    await sidebarPoll(fixture(NEEDS_PLAN))
+    expect(dialog()).toBeNull()
+    expect(page()).not.toMatch(/isn’t connected|declined|Sign-in didn’t/)
+    expect(toasts).toEqual([])
+    expect(sent).toEqual([])
+  })
+
+  it('tests that a change refused because connectors are off brings the page up to date', async () => {
+    await open()
+    await click(button('Connect Slack'))
+    await click(button('Use the label work'))
+    reply = refusal(503, 'not_set_up')
+    overview = fixture(NEEDS_PLAN)
+    await click(button(CONTINUE))
+    expect(sent).toHaveLength(1)
+    expect(dialog()).toBeNull()
+    expectNoApps()
+    expect(clean(document.activeElement)).toBe('Connect your apps')
+  })
+
+  it('tests that each change is said once by a screen reader, and opening the page is not a change', async () => {
+    await open()
+    expect(said()).toEqual([])
+    await sidebarPoll(fixture(NEEDS_PLAN))
+    expect(said()).toEqual(['Connectors are off. They come with ultrafast.'])
+    await sidebarPoll(fixture('accounts'))
+    expect(said()).toEqual(['Your apps are ready.'])
+
+    // The outage's own card is an alert, so nothing is said beside it.
+    await sidebarPoll({ ...fixture('accounts'), setup: 'unreachable' })
+    expect(said()).toEqual([])
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
   })
 })
 

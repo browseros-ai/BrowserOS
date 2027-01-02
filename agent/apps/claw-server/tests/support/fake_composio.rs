@@ -38,6 +38,7 @@ pub struct LoggedRequest {
     pub path: String,
     pub query: Option<String>,
     pub api_key: Option<String>,
+    pub authorization: Option<String>,
     pub body: String,
 }
 
@@ -414,6 +415,11 @@ async fn handle(State(shared): State<Shared>, request: Request) -> Response {
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let authorization = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let body_bytes = to_bytes(request.into_body(), 4 * 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -428,6 +434,7 @@ async fn handle(State(shared): State<Shared>, request: Request) -> Response {
             path: path.clone(),
             query: query.clone(),
             api_key: api_key.clone(),
+            authorization,
             body: body_text.clone(),
         });
     }

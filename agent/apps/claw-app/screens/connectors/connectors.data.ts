@@ -8,7 +8,6 @@ import type {
   Connector,
   ConnectorsCatalog,
   ConnectorsOverview,
-  ConnectorsSetupState,
 } from '@browseros/claw-api'
 import {
   skipToken,
@@ -19,6 +18,8 @@ import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { apiClient } from '@/modules/api/client'
 import {
+  applyOffPlanSearch,
+  forgetConnectorLists,
   storeConnectors,
   useConnectorSearch,
   useConnectors,
@@ -26,6 +27,9 @@ import {
   useConnectorsPage,
 } from '@/modules/api/connectors.hooks'
 import {
+  type ConnectorsState,
+  connectorsAreOff,
+  connectorsState,
   matchConnectors,
   splitConnectors,
   unconnectedApps,
@@ -42,6 +46,8 @@ const CATALOG_FRESH_MS = 10 * 60_000
 export interface ConnectorsData {
   /** Undefined until the first read arrives. */
   overview: ConnectorsOverview | undefined
+  /** What the page is; undefined for as long as the overview is. */
+  state: ConnectorsState | undefined
   /** Connectors with accounts, narrowed to the matches while searching. */
   yours: Connector[]
   /** Connectors that can still be connected, narrowed the same way. */
@@ -70,12 +76,16 @@ export interface ConnectorsData {
 }
 
 /**
- * The Connectors page's one data hook: setup, the two lists, and the search.
+ * The Connectors page's one data hook: its state, the two lists, and the search.
  *
- *   overview ──► setup, Your apps ─────────────┐
+ *   overview ──► the state, Your apps ─────────┐
  *   catalog ───► every app, searched here ─────┼─► the two lists
  *   no catalog ► the overview's featured apps, │
- *                searched by the server ───────┘
+ *                searched by the provider ─────┘
+ *
+ * So what is typed stays on the page while the catalog is here. Without it, a
+ * failed refresh included, the local server hands each search to the provider,
+ * through BrowserOS's service like everything else. The privacy docs say both.
  *
  * The catalog only ever adds to the page. Until it arrives, or when it can't be
  * read, the overview alone fills both lists and nothing is said about it.
@@ -83,22 +93,23 @@ export interface ConnectorsData {
 export function useConnectorsData(): ConnectorsData {
   const queryClient = useQueryClient()
   // Sign-ins and expiry happen outside this page, so every focus reads again with 30 s freshness.
-  const overview = useConnectorsPage({
+  const page = useConnectorsPage({
     staleTime: 0,
     refetchInterval: (query) =>
       query.state.data?.request ? OPEN_REQUEST_POLL_MS : false,
   })
-  useIncomingRequest(overview)
-  const setup = overview.data?.setup
-  const catalog = useCatalog(setup)
+  const overview = useNewestOverview(page)
+  const state = overview && connectorsState(overview)
+  const catalog = useCatalog(state)
   const [isManualRetry, setIsManualRetry] = useState(false)
   const [typed, setTyped] = useState('')
   // What was typed last time the typing stopped.
   const [submitted, setSubmitted] = useState('')
-  // Searching needs a key that works. While it can't, the box is gone and nobody
-  // could clear a filter, so the search is set aside: it neither runs nor hides
-  // saved accounts. It applies again when the box is back, still filled in.
-  const isAvailable = setup === 'ready'
+  // Searching needs connectors that are on and in reach. While they aren't, the
+  // box is gone and nobody could clear a filter, so the search is set aside: it
+  // neither runs nor hides saved accounts. It applies again when the box is
+  // back, still filled in.
+  const isAvailable = state === 'ready'
   // Matching on the page costs nothing, so it keeps up with every letter.
   const wanted = catalog ? typed.trim() : submitted
   const query = isAvailable ? wanted : ''
@@ -112,6 +123,14 @@ export function useConnectorsData(): ConnectorsData {
       found.state.data?.setup === 'ready' ? SEARCH_FRESH_MS : 0,
   })
 
+  // The lists live in the query cache, outside React, and outlast the state they
+  // were read in. This drops the ones on this page, and `followPlan` the ones a
+  // closed page left behind. Declared after the queries that read them, so those
+  // are already switched off and a dropped list isn't read straight back.
+  useEffect(() => {
+    if (connectorsAreOff(state)) forgetConnectorLists(queryClient)
+  }, [state, queryClient])
+
   // A debounce timer tied to the typed text; the next keystroke or leaving the page clears it.
   useEffect(() => {
     const next = typed.trim()
@@ -120,11 +139,30 @@ export function useConnectorsData(): ConnectorsData {
     return () => clearTimeout(timer)
   }, [typed, submitted])
 
-  const searchUnreachable =
-    !results.isPlaceholderData && results.data?.setup === 'unreachable'
-  const searchFailed = asksServer && (results.isError || searchUnreachable)
+  // An isolated outage on a search keeps the page up and the search retryable.
+  // Plan loss (`hosted !== 'on'`) transitions the page out of ready via
+  // `followPlan` (with this effect as defense-in-depth if `followPlan` is
+  // absent), rather than leaving stale accounts behind a search error.
+  const offPlanSearch =
+    asksServer &&
+    !results.isPlaceholderData &&
+    results.data !== undefined &&
+    results.data.hosted !== 'on'
+      ? results.data
+      : undefined
+  useEffect(() => {
+    if (!offPlanSearch) return
+    applyOffPlanSearch(queryClient, offPlanSearch, results.dataUpdatedAt)
+  }, [offPlanSearch, results.dataUpdatedAt, queryClient])
 
-  const listed = overview.data?.connectors ?? []
+  const searchRefused =
+    !results.isPlaceholderData &&
+    results.data !== undefined &&
+    results.data.hosted === 'on' &&
+    results.data.setup !== 'ready'
+  const searchFailed = asksServer && (results.isError || searchRefused)
+
+  const listed = overview?.connectors ?? []
   // Until the first matches arrive, or when a search fails, everything stays on screen.
   const shown =
     asksServer && !searchFailed ? (results.data?.connectors ?? listed) : listed
@@ -140,7 +178,7 @@ export function useConnectorsData(): ConnectorsData {
         })
         await storeConnectors(queryClient, fresh)
       } catch {
-        await overview.refetch()
+        await page.refetch()
       } finally {
         setIsManualRetry(false)
       }
@@ -156,15 +194,16 @@ export function useConnectorsData(): ConnectorsData {
   }
 
   return {
-    overview: overview.data,
+    overview,
+    state,
     yours: catalog ? matchConnectors(lists.yours, query) : lists.yours,
     more: catalog
       ? matchConnectors(unconnectedApps(catalog, lists.yours), query)
       : lists.more,
     hasEveryApp: catalog !== undefined,
-    isLoading: overview.isPending,
-    isError: overview.isError,
-    isRetrying: overview.isFetching || isManualRetry,
+    isLoading: page.isPending,
+    isError: page.isError,
+    isRetrying: page.isFetching || isManualRetry,
     retry,
     search: {
       isAvailable,
@@ -186,28 +225,30 @@ export function useConnectorsData(): ConnectorsData {
 
 /**
  * Every app there is, or undefined while the page has to do without the list.
- * That includes a list still in hand from before the key or the provider
- * stopped working: nothing on it could be connected.
+ * That includes a list still in hand from before the plan ended or the service
+ * went out of reach: nothing on it could be connected.
  */
 function useCatalog(
-  setup: ConnectorsSetupState | undefined,
+  state: ConnectorsState | undefined,
 ): ConnectorsCatalog | undefined {
   const { data, status } = useConnectorsCatalog({
     // Read beside the overview, not after it, so the page fills in once. When
-    // the overview says no key works there is nothing to list until one does.
-    enabled: setup === undefined || setup === 'ready',
-    // A list from before the key worked, after a failed refresh, or from before
-    // an upgrade is asked for again whenever the page opens or returns to focus.
-    staleTime: ({ state }) =>
-      state.status === 'success' &&
-      state.data?.setup === 'ready' &&
-      state.data.connect === 'allowed'
+    // the overview says connectors are off or out of reach, there is nothing to
+    // list until that changes.
+    enabled: state === undefined || state === 'ready',
+    // A list from before connectors were on, after a failed refresh, or from
+    // before an upgrade is asked for again whenever the page opens or returns
+    // to focus.
+    staleTime: ({ state: read }) =>
+      read.status === 'success' &&
+      read.data?.setup === 'ready' &&
+      read.data.connect === 'allowed'
         ? CATALOG_FRESH_MS
         : 0,
     // Leaving the page for a while doesn't use up the ten minutes.
     gcTime: CATALOG_FRESH_MS,
   })
-  return setup === 'ready' &&
+  return state === 'ready' &&
     status === 'success' &&
     data.setup === 'ready' &&
     data.apps.length > 0
@@ -216,38 +257,47 @@ function useCatalog(
 }
 
 /**
- * Reads the page again when a request it doesn't have turns up. The page polls
- * only while it knows of an open request, so while it stays in front, word of
- * the first one has to come from outside it:
+ * The overview to draw, and when the page's own has to be read again. The page
+ * polls only while it knows of an open request, so while it stays in front,
+ * word of anything else has to come from outside it:
  *
- *   sidebar's poll ──► the idle overview names a request ──┐
- *   notification ────► `?request=<id>` in the address ─────┴─► one page read
+ *   sidebar's poll ──► the idle overview has another state ──► drawn at once ─┐
+ *                      or names a request the page doesn't have ─────────────┼─► one page read
+ *   notification ────► `?request=<id>` in the address ───────────────────────┘
+ *
+ * The idle overview is drawn while the page catches up, because a plan that
+ * ended may leave no app on screen that can no longer be connected, not even
+ * for as long as a slow or failing read takes.
  *
  * Each read answers one of those events. The page's own reads can reach the
  * provider, so a timer here would have an idle page polling it.
  */
-function useIncomingRequest({
+function useNewestOverview({
   data,
   dataUpdatedAt,
   refetch,
-}: UseQueryResult<ConnectorsOverview>): void {
+}: UseQueryResult<ConnectorsOverview>): ConnectorsOverview | undefined {
   const queryClient = useQueryClient()
   const [params] = useSearchParams()
   const linked = params.get('request')
   // Disabled, so it only watches what the sidebar's poll puts in the cache.
   const idle = useConnectors({ enabled: false })
-  const waiting = idle.data?.request?.id
-  const shown = data?.request?.id
-
   // Only a newer idle read counts: an older one may name a request the page
-  // already saw end. If this read fails, or one already on its way misses the
-  // request, the next idle read brings it back here.
+  // already saw end, or a plan it already saw change.
+  const newer = idle.dataUpdatedAt > dataUpdatedAt ? idle.data : undefined
+  const hasMoved =
+    data !== undefined &&
+    newer !== undefined &&
+    connectorsState(newer) !== connectorsState(data)
+  const waiting = newer?.request?.id
+  const isBehind =
+    hasMoved || (waiting !== undefined && waiting !== data?.request?.id)
+
+  // If this read fails, or one already on its way misses the change, the next
+  // idle read brings it back here.
   useEffect(() => {
-    if (!waiting || waiting === shown) return
-    if (idle.dataUpdatedAt > dataUpdatedAt) {
-      void refetch({ cancelRefetch: false })
-    }
-  }, [waiting, shown, idle.dataUpdatedAt, dataUpdatedAt, refetch])
+    if (isBehind && idle.dataUpdatedAt) void refetch({ cancelRefetch: false })
+  }, [isBehind, idle.dataUpdatedAt, refetch])
 
   // A notification can put its link here before the sidebar's next poll. The
   // cache is read at that moment, not followed: a link stays in the address
@@ -259,4 +309,6 @@ function useIncomingRequest({
     )
     if (page?.request?.id !== linked) void refetch({ cancelRefetch: false })
   }, [linked, queryClient, refetch])
+
+  return hasMoved ? newer : data
 }

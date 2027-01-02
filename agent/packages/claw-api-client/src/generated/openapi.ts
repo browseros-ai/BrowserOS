@@ -1018,7 +1018,7 @@ export interface paths {
     }
     /**
      * Connectors setup state, catalog, accounts, and open or ended connect request.
-     * @description Joins the trusted-origin group beside the plan paths. Returns setup: not_set_up when no provider key is configured.
+     * @description Joins the trusted-origin group beside the plan paths. Returns setup: not_set_up when hosted connectors are not active on this computer.
      */
     get: operations['getConnectors']
     put?: never
@@ -1044,30 +1044,6 @@ export interface paths {
     put?: never
     post?: never
     delete?: never
-    options?: never
-    head?: never
-    patch?: never
-    trace?: never
-  }
-  '/api/v1/connectors/setup': {
-    parameters: {
-      query?: never
-      header?: never
-      path?: never
-      cookie?: never
-    }
-    get?: never
-    /**
-     * Verify and save or replace the provider project key.
-     * @description Requires the exact cockpit extension Origin. The key is verified with one provider request, kept in an owner-only file, and never returned. Works without an existing key once the connectors service is wired.
-     */
-    put: operations['saveConnectorsSetup']
-    post?: never
-    /**
-     * Forget the saved provider project key.
-     * @description Requires the exact cockpit extension Origin. Refused while a connect request is open.
-     */
-    delete: operations['removeConnectorsSetup']
     options?: never
     head?: never
     patch?: never
@@ -2341,19 +2317,15 @@ export interface components {
       runs: number
     }
     /**
-     * @description Whether connectors are ready on this computer. not_set_up: no provider key is saved. key_rejected: the saved key was rejected by the provider. unreachable: the provider could not be reached when building the overview.
+     * @description Whether connectors are ready on this computer. ready: hosted connectors are active and reachable. not_set_up: hosted connectors are unavailable on this build or require an active Ultrafast plan. unreachable: the hosted connector relay could not be reached when building the overview.
      * @enum {string}
      */
-    ConnectorsSetupState:
-      | 'ready'
-      | 'not_set_up'
-      | 'key_rejected'
-      | 'unreachable'
+    ConnectorsSetupState: 'ready' | 'not_set_up' | 'unreachable'
     /**
-     * @description Where the active provider project key comes from. page: saved from the Connectors page. environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
+     * @description Whether hosted connectors are active or available on this computer. on: connectors run through the BrowserOS hosted relay. needs_plan: this build offers hosted connectors and the current plan does not include them. off: this build has no hosted connectors.
      * @enum {string}
      */
-    ConnectorsKeySource: 'page' | 'environment' | 'none'
+    ConnectorsHostedState: 'on' | 'needs_plan' | 'off'
     /**
      * @description What agents may do with an account. read: reviewed read actions only. read_and_change: reads and changes.
      * @enum {string}
@@ -2405,8 +2377,6 @@ export interface components {
       | 'invalid_label'
       | 'not_entitled'
       | 'not_set_up'
-      | 'key_rejected'
-      | 'different_project'
       | 'provider_unreachable'
     /** @description Address snapshot shown during confirm_identity for the previous or newly signed-in account. */
     ConnectorAccountAddress: {
@@ -2513,10 +2483,10 @@ export interface components {
       askedBy?: string
       status: components['schemas']['ConnectorEndedRequestStatus']
     }
-    /** @description Canonical state rendered by the Connectors page and returned by every connector route. Never carries the provider key, a consent link, or a provider account id. */
+    /** @description Canonical state rendered by the Connectors page and returned by every connector route. Never carries a credential, consent link, or provider account id. */
     ConnectorsOverview: {
       setup: components['schemas']['ConnectorsSetupState']
-      keySource: components['schemas']['ConnectorsKeySource']
+      hosted: components['schemas']['ConnectorsHostedState']
       /** @description Display name of the configured provider, such as "Composio". */
       providerName: string
       /**
@@ -2530,13 +2500,6 @@ export interface components {
       request: components['schemas']['ConnectorConnectRequest'] | null
       /** @description The most recent request that ended without connecting (remembered for ten minutes), or null. */
       ended: components['schemas']['ConnectorEndedRequest'] | null
-    }
-    /** @description Save or replace the provider project key from the Connectors page. */
-    SaveConnectorsSetupRequest: {
-      /** @description The provider project key. Write only. Verified with the provider, stored in an owner-only file, and never returned, logged or audited. */
-      key: string
-      /** @description Set to true only after the person confirms replacing the key with one belonging to a different provider project. */
-      replaceProject?: boolean
     }
     /** @description Start connecting a new account from the Connectors page. */
     StartConnectorAccountRequest: {
@@ -2590,17 +2553,6 @@ export interface components {
       /** @description New label unique per connector among active accounts. */
       label?: string
       access?: components['schemas']['ConnectorAccess']
-    }
-    /** @description A conflict from saving a provider key. different_project carries accountCount (the number of accounts belonging to the previous project) so the page can confirm replacement with replaceProject: true. request_open carries no accountCount. */
-    ConnectorsSetupConflictError: {
-      code: string
-      message: string
-      requestId?: string
-      /**
-       * Format: int32
-       * @description Present only when code is different_project.
-       */
-      accountCount?: number
     }
   }
   responses: {
@@ -2703,7 +2655,7 @@ export interface components {
         'application/json': components['schemas']['ApiError']
       }
     }
-    /** @description not_set_up, when no provider key is configured on this computer. */
+    /** @description not_set_up, when hosted connectors are not active on this computer. */
     ConnectorsNotSetUp: {
       headers: {
         [name: string]: unknown
@@ -4598,92 +4550,6 @@ export interface operations {
       500: components['responses']['InternalError']
     }
   }
-  saveConnectorsSetup: {
-    parameters: {
-      query?: never
-      header?: never
-      path?: never
-      cookie?: never
-    }
-    requestBody: {
-      content: {
-        'application/json': components['schemas']['SaveConnectorsSetupRequest']
-      }
-    }
-    responses: {
-      /** @description The fresh overview after saving the key. */
-      200: {
-        headers: {
-          [name: string]: unknown
-        }
-        content: {
-          'application/json': components['schemas']['ConnectorsOverview']
-        }
-      }
-      400: components['responses']['BadRequest']
-      403: components['responses']['ConnectorsForbidden']
-      /** @description different_project (carrying accountCount) when replacing the key with one from another project while accounts exist, or request_open while a connect request is open. */
-      409: {
-        headers: {
-          [name: string]: unknown
-        }
-        content: {
-          'application/json': components['schemas']['ConnectorsSetupConflictError']
-        }
-      }
-      /** @description key_rejected when the provider did not accept the key. */
-      422: {
-        headers: {
-          [name: string]: unknown
-        }
-        content: {
-          'application/json': components['schemas']['ApiError']
-        }
-      }
-      500: components['responses']['InternalError']
-      /** @description provider_unreachable when the provider could not be reached to verify the key, or not_set_up while placeholder handlers are active. */
-      503: {
-        headers: {
-          [name: string]: unknown
-        }
-        content: {
-          'application/json': components['schemas']['ApiError']
-        }
-      }
-    }
-  }
-  removeConnectorsSetup: {
-    parameters: {
-      query?: never
-      header?: never
-      path?: never
-      cookie?: never
-    }
-    requestBody?: never
-    responses: {
-      /** @description The fresh overview after removing the saved key. */
-      200: {
-        headers: {
-          [name: string]: unknown
-        }
-        content: {
-          'application/json': components['schemas']['ConnectorsOverview']
-        }
-      }
-      403: components['responses']['ConnectorsForbidden']
-      /** @description request_open while a connect request is open. */
-      409: {
-        headers: {
-          [name: string]: unknown
-        }
-        content: {
-          'application/json': components['schemas']['ApiError']
-        }
-      }
-      500: components['responses']['InternalError']
-      503: components['responses']['ConnectorsNotSetUp']
-    }
-  }
   createConnectorRequest: {
     parameters: {
       query?: never
@@ -4736,7 +4602,7 @@ export interface operations {
         }
       }
       500: components['responses']['InternalError']
-      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      /** @description not_set_up when hosted connectors are not active, or provider_unreachable. */
       503: {
         headers: {
           [name: string]: unknown
@@ -4785,7 +4651,7 @@ export interface operations {
         }
       }
       500: components['responses']['InternalError']
-      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      /** @description not_set_up when hosted connectors are not active, or provider_unreachable. */
       503: {
         headers: {
           [name: string]: unknown
@@ -4847,7 +4713,7 @@ export interface operations {
       403: components['responses']['ConnectorsForbidden']
       404: components['responses']['NotFound']
       500: components['responses']['InternalError']
-      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      /** @description not_set_up when hosted connectors are not active, or provider_unreachable. */
       503: {
         headers: {
           [name: string]: unknown
@@ -4940,7 +4806,7 @@ export interface operations {
       403: components['responses']['ConnectorsForbidden']
       404: components['responses']['NotFound']
       500: components['responses']['InternalError']
-      /** @description not_set_up when no key is configured, or provider_unreachable. */
+      /** @description not_set_up when hosted connectors are not active, or provider_unreachable. */
       503: {
         headers: {
           [name: string]: unknown

@@ -96,5 +96,7 @@ impl Inner {
         if let Err(error) = self.store.forget().await {
             tracing::warn!(error = %error, "could not remove the old billing install");
         }
+        drop(state);
+        self.notify_plan_change();
     }
 }

@@ -1173,6 +1173,37 @@ impl Connectors {
         Ok(())
     }
 
+    /// Fails and clears any open connect request when the active hosted provider disappears
+    /// (for example when a plan ends), closing its consent tab so future connects are never wedged.
+    pub(super) async fn fail_open_request_on_provider_loss(&self) {
+        let consent_tab = {
+            let mut reg = self.inner.requests.lock().await;
+            let Some(open) = reg.open.take() else {
+                self.inner.request_open.store(false, Ordering::Release);
+                return;
+            };
+            self.inner.request_open.store(false, Ordering::Release);
+            let tab = match &open.phase {
+                RequestPhase::Authorizing { consent_tab, .. } => Some(*consent_tab),
+                RequestPhase::Asked { .. } | RequestPhase::ConfirmIdentity { .. } => None,
+            };
+            reg.record_ended(RememberedEnded {
+                id: open.id.clone(),
+                connector: open.connector.clone(),
+                label: open.label.clone(),
+                asked_by: open.asked_by.clone(),
+                status: ConnectorEndedRequestStatus::Failed,
+                ended_at: Instant::now(),
+            });
+            let _ = open.outcome_tx.send(Some(ConnectState::Failed));
+            tab
+        };
+        self.announce_request_change();
+        if let Some(tab) = consent_tab {
+            self.inner.tabs.close(tab).await;
+        }
+    }
+
     /// Declines or cancels an open connect request, or dismisses the card of an ended one.
     ///
     /// Cancel and Not now always win: any pending or newly signed-in provider account is deleted
@@ -1468,6 +1499,17 @@ impl Connectors {
         ) = snapshot;
 
         let Ok(built) = self.active_built_provider().await else {
+            let ended = self
+                .finish_request_without_connecting(
+                    req_id,
+                    Some(phase_seq),
+                    ConnectorEndedRequestStatus::Failed,
+                    true,
+                )
+                .await;
+            if ended {
+                self.inner.tabs.close(consent_tab).await;
+            }
             return false;
         };
 

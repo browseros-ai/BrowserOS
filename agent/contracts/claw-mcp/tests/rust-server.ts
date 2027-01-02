@@ -135,8 +135,13 @@ async function startServer(
   cdpPort: number,
   tmpPrefix: string,
   env: NodeJS.ProcessEnv = {},
+  savedFiles: Record<string, string> = {},
 ): Promise<ContractServer> {
   const root = await mkdtemp(join(tmpdir(), tmpPrefix))
+  for (const [name, contents] of Object.entries(savedFiles)) {
+    await mkdir(join(root, 'browserclaw'), { recursive: true })
+    await writeFile(join(root, 'browserclaw', name), contents)
+  }
   const serverPort = await findFreePort()
   const sidecar = await writeSidecar(root, serverPort, cdpPort)
   const serverEnv = { ...(await sandboxEnv(root)), ...env }
@@ -219,20 +224,38 @@ export function pursueNativeVersion(protocol: BrowserProtocol) {
     : undefined
 }
 
-export async function startPursueServer(cdpPort: number, workerPort: number) {
+/**
+ * The private server with a signed test plan. Its licence gateway is a fake inside the
+ * executable, so the plan routes end and restart the plan for real without an account.
+ */
+export async function startPursueServer(
+  cdpPort: number,
+  workerPort: number,
+  env: NodeJS.ProcessEnv = {},
+) {
   if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer()
   const protocol = await browserProtocol(cdpPort)
   return startServer(
     [PURSUE_BINARY, '--worker-port', String(workerPort)],
     cdpPort,
     'claw-mcp-pursue-',
-    { CLAW_NATIVE_BROWSEROS_VERSION: pursueNativeVersion(protocol) },
+    {
+      CLAW_NATIVE_BROWSEROS_VERSION: pursueNativeVersion(protocol),
+      // The plan turns connectors on, and they take their worker from the build. Point them at
+      // the same loopback worker, or a connector call would go to the release one.
+      CLAW_DECISIONS_URL: `http://127.0.0.1:${workerPort}/`,
+      ...env,
+    },
   )
 }
 
 export async function startRustServer(
   cdpPort: number,
-  options: { env?: NodeJS.ProcessEnv } = {},
+  options: {
+    env?: NodeJS.ProcessEnv
+    /** Files an earlier version left in the BrowserClaw directory, by name. */
+    savedFiles?: Record<string, string>
+  } = {},
 ): Promise<ContractServer> {
   if (!(await Bun.file(RUST_BINARY).exists())) {
     buildRustServer()
@@ -242,5 +265,6 @@ export async function startRustServer(
     cdpPort,
     'claw-mcp-rust-',
     options.env,
+    options.savedFiles,
   )
 }

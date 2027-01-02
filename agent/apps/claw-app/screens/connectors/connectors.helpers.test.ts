@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'bun:test'
-import type { Connector, ConnectorAccount } from '@browseros/claw-api'
-import { ApiResponseError } from '@browseros/claw-api-client'
+import type {
+  Connector,
+  ConnectorAccount,
+  ConnectorsOverview,
+} from '@browseros/claw-api'
 import {
   accountCountLine,
   connectedOn,
-  differentProjectLine,
-  isLoginKey,
+  connectorsAreOff,
+  connectorsState,
   matchConnectors,
   sameAccountLabels,
-  saveKeyFailure,
   unconnectedApps,
 } from './connectors.helpers'
 
@@ -25,13 +27,6 @@ function account(overrides: Partial<ConnectorAccount> = {}): ConnectorAccount {
   }
 }
 
-function refusal(status: number, body: Record<string, unknown>) {
-  return new ApiResponseError(new Response(null, { status }), {
-    message: 'words from the server',
-    ...body,
-  })
-}
-
 function connector(overrides: Partial<Connector> = {}): Connector {
   return {
     id: 'gmail',
@@ -42,6 +37,39 @@ function connector(overrides: Partial<Connector> = {}): Connector {
     ...overrides,
   }
 }
+
+describe('connectorsState', () => {
+  const HOSTED: ConnectorsOverview['hosted'][] = ['on', 'needs_plan', 'off']
+  const SETUP: ConnectorsOverview['setup'][] = [
+    'ready',
+    'unreachable',
+    'not_set_up',
+  ]
+
+  it('tests that only a plan with the service in reach is ready, whatever pair arrives', () => {
+    const table = HOSTED.map((hosted) =>
+      SETUP.map((setup) => connectorsState({ hosted, setup })),
+    )
+    expect(table).toEqual([
+      ['ready', 'unreachable', 'unreachable'],
+      ['needs_plan', 'needs_plan', 'needs_plan'],
+      ['unavailable', 'unavailable', 'unavailable'],
+    ])
+  })
+
+  it('tests that a value this page doesn’t know offers no apps', () => {
+    // What a server from before this page would say about someone's own key.
+    const hosted = 'ready' as ConnectorsOverview['hosted']
+    expect(connectorsState({ hosted, setup: 'ready' })).toBe('unavailable')
+  })
+
+  it('tests that an outage is not the same as off', () => {
+    expect(connectorsAreOff('unreachable')).toBe(false)
+    expect(connectorsAreOff(undefined)).toBe(false)
+    expect(connectorsAreOff('needs_plan')).toBe(true)
+    expect(connectorsAreOff('unavailable')).toBe(true)
+  })
+})
 
 describe('unconnectedApps', () => {
   it('tests that it keeps the order, leaves out connected apps, and gives each the plan’s answer', () => {
@@ -140,42 +168,5 @@ describe('connectedOn', () => {
     const now = new Date('2026-12-26T12:00:00Z')
     expect(connectedOn('2026-12-03T12:00:00Z', now)).not.toContain('2026')
     expect(connectedOn('2025-12-03T12:00:00Z', now)).toContain('2025')
-  })
-})
-
-describe('the words for a key that was not saved', () => {
-  it('tests that a login key is told apart from a project key', () => {
-    expect(isLoginKey('uak_synthetic')).toBe(true)
-    expect(isLoginKey('ak_synthetic')).toBe(false)
-  })
-
-  it('tests that each refusal has its own text and none repeats the server', () => {
-    const lines = [
-      refusal(422, { code: 'key_rejected' }),
-      refusal(503, { code: 'provider_unreachable' }),
-      refusal(409, { code: 'request_open' }),
-      refusal(500, { code: 'internal' }),
-      new TypeError('Failed to fetch'),
-    ].map((error) => saveKeyFailure(error, 'Composio'))
-
-    expect(lines).toEqual([
-      'Composio didn’t accept that key. Copy it again and paste it here.',
-      'Couldn’t reach Composio, so the key wasn’t saved. Try again.',
-      'Finish or cancel the open sign-in first, then save the key.',
-      'Couldn’t save the key. Check that BrowserOS is running, then try again.',
-      'Couldn’t save the key. Check that BrowserOS is running, then try again.',
-    ])
-  })
-
-  it('tests that another project’s key counts the accounts it would cost', () => {
-    const line = (accountCount?: number) =>
-      differentProjectLine(
-        refusal(409, { code: 'different_project', accountCount }),
-      )
-    expect(line(3)).toBe(
-      'This key belongs to a different project. Your 3 accounts would need to be connected again.',
-    )
-    expect(line(1)).toContain('Your 1 account would')
-    expect(line()).toContain('Your accounts would')
   })
 })

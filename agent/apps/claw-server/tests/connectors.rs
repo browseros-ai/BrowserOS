@@ -1,8 +1,8 @@
-//! Acceptance and contract tests for the `connectors` module (`BOSM-34` / ticket 02).
+//! Acceptance and contract tests for the proxy-only `connectors` module.
 //!
 //! Every test runs completely offline against the in-memory `Synthetic` provider, real
-//! SQLite (`m0038_connectors`), real `connectors.json` private storage, and the local
-//! `FakeGateway` billing server with synthetic `*@example.test` accounts.
+//! SQLite (`m0038_connectors`), and the local `FakeGateway` billing server with synthetic
+//! `*@example.test` accounts.
 
 #[path = "support/fake_gateway.rs"]
 mod fake_gateway;
@@ -18,14 +18,13 @@ use claw_server::{
         billing::{Billing, Secret},
         connectors::{
             Access, AccountId, AccountStatus, ActionClass, ActionEffect, ActionHints, ActionSpec,
-            Call, Called, ConnectorError, Connectors, Deps, FakePersonTabs, KeySource,
-            MAX_FILE_BYTES, MAX_STORED_RESULT_BYTES, NeedsAccountReason, PlanAsk, PlanRefusal,
-            PlanRules, ProviderAccount, ProviderAccountId, ProviderAccountStatus, ProviderError,
-            RULES, Refusal, RejectKind, SYNTHETIC_DEFAULT_KEY, Search, SendRefused, SetupStatus,
-            Tier, Waits, default_provider_factory,
+            Call, Called, ConnectorError, Connectors, Deps, FakePersonTabs, MAX_FILE_BYTES,
+            MAX_STORED_RESULT_BYTES, NeedsAccountReason, PlanAsk, PlanRefusal, PlanRules,
+            ProviderAccount, ProviderAccountId, ProviderAccountStatus, ProviderError, RULES,
+            Refusal, RejectKind, Search, SendRefused, SetupStatus, Tier, Waits,
             provider::synthetic::{
-                DEFAULT_FILE_HOST, DEFAULT_PROJECT, RecordedRequest, Synthetic,
-                SyntheticLinkOutcome, SyntheticOutcome,
+                DEFAULT_FILE_HOST, DEFAULT_HOSTED_USER, DEFAULT_PROJECT, RecordedRequest,
+                SYNTHETIC_TEST_KEY, Synthetic, SyntheticLinkOutcome, SyntheticOutcome,
             },
             reviewed, validate,
         },
@@ -47,12 +46,14 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter;
 use url::Url;
 
-const DEFAULT_KEY: &str = SYNTHETIC_DEFAULT_KEY;
+const DEFAULT_KEY: &str = SYNTHETIC_TEST_KEY;
 
 struct Harness {
     _dir: TempDir,
     data_dir: std::path::PathBuf,
+    #[allow(dead_code)]
     downloads_dir: std::path::PathBuf,
+    #[allow(dead_code)]
     db: Database,
     synthetic: Synthetic,
     connectors: Connectors,
@@ -60,14 +61,13 @@ struct Harness {
 
 impl Harness {
     async fn new() -> anyhow::Result<Self> {
-        Self::with_options(RULES, Waits::default(), Billing::default(), None).await
+        Self::with_options(RULES, Waits::default(), Billing::for_test(false)).await
     }
 
     async fn with_options(
         rules: PlanRules,
         waits: Waits,
         billing: Billing,
-        env_key: Option<Secret>,
     ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let data_dir = dir.path().to_path_buf();
@@ -76,14 +76,12 @@ impl Harness {
         let synthetic = Synthetic::with_default_fixture();
         let connectors = Connectors::new(Deps {
             db: db.clone(),
-            data_dir: data_dir.clone(),
             tabs: Arc::new(FakePersonTabs::new()),
             billing,
             rules,
             waits,
-            provider_factory: synthetic.factory(),
+            hosted_provider_factory: Some(synthetic.hosted_factory()),
             cancel: CancellationToken::new(),
-            env_key,
             read_dirs: Deps::static_read_dirs(vec![downloads_dir.clone()]),
         });
         Ok(Self {
@@ -96,13 +94,6 @@ impl Harness {
         })
     }
 
-    async fn save_default_key(&self) -> anyhow::Result<()> {
-        self.connectors
-            .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
-            .await?;
-        Ok(())
-    }
-
     async fn seed_connected_account(
         &self,
         connector: &str,
@@ -110,12 +101,11 @@ impl Harness {
         address: &str,
         access: Access,
     ) -> anyhow::Result<(AccountId, ProviderAccountId)> {
-        let user_id = self.connectors.provider_user_id().await;
         let local_id = AccountId::generate();
         let provider_id = ProviderAccountId::generate();
         self.synthetic.add_account(
             DEFAULT_PROJECT,
-            user_id,
+            DEFAULT_HOSTED_USER,
             ProviderAccount {
                 id: provider_id.clone(),
                 connector: connector.to_string(),
@@ -240,31 +230,30 @@ async fn provider_contract_suite_passes_against_synthetic() -> anyhow::Result<()
 }
 
 // =========================================================================
-// 2. No key saved (synthetic switch on or off)
+// 2. Unconfigured refuses without touching database until Ultrafast is active
 // =========================================================================
 
 #[tokio::test]
-async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes()
+async fn unconfigured_refuses_without_touching_database_until_ultrafast_enabled()
 -> anyhow::Result<()> {
-    for synthetic_enabled in [false, true] {
+    for (has_factory, has_ultrafast) in [(false, false), (false, true), (true, false)] {
         let dir = tempfile::tempdir()?;
         let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+        let synthetic = Synthetic::with_default_fixture();
         let connectors = Connectors::new(Deps {
             db: db.clone(),
-            data_dir: dir.path().to_path_buf(),
             tabs: Arc::new(FakePersonTabs::new()),
-            billing: Billing::default(),
+            billing: Billing::for_test(has_ultrafast),
             rules: RULES,
             waits: Waits::default(),
-            provider_factory: default_provider_factory(synthetic_enabled),
+            hosted_provider_factory: has_factory.then(|| synthetic.hosted_factory()),
             cancel: CancellationToken::new(),
-            env_key: None,
             read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
         });
 
         assert!(
             !connectors.configured(),
-            "configured() must be false with no key (synthetic_enabled={synthetic_enabled})"
+            "configured() must be false (has_factory={has_factory}, has_ultrafast={has_ultrafast})"
         );
 
         // Drop the connector tables so any DB touch would fail with a SQLite error instead
@@ -314,25 +303,24 @@ async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes
         ));
     }
 
-    // With synthetic switch on and a normal DB, saving key "synthetic" turns configured() true.
+    // With hosted factory + normal DB, activating Ultrafast turns configured() true.
     let dir = tempfile::tempdir()?;
     let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+    let synthetic = Synthetic::with_default_fixture();
+    let billing = Billing::for_test(false);
     let connectors = Connectors::new(Deps {
         db,
-        data_dir: dir.path().to_path_buf(),
         tabs: Arc::new(FakePersonTabs::new()),
-        billing: Billing::default(),
+        billing: billing.clone(),
         rules: RULES,
         waits: Waits::default(),
-        provider_factory: default_provider_factory(true),
+        hosted_provider_factory: Some(synthetic.hosted_factory()),
         cancel: CancellationToken::new(),
-        env_key: None,
         read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
     });
     assert!(!connectors.configured());
-    connectors
-        .set_key(Secret::new(SYNTHETIC_DEFAULT_KEY.to_string()), false)
-        .await?;
+    billing.set_ultrafast_for_test(true).await;
+    connectors.sync_with_plan().await;
     assert!(connectors.configured());
     let found = connectors
         .search(Search {
@@ -351,8 +339,7 @@ async fn unconfigured_refuses_without_touching_database_for_both_synthetic_modes
 
 #[tokio::test]
 async fn account_choice_covers_every_row_of_design_7_1() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
 
     let (work_id, work_prov_id) = h
         .seed_connected_account("gmail", "work", "work@example.test", Access::Read)
@@ -677,8 +664,7 @@ async fn account_choice_covers_every_row_of_design_7_1() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn action_classes_and_held_and_meta_refusals_match_design_7_2() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
 
     let (_gmail_ro, _) = h
         .seed_connected_account("gmail", "personal", "personal@example.test", Access::Read)
@@ -789,9 +775,7 @@ async fn action_classes_and_held_and_meta_refusals_match_design_7_2() -> anyhow:
     assert!(h.connectors.list_writes_for_test().await?.is_empty());
 
     // A listed read carrying a destructive hint becomes a Change (needs read_and_change, marked sent, deduplicated).
-    let h_destr =
-        Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h_destr.save_default_key().await?;
+    let h_destr = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     let (gmail_id, _) = h_destr
         .seed_connected_account("gmail", "work", "work@example.test", Access::Read)
         .await?;
@@ -997,8 +981,7 @@ async fn action_classes_and_held_and_meta_refusals_match_design_7_2() -> anyhow:
 
 #[tokio::test]
 async fn duplicate_guard_covers_every_row_of_design_7_3() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     let (_cal_id, _) = h
         .seed_connected_account(
             "googlecalendar",
@@ -1305,8 +1288,7 @@ async fn duplicate_guard_covers_every_row_of_design_7_3() -> anyhow::Result<()> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn before_send_runs_after_row_commit_and_refusal_clears_first_attempt() -> anyhow::Result<()>
 {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     let (_cal_id, _) = h
         .seed_connected_account(
             "googlecalendar",
@@ -1399,8 +1381,7 @@ async fn before_send_runs_after_row_commit_and_refusal_clears_first_attempt() ->
 
 #[tokio::test]
 async fn prepare_receives_only_connected_accounts_and_decides_401() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
 
     let (_, gmail_ok) = h
         .seed_connected_account("gmail", "work", "work@example.test", Access::Read)
@@ -1424,11 +1405,10 @@ async fn prepare_receives_only_connected_accounts_and_decides_401() -> anyhow::R
     h.synthetic.set_account_disabled(&gmail_disabled, true);
 
     // Also add an untracked provider account with NO local row.
-    let user_id = h.connectors.provider_user_id().await;
     let untracked = ProviderAccountId::new("ca_untracked_only");
     h.synthetic.add_account(
         DEFAULT_PROJECT,
-        user_id,
+        DEFAULT_HOSTED_USER,
         ProviderAccount {
             id: untracked.clone(),
             connector: "gmail".to_string(),
@@ -1492,7 +1472,7 @@ async fn prepare_receives_only_connected_accounts_and_decides_401() -> anyhow::R
     assert_eq!(h.connectors.setup_status().await, SetupStatus::Ready);
     assert!(h.connectors.list_writes_for_test().await?.is_empty());
 
-    // 401 from `prepare` AND 401 on `accounts()` -> KeyRejected!
+    // 401 from `prepare` AND 401 on `accounts()` -> PrepareFailed, setup stays Ready (no KeyRejected).
     h.synthetic.push_accounts_outcome(Ok(())); // initial account list before prepare succeeds
     h.synthetic
         .push_prepare_outcome(Err(ProviderError::Unauthorized));
@@ -1514,12 +1494,12 @@ async fn prepare_receives_only_connected_accounts_and_decides_401() -> anyhow::R
     assert!(matches!(
         prep_401_bad_key,
         Err(ConnectorError::Refused {
-            kind: Refusal::KeyRejected,
+            kind: Refusal::PrepareFailed,
             ..
         })
     ));
     assert_eq!(marks.load(Ordering::SeqCst), 0);
-    assert_eq!(h.connectors.setup_status().await, SetupStatus::KeyRejected);
+    assert_eq!(h.connectors.setup_status().await, SetupStatus::Ready);
     assert!(h.connectors.list_writes_for_test().await?.is_empty());
     Ok(())
 }
@@ -1530,8 +1510,7 @@ async fn prepare_receives_only_connected_accounts_and_decides_401() -> anyhow::R
 
 #[tokio::test]
 async fn send_mark_is_point_of_no_return() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h.seed_connected_account(
         "googlecalendar",
         "work",
@@ -1604,8 +1583,7 @@ async fn send_mark_is_point_of_no_return() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn dropped_call_while_change_in_flight_settles_unknown_at_once() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h.seed_connected_account(
         "googlecalendar",
         "work",
@@ -1670,8 +1648,7 @@ async fn dropped_call_while_change_in_flight_settles_unknown_at_once() -> anyhow
 
 #[tokio::test]
 async fn released_on_second_attempt_restores_unknown_with_first_send_time() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h.seed_connected_account(
         "googlecalendar",
         "work",
@@ -1833,7 +1810,8 @@ async fn released_on_second_attempt_restores_unknown_with_first_send_time() -> a
         Err(ConnectorError::Refused {
             kind: Refusal::ProviderRefused {
                 kind: RejectKind::RateLimit,
-                marked_sent: true
+                marked_sent: true,
+                confirmed_not_sent: false,
             },
             ..
         })
@@ -1874,8 +1852,7 @@ async fn ledger_row_older_than_24_hours_is_purged_by_timer() -> anyhow::Result<(
         ledger_purge_interval: Duration::from_millis(20),
         ..Waits::default()
     };
-    let h = Harness::with_options(RULES, waits, Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, waits, Billing::for_test(true)).await?;
     h.seed_connected_account(
         "googlecalendar",
         "work",
@@ -1943,8 +1920,7 @@ async fn ledger_row_older_than_24_hours_is_purged_by_timer() -> anyhow::Result<(
 
 #[tokio::test]
 async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     let (gmail_id, _) = h
         .seed_connected_account("gmail", "personal", "personal@example.test", Access::Read)
         .await?;
@@ -1996,7 +1972,8 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
             Err(ConnectorError::Refused {
                 kind: Refusal::ProviderRefused {
                     kind: got,
-                    marked_sent: false
+                    marked_sent: false,
+                    confirmed_not_sent: false,
                 },
                 ..
             }) if got == kind
@@ -2026,7 +2003,8 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
             Err(ConnectorError::Refused {
                 kind: Refusal::ProviderRefused {
                     kind: got,
-                    marked_sent: true
+                    marked_sent: true,
+                    confirmed_not_sent: false,
                 },
                 ..
             }) if got == kind
@@ -2326,7 +2304,8 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
     ));
     assert_eq!(h.synthetic.run_count(), 0);
 
-    // 401 on `run` AND 401 on the account list probe (change) sets KeyRejected and releases the row.
+    // 401 on `run` AND 401 on the account list probe (change) -> ProviderRefused(Permission),
+    // releases the row, and keeps setup Ready (no personal-key KeyRejected state).
     h.synthetic.push_accounts_outcome(Ok(())); // initial account list before run succeeds
     h.synthetic.push_run_outcome(SyntheticOutcome::Unauthorized);
     h.synthetic
@@ -2347,37 +2326,41 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
     assert!(matches!(
         chg_401_key_bad,
         Err(ConnectorError::Refused {
-            kind: Refusal::KeyRejected,
+            kind: Refusal::ProviderRefused {
+                kind: RejectKind::Permission,
+                marked_sent: true,
+                confirmed_not_sent: false,
+            },
             ..
         })
     ));
-    assert_eq!(h.connectors.setup_status().await, SetupStatus::KeyRejected);
+    assert_eq!(h.connectors.setup_status().await, SetupStatus::Ready);
     assert!(
         h.connectors
             .list_writes_for_test()
             .await?
             .iter()
             .all(|w| w.action != "SLACK_SEND_MESSAGE"),
-        "401+401 KeyRejected on a change must release the ledger row"
+        "401+401 on a change must release the ledger row"
     );
 
-    // Later success on accounts() clears KeyRejected back to Ready!
+    // Later success on accounts() works cleanly.
     let recovered_after_run_401 = h.connectors.search(Search::default()).await?;
     assert!(!recovered_after_run_401.accounts.is_empty());
     assert_eq!(h.connectors.setup_status().await, SetupStatus::Ready);
 
-    // 401 on the account list directly sets KeyRejected; a later success clears it!
+    // 401 on the account list directly returns PrepareFailed without flipping setup off Ready.
     h.synthetic
         .set_persistent_accounts_error(Some(ProviderError::Unauthorized));
     let key_rej = h.connectors.search(Search::default()).await;
     assert!(matches!(
         key_rej,
         Err(ConnectorError::Refused {
-            kind: Refusal::KeyRejected,
+            kind: Refusal::PrepareFailed,
             ..
         })
     ));
-    assert_eq!(h.connectors.setup_status().await, SetupStatus::KeyRejected);
+    assert_eq!(h.connectors.setup_status().await, SetupStatus::Ready);
 
     h.synthetic.set_persistent_accounts_error(None);
     let recovered = h.connectors.search(Search::default()).await?;
@@ -2389,7 +2372,7 @@ async fn failures_cover_every_row_of_design_7_8() -> anyhow::Result<()> {
 }
 
 // =========================================================================
-// 13. Key custody, 0600 permissions, watch_configured, env override, and canary secrecy
+// 13. Hosted watch_configured, legacy connectors.json untouched, and Secret redaction
 // =========================================================================
 
 #[derive(Clone)]
@@ -2421,7 +2404,8 @@ impl<'a> MakeWriter<'a> for BufferWriter {
 }
 
 #[tokio::test]
-async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyhow::Result<()> {
+async fn hosted_watch_configured_toggles_with_plan_and_ignores_legacy_connectors_json()
+-> anyhow::Result<()> {
     const CANARY: &str = "sk-canary-9f8e7d6c5b4a-never-leak";
     let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let subscriber = tracing_subscriber::fmt()
@@ -2430,135 +2414,69 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let h = Harness::new().await?;
-    let mut watch_rx = h.connectors.watch_configured();
-    assert!(!h.connectors.configured());
+    let dir = tempfile::tempdir()?;
+    let key_file = dir.path().join("connectors.json");
+    let legacy_contents =
+        format!(r#"{{"version":1,"providerUserId":"usr_legacy","apiKey":"{CANARY}"}}"#);
+    std::fs::write(&key_file, &legacy_contents)?;
+
+    let db = Database::open(dir.path().join("browserclaw.sqlite")).await?;
+    let synthetic = Synthetic::with_default_fixture();
+    let billing = Billing::for_test(false);
+    let connectors = Connectors::new(Deps {
+        db: db.clone(),
+        tabs: Arc::new(FakePersonTabs::new()),
+        billing: billing.clone(),
+        rules: RULES,
+        waits: Waits::default(),
+        hosted_provider_factory: Some(synthetic.hosted_factory()),
+        cancel: CancellationToken::new(),
+        read_dirs: Deps::static_read_dirs(vec![dir.path().join("Downloads")]),
+    });
+
+    // Legacy `connectors.json` never activates connectors and is never modified or deleted.
+    let mut watch_rx = connectors.watch_configured();
+    assert!(!connectors.configured());
     assert!(!*watch_rx.borrow());
-
-    let key_file = h.data_dir.join("connectors.json");
-
-    // Rejected key keeps nothing.
-    let rej = h
-        .connectors
-        .set_key(Secret::new(CANARY.to_string()), false)
-        .await;
-    match rej {
-        Err(ref err) => {
-            assert!(!err.to_string().contains(CANARY));
-            assert!(!format!("{err:?}").contains(CANARY));
-        }
-        Ok(_) => panic!("expected rejected key to fail"),
-    }
-    assert!(!h.connectors.configured());
-    assert!(
-        !key_file.exists(),
-        "rejected key must not write connectors.json"
-    );
-
-    // Unreachable provider keeps nothing.
-    h.synthetic.accept_key(CANARY, DEFAULT_PROJECT);
-    h.synthetic.set_unreachable(true);
-    let unreach = h
-        .connectors
-        .set_key(Secret::new(CANARY.to_string()), false)
-        .await;
-    assert!(matches!(
-        unreach,
-        Err(ConnectorError::Refused {
-            kind: Refusal::ProviderUnreachable,
-            ..
-        })
-    ));
-    assert!(!h.connectors.configured());
-    assert!(
-        !key_file.exists(),
-        "unreachable provider must not write connectors.json"
-    );
-
-    // Accepted key succeeds, flips watch_configured to true, writes 0600 file.
-    h.synthetic.set_unreachable(false);
-    let saved_overview = h
-        .connectors
-        .set_key(Secret::new(CANARY.to_string()), false)
-        .await?;
+    let ov_off = connectors.overview(None).await?;
     assert_eq!(
-        saved_overview.setup,
-        claw_api::models::ConnectorsSetupState::Ready
+        ov_off.setup,
+        claw_api::models::ConnectorsSetupState::NotSetUp
     );
-    assert!(!serde_json::to_string(&saved_overview)?.contains(CANARY));
-    assert!(h.connectors.configured());
+    assert_eq!(
+        ov_off.hosted,
+        claw_api::models::ConnectorsHostedState::NeedsPlan
+    );
+    assert!(serde_json::to_value(&ov_off)?.get("keySource").is_none());
+
+    // Activating Ultrafast flips watch_configured to true without reading/deleting legacy file.
+    billing.set_ultrafast_for_test(true).await;
+    connectors.sync_with_plan().await;
+    assert!(connectors.configured());
     watch_rx.changed().await?;
     assert!(*watch_rx.borrow());
-    assert!(key_file.exists());
+    let ov_on = connectors.overview(None).await?;
+    assert_eq!(ov_on.setup, claw_api::models::ConnectorsSetupState::Ready);
+    assert_eq!(ov_on.hosted, claw_api::models::ConnectorsHostedState::On);
+    assert!(!serde_json::to_string(&ov_on)?.contains(CANARY));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&key_file)?.permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "connectors.json must have mode 0600, got {mode:o}"
-        );
-    }
-
-    let first_user_id = h.connectors.provider_user_id().await;
-
-    // Debug outputs and return values never expose the canary key.
+    // Debug outputs never expose secrets.
     let secret = Secret::new(CANARY.to_string());
     assert!(!format!("{secret:?}").contains(CANARY));
     assert!(!format!("{secret}").contains(CANARY));
-    assert!(!format!("{:?}", h.connectors).contains(CANARY));
-    assert!(!format!("{:?}", h.synthetic).contains(CANARY));
-    assert!(!format!("{:?}", h.synthetic.requests()).contains(CANARY));
+    assert!(!format!("{connectors:?}").contains(CANARY));
+    assert!(!format!("{synthetic:?}").contains(CANARY));
+    assert!(!format!("{:?}", synthetic.requests()).contains(CANARY));
 
-    // Rebuilding `Connectors` on the same `data_dir` keeps the same random provider user id and stays configured.
-    let rebuilt = Connectors::new(Deps {
-        db: h.db.clone(),
-        data_dir: h.data_dir.clone(),
-        tabs: Arc::new(FakePersonTabs::new()),
-        billing: Billing::default(),
-        rules: RULES,
-        waits: Waits::default(),
-        provider_factory: h.synthetic.factory(),
-        cancel: CancellationToken::new(),
-        env_key: None,
-        read_dirs: Deps::static_read_dirs(vec![h.downloads_dir.clone()]),
-    });
-    assert!(rebuilt.configured());
-    assert_eq!(rebuilt.provider_user_id().await, first_user_id);
+    // Ending Ultrafast flips watch_configured back to false.
+    billing.set_ultrafast_for_test(false).await;
+    connectors.sync_with_plan().await;
+    assert!(!connectors.configured());
+    watch_rx.changed().await?;
+    assert!(!*watch_rx.borrow());
 
-    // `forget_key` flips watch_configured back to false and preserves provider_user_id.
-    let mut rebuilt_watch = rebuilt.watch_configured();
-    assert!(*rebuilt_watch.borrow());
-    let after_forget = rebuilt.forget_key().await?;
-    assert_eq!(
-        after_forget.setup,
-        claw_api::models::ConnectorsSetupState::NotSetUp
-    );
-    assert!(!rebuilt.configured());
-    rebuilt_watch.changed().await?;
-    assert!(!*rebuilt_watch.borrow());
-    assert_eq!(rebuilt.provider_user_id().await, first_user_id);
-
-    // `CLAW_CONNECTORS_KEY` (`env_key`) overrides the saved file.
-    h.synthetic.accept_key("env-override-key", DEFAULT_PROJECT);
-    let with_env = Connectors::new(Deps {
-        db: h.db.clone(),
-        data_dir: h.data_dir.clone(),
-        tabs: Arc::new(FakePersonTabs::new()),
-        billing: Billing::default(),
-        rules: RULES,
-        waits: Waits::default(),
-        provider_factory: h.synthetic.factory(),
-        cancel: CancellationToken::new(),
-        env_key: Some(Secret::new("env-override-key".to_string())),
-        read_dirs: Deps::static_read_dirs(vec![h.downloads_dir.clone()]),
-    });
-    assert!(with_env.configured());
-    assert_eq!(with_env.key_source().await, KeySource::Environment);
-    assert!(with_env.search(Search::default()).await.is_ok());
-
-    // Canary key never appeared in any captured log line.
+    // Legacy `connectors.json` remains byte-for-byte untouched and canary never appeared in logs.
+    assert_eq!(std::fs::read_to_string(&key_file)?, legacy_contents);
     let logs = String::from_utf8_lossy(
         &log_buf
             .lock()
@@ -2568,71 +2486,6 @@ async fn key_custody_watch_permissions_rebuild_env_override_and_canary() -> anyh
     assert!(
         !logs.contains(CANARY),
         "canary key leaked into logs: {logs}"
-    );
-    Ok(())
-}
-
-// =========================================================================
-// 14. Key from another project
-// =========================================================================
-
-#[tokio::test]
-async fn key_from_another_project_reports_count_and_marks_accounts_expired_when_confirmed()
--> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
-    h.seed_connected_account("gmail", "work", "work@example.test", Access::Read)
-        .await?;
-    h.seed_connected_account(
-        "googlecalendar",
-        "work",
-        "work@example.test",
-        Access::ReadAndChange,
-    )
-    .await?;
-
-    h.synthetic.accept_key("other-project-key", "proj_other");
-
-    // Without confirmation: reported with exact account count and NOT kept.
-    let blocked = h
-        .connectors
-        .set_key(Secret::new("other-project-key".to_string()), false)
-        .await;
-    assert!(matches!(
-        blocked,
-        Err(ConnectorError::Refused {
-            kind: Refusal::DifferentProject { account_count: 2 },
-            ..
-        })
-    ));
-
-    // Existing key and accounts remain intact and connected.
-    let still_ok = h.connectors.search(Search::default()).await?;
-    assert_eq!(still_ok.accounts.len(), 2);
-    assert!(
-        still_ok
-            .accounts
-            .iter()
-            .all(|a| a.status == AccountStatus::Connected)
-    );
-
-    // With replacement confirmed: key is kept and previously connected accounts read as expired.
-    let replaced = h
-        .connectors
-        .set_key(Secret::new("other-project-key".to_string()), true)
-        .await?;
-    assert_eq!(
-        replaced.setup,
-        claw_api::models::ConnectorsSetupState::Ready
-    );
-
-    let after = h.connectors.search(Search::default()).await?;
-    assert_eq!(after.accounts.len(), 2);
-    assert!(
-        after
-            .accounts
-            .iter()
-            .all(|a| a.status == AccountStatus::Expired)
     );
     Ok(())
 }
@@ -2707,10 +2560,9 @@ async fn labels_unique_among_active_rows_and_reusable_over_removing() -> anyhow:
 
 #[tokio::test]
 async fn isolation_blocks_second_user_and_never_adopts_or_sweeps() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
 
-    let user_a = h.connectors.provider_user_id().await;
+    let user_a = DEFAULT_HOSTED_USER.to_string();
     let user_b = "usr_second_person";
 
     // Second user owns an active Gmail account on the same project.
@@ -2824,34 +2676,39 @@ async fn isolation_blocks_second_user_and_never_adopts_or_sweeps() -> anyhow::Re
 }
 
 // =========================================================================
-// 17. Plan drill: each PlanRules field set to Ultrafast with FakeGateway
+// 17. Plan drill: Ultrafast rules with FakeGateway entitlement activation
 // =========================================================================
 
 #[tokio::test]
 async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> anyhow::Result<()> {
-    // 1. `use_connectors: Ultrafast` without feature.
+    // 1. Before activating Ultrafast, each `PlanAsk` under `Tier::Ultrafast` is refused and
+    //    `search`/`call` fail closed as `NotConfigured` without touching the database.
     {
-        let h = Harness::with_options(
-            PlanRules {
-                use_connectors: Tier::Ultrafast,
-                extra_accounts: Tier::Free,
-                changes: Tier::Free,
-            },
-            zero_cache_waits(),
-            Billing::default(),
-            None,
-        )
-        .await?;
-        h.save_default_key().await?;
-        h.seed_connected_account("gmail", "work", "work@example.test", Access::Read)
-            .await?;
-
-        // Listing accounts still works.
-        let list = h.connectors.search(Search::default()).await?;
-        assert_eq!(list.accounts.len(), 1);
-
-        // Drop connector tables to prove plan refusal touches zero account rows.
+        let all_gated = PlanRules {
+            use_connectors: Tier::Ultrafast,
+            extra_accounts: Tier::Ultrafast,
+            changes: Tier::Ultrafast,
+        };
+        let h =
+            Harness::with_options(all_gated, zero_cache_waits(), Billing::for_test(false)).await?;
         h.connectors.db_for_test().drop_tables_for_test().await?;
+
+        for ask in [
+            PlanAsk::UseConnectors,
+            PlanAsk::ExtraAccount,
+            PlanAsk::Change,
+        ] {
+            assert!(matches!(
+                h.connectors.check_plan(ask).await,
+                Err(ConnectorError::Refused {
+                    kind: Refusal::PlanRequired(PlanRefusal {
+                        ask: refused_ask,
+                        required: Tier::Ultrafast
+                    }),
+                    ..
+                }) if refused_ask == ask
+            ));
+        }
 
         let search_q = h
             .connectors
@@ -2864,14 +2721,10 @@ async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> 
         assert!(matches!(
             search_q,
             Err(ConnectorError::Refused {
-                kind: Refusal::PlanRequired(PlanRefusal {
-                    ask: PlanAsk::UseConnectors,
-                    required: Tier::Ultrafast
-                }),
+                kind: Refusal::NotConfigured,
                 ..
             })
         ));
-
         let call_read = h
             .connectors
             .call(
@@ -2888,85 +2741,14 @@ async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> 
         assert!(matches!(
             call_read,
             Err(ConnectorError::Refused {
-                kind: Refusal::PlanRequired(PlanRefusal {
-                    ask: PlanAsk::UseConnectors,
-                    required: Tier::Ultrafast
-                }),
+                kind: Refusal::NotConfigured,
                 ..
             })
         ));
     }
 
-    // 2. `changes: Ultrafast` without feature.
-    {
-        let h = Harness::with_options(
-            PlanRules {
-                use_connectors: Tier::Free,
-                extra_accounts: Tier::Free,
-                changes: Tier::Ultrafast,
-            },
-            zero_cache_waits(),
-            Billing::default(),
-            None,
-        )
-        .await?;
-        h.save_default_key().await?;
-        h.seed_connected_account("gmail", "work", "work@example.test", Access::Read)
-            .await?;
-
-        // Listing accounts and reviewed reads still work.
-        assert_eq!(
-            h.connectors.search(Search::default()).await?.accounts.len(),
-            1
-        );
-        let read_ok = h
-            .connectors
-            .call(
-                Call {
-                    action: "GMAIL_FETCH_EMAILS".to_string(),
-                    account: "work".to_string(),
-                    input: json!({}),
-                    key: None,
-                    after_check: false,
-                },
-                || Ok(()),
-            )
-            .await?;
-        assert!(matches!(read_ok, Called::Done { .. }));
-
-        // Drop connector tables: refusing a change (and unreviewed read) reads zero account rows.
-        h.connectors.db_for_test().drop_tables_for_test().await?;
-        for action in ["GOOGLECALENDAR_CREATE_EVENT", "SLACK_LIST_MESSAGES"] {
-            let refused = h
-                .connectors
-                .call(
-                    Call {
-                        action: action.to_string(),
-                        account: "work".to_string(),
-                        input: json!({}),
-                        key: None,
-                        after_check: false,
-                    },
-                    || Ok(()),
-                )
-                .await;
-            assert!(
-                matches!(
-                    refused,
-                    Err(ConnectorError::Refused {
-                        kind: Refusal::PlanRequired(PlanRefusal {
-                            ask: PlanAsk::Change,
-                            required: Tier::Ultrafast
-                        }),
-                        ..
-                    })
-                ),
-                "expected PlanAsk::Change refusal for {action}, got {refused:?}"
-            );
-        }
-    }
-
-    // 3. `extra_accounts: Ultrafast` without feature, and all three allowed once FakeGateway grants `claw.ultrafast`.
+    // 2. Activating a FakeGateway licence granting `claw.ultrafast` enables hosted connectors
+    //    and allows all three PlanAsk tiers without touching existing accounts.
     {
         let gateway = FakeGateway::start().await?;
         gateway.set_plan(Some(FakeGateway::active_plan()));
@@ -2984,8 +2766,7 @@ async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> 
             extra_accounts: Tier::Ultrafast,
             changes: Tier::Ultrafast,
         };
-        let h = Harness::with_options(all_gated, zero_cache_waits(), billing.clone(), None).await?;
-        h.save_default_key().await?;
+        let h = Harness::with_options(all_gated, zero_cache_waits(), billing.clone()).await?;
         h.seed_connected_account(
             "googlecalendar",
             "work",
@@ -2994,11 +2775,7 @@ async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> 
         )
         .await?;
 
-        // Before activating key on FakeGateway: extra_accounts refused, listing still works.
-        assert_eq!(
-            h.connectors.search(Search::default()).await?.accounts.len(),
-            1
-        );
+        assert!(!h.connectors.configured());
         assert!(matches!(
             h.connectors.check_plan(PlanAsk::ExtraAccount).await,
             Err(ConnectorError::Refused {
@@ -3010,11 +2787,14 @@ async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> 
             })
         ));
 
-        // Activate FakeGateway licence granting `claw.ultrafast`: every gated ask now succeeds!
+        // Activate FakeGateway licence granting `claw.ultrafast`: connectors become configured
+        // and every gated ask now succeeds!
         billing
             .activate(Secret::new(fake_gateway::KEY.to_string()), None)
             .await
             .map_err(|err| anyhow::anyhow!("activate billing failed: {err:?}"))?;
+        h.connectors.sync_with_plan().await;
+        assert!(h.connectors.configured());
         h.connectors.check_plan(PlanAsk::UseConnectors).await?;
         h.connectors.check_plan(PlanAsk::ExtraAccount).await?;
         h.connectors.check_plan(PlanAsk::Change).await?;
@@ -3045,8 +2825,7 @@ async fn plan_drill_refuses_each_ultrafast_field_without_touching_accounts() -> 
 
 #[tokio::test]
 async fn neo_sentinel_stripped_at_three_depths_on_done_and_already_done() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h.seed_connected_account(
         "googlecalendar",
         "work",
@@ -3246,14 +3025,12 @@ async fn file_read_saves_attachment_sanitizes_names_never_overwrites_and_drops_c
     let synthetic = Synthetic::with_default_fixture();
     let connectors = Connectors::new(Deps {
         db: db.clone(),
-        data_dir: data_dir.clone(),
         tabs: Arc::new(FakePersonTabs::new()),
-        billing: Billing::default(),
+        billing: Billing::for_test(true),
         rules: RULES,
         waits: zero_cache_waits(),
-        provider_factory: synthetic.factory(),
+        hosted_provider_factory: Some(synthetic.hosted_factory()),
         cancel: CancellationToken::new(),
-        env_key: None,
         // Multiple `files.readDirs` entries: files must always land in the FIRST directory.
         read_dirs: Deps::static_read_dirs(vec![
             downloads_primary.clone(),
@@ -3261,15 +3038,11 @@ async fn file_read_saves_attachment_sanitizes_names_never_overwrites_and_drops_c
         ]),
     });
 
-    connectors
-        .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
-        .await?;
-    let user_id = connectors.provider_user_id().await;
     let local_id = AccountId::generate();
     let provider_id = ProviderAccountId::generate();
     synthetic.add_account(
         DEFAULT_PROJECT,
-        user_id,
+        DEFAULT_HOSTED_USER,
         ProviderAccount {
             id: provider_id.clone(),
             connector: "gmail".to_string(),
@@ -3481,8 +3254,7 @@ async fn file_read_saves_attachment_sanitizes_names_never_overwrites_and_drops_c
 
 #[tokio::test]
 async fn file_read_failure_modes_return_done_with_note_and_write_no_file() -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h.seed_connected_account("gmail", "personal", "reader@example.test", Access::Read)
         .await?;
 
@@ -3657,24 +3429,18 @@ async fn file_read_failure_modes_return_done_with_note_and_write_no_file() -> an
     let synthetic = Synthetic::with_default_fixture();
     let no_dir_connectors = Connectors::new(Deps {
         db,
-        data_dir: dir.path().to_path_buf(),
         tabs: Arc::new(FakePersonTabs::new()),
-        billing: Billing::default(),
+        billing: Billing::for_test(true),
         rules: RULES,
         waits: zero_cache_waits(),
-        provider_factory: synthetic.factory(),
+        hosted_provider_factory: Some(synthetic.hosted_factory()),
         cancel: CancellationToken::new(),
-        env_key: None,
         read_dirs: Deps::static_read_dirs(Vec::new()),
     });
-    no_dir_connectors
-        .set_key(Secret::new(DEFAULT_KEY.to_string()), false)
-        .await?;
-    let uid = no_dir_connectors.provider_user_id().await;
     let pid = ProviderAccountId::generate();
     synthetic.add_account(
         DEFAULT_PROJECT,
-        uid,
+        DEFAULT_HOSTED_USER,
         ProviderAccount {
             id: pid.clone(),
             connector: "gmail".to_string(),
@@ -3727,8 +3493,7 @@ async fn file_read_failure_modes_return_done_with_note_and_write_no_file() -> an
 #[tokio::test]
 async fn non_file_read_action_untouched_held_refused_and_file_read_with_change_hint_refused()
 -> anyhow::Result<()> {
-    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h.save_default_key().await?;
+    let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h.seed_connected_account("gmail", "personal", "reader@example.test", Access::Read)
         .await?;
 
@@ -3813,9 +3578,7 @@ async fn non_file_read_action_untouched_held_refused_and_file_read_with_change_h
     }
 
     // 3. `FILE_READS` entry carrying an unexpected change hint is refused rather than leaking a link.
-    let h_destr =
-        Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-    h_destr.save_default_key().await?;
+    let h_destr = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
     h_destr
         .seed_connected_account(
             "gmail",
@@ -3886,8 +3649,7 @@ async fn late_after_check_retry_preserves_24h_duplicate_guard_and_refused_retry_
     // 1. Uncertain send -> 23 h later `afterCheck: true` retry succeeds (`done`) -> 65 m later
     //    (24 h 05 m after first attempt), purge must keep the row and repeat returns `AlreadyDone`.
     {
-        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-        h.save_default_key().await?;
+        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
         h.seed_connected_account(
             "googlecalendar",
             "work",
@@ -3999,8 +3761,7 @@ async fn late_after_check_retry_preserves_24h_duplicate_guard_and_refused_retry_
     //    65 m later, purge keeps the row, repeat returns `WriteUnresolved` with the original
     //    `created_ms`, and send count stays fixed.
     {
-        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-        h.save_default_key().await?;
+        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
         h.seed_connected_account(
             "googlecalendar",
             "work",
@@ -4102,8 +3863,7 @@ async fn late_after_check_retry_preserves_24h_duplicate_guard_and_refused_retry_
     // 3. A refused retry (`before_send` or `RefusedBeforeRun`) restores the prior `unknown`
     //    record without extending its expiry timestamp.
     {
-        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::default(), None).await?;
-        h.save_default_key().await?;
+        let h = Harness::with_options(RULES, zero_cache_waits(), Billing::for_test(true)).await?;
         h.seed_connected_account(
             "googlecalendar",
             "work",

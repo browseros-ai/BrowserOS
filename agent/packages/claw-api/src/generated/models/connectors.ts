@@ -397,8 +397,6 @@ export const ConnectorErrorCode = {
     InvalidLabel: 'invalid_label',
     NotEntitled: 'not_entitled',
     NotSetUp: 'not_set_up',
-    KeyRejected: 'key_rejected',
-    DifferentProject: 'different_project',
     ProviderUnreachable: 'provider_unreachable'
 } as const;
 export type ConnectorErrorCode = typeof ConnectorErrorCode[keyof typeof ConnectorErrorCode];
@@ -461,18 +459,18 @@ export interface ConnectorsCatalog {
 }
 
 /**
- * Where the active provider project key comes from. page: saved from the Connectors page. environment: supplied by CLAW_CONNECTORS_KEY. none: no key is set.
+ * Whether hosted connectors are active or available on this computer. on: connectors run through the BrowserOS hosted relay. needs_plan: this build offers hosted connectors and the current plan does not include them. off: this build has no hosted connectors.
  * @export
  */
-export const ConnectorsKeySource = {
-    Page: 'page',
-    Environment: 'environment',
-    None: 'none'
+export const ConnectorsHostedState = {
+    On: 'on',
+    NeedsPlan: 'needs_plan',
+    Off: 'off'
 } as const;
-export type ConnectorsKeySource = typeof ConnectorsKeySource[keyof typeof ConnectorsKeySource];
+export type ConnectorsHostedState = typeof ConnectorsHostedState[keyof typeof ConnectorsHostedState];
 
 /**
- * Canonical state rendered by the Connectors page and returned by every connector route. Never carries the provider key, a consent link, or a provider account id.
+ * Canonical state rendered by the Connectors page and returned by every connector route. Never carries a credential, consent link, or provider account id.
  * @export
  * @interface ConnectorsOverview
  */
@@ -485,10 +483,10 @@ export interface ConnectorsOverview {
     setup: ConnectorsSetupState;
     /**
      *
-     * @type {ConnectorsKeySource}
+     * @type {ConnectorsHostedState}
      * @memberof ConnectorsOverview
      */
-    keySource: ConnectorsKeySource;
+    hosted: ConnectorsHostedState;
     /**
      * Display name of the configured provider, such as "Composio".
      * @type {string}
@@ -522,45 +520,12 @@ export interface ConnectorsOverview {
 }
 
 /**
- * A conflict from saving a provider key. different_project carries accountCount (the number of accounts belonging to the previous project) so the page can confirm replacement with replaceProject: true. request_open carries no accountCount.
- * @export
- * @interface ConnectorsSetupConflictError
- */
-export interface ConnectorsSetupConflictError {
-    /**
-     *
-     * @type {string}
-     * @memberof ConnectorsSetupConflictError
-     */
-    code: string;
-    /**
-     *
-     * @type {string}
-     * @memberof ConnectorsSetupConflictError
-     */
-    message: string;
-    /**
-     *
-     * @type {string}
-     * @memberof ConnectorsSetupConflictError
-     */
-    requestId?: string;
-    /**
-     * Present only when code is different_project.
-     * @type {number}
-     * @memberof ConnectorsSetupConflictError
-     */
-    accountCount?: number;
-}
-
-/**
- * Whether connectors are ready on this computer. not_set_up: no provider key is saved. key_rejected: the saved key was rejected by the provider. unreachable: the provider could not be reached when building the overview.
+ * Whether connectors are ready on this computer. ready: hosted connectors are active and reachable. not_set_up: hosted connectors are unavailable on this build or require an active Ultrafast plan. unreachable: the hosted connector relay could not be reached when building the overview.
  * @export
  */
 export const ConnectorsSetupState = {
     Ready: 'ready',
     NotSetUp: 'not_set_up',
-    KeyRejected: 'key_rejected',
     Unreachable: 'unreachable'
 } as const;
 export type ConnectorsSetupState = typeof ConnectorsSetupState[keyof typeof ConnectorsSetupState];
@@ -616,26 +581,6 @@ export interface ReconnectConnectorAccountRequest {
      * @memberof ReconnectConnectorAccountRequest
      */
     tabId: number;
-}
-
-/**
- * Save or replace the provider project key from the Connectors page.
- * @export
- * @interface SaveConnectorsSetupRequest
- */
-export interface SaveConnectorsSetupRequest {
-    /**
-     * The provider project key. Write only. Verified with the provider, stored in an owner-only file, and never returned, logged or audited.
-     * @type {string}
-     * @memberof SaveConnectorsSetupRequest
-     */
-    key: string;
-    /**
-     * Set to true only after the person confirms replacing the key with one belonging to a different provider project.
-     * @type {boolean}
-     * @memberof SaveConnectorsSetupRequest
-     */
-    replaceProject?: boolean;
 }
 
 /**

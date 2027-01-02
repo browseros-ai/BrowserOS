@@ -18,7 +18,8 @@ pub struct ProviderContractFixture {
     /// Adapter constructed with an accepted key and a user who owns `active_account`,
     /// `unprepared_account`, and `disabled_account`.
     pub provider: Arc<dyn Provider>,
-    /// Adapter constructed with a rejected key (must fail `accounts()` with `Unauthorized`).
+    /// Adapter whose upstream key or relay auth is rejected (must fail `accounts()` with
+    /// `Unauthorized` or `RelayRefusedBeforeSend { kind: RejectKind::Permission, .. }`).
     pub rejected_key_provider: Arc<dyn Provider>,
     /// Connector id present in `catalog` and supporting `link` (e.g. `"gmail"`).
     pub connector: String,
@@ -116,12 +117,18 @@ pub async fn run_provider_contract_suite(fixture: ProviderContractFixture) -> an
     );
     assert!(!disabled.is_usable());
 
-    // 5. Rejected key returns Unauthorized on accounts().
+    // 5. Rejected auth returns Unauthorized or RelayRefusedBeforeSend(Permission) on accounts().
     let bad_key = fixture.rejected_key_provider.accounts().await;
-    assert_eq!(
-        bad_key,
-        Err(ProviderError::Unauthorized),
-        "rejected key must fail accounts() with ProviderError::Unauthorized"
+    assert!(
+        matches!(
+            bad_key,
+            Err(ProviderError::Unauthorized
+                | ProviderError::RelayRefusedBeforeSend {
+                    kind: RejectKind::Permission,
+                    ..
+                })
+        ),
+        "rejected auth must fail accounts() with Unauthorized or RelayRefusedBeforeSend(Permission), got {bad_key:?}"
     );
 
     // 6. `prepare` pins exact usable accounts; `run` succeeds for pinned and refuses unpinned.

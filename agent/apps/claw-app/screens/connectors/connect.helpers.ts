@@ -225,7 +225,6 @@ export interface ConnectFailure {
 export interface ConnectTarget {
   connectorName: string
   label: string
-  providerName: string
   accountLimit: number
 }
 
@@ -249,7 +248,7 @@ export function labelRefusal(
 
 export function connectFailure(
   error: unknown,
-  { connectorName, label, providerName, accountLimit }: ConnectTarget,
+  { connectorName, label, accountLimit }: ConnectTarget,
 ): ConnectFailure {
   const field = labelRefusal(error, label, connectorName)
   if (field) return { field }
@@ -260,8 +259,6 @@ export function connectFailure(
       return {
         line: `${connectorName} already has ${accountLimit} of ${accountLimit} accounts. Disconnect one to add another.`,
       }
-    case 'provider_unreachable':
-      return { line: `Couldn’t reach ${providerName}. Try again.` }
     default:
       return { line: accountChangeFailure(error) }
   }
@@ -273,7 +270,8 @@ export function accountChangeFailure(error: unknown): string {
     case 'not_entitled':
       return 'This needs the ultrafast plan.'
     case 'not_set_up':
-      return 'Add a project key on this page first.'
+      return 'Connectors are off on this computer.'
+    // Either BrowserOS's service or the provider behind it; which isn't known.
     case 'provider_unreachable':
       return 'The service behind your apps can’t be reached. Try again.'
     default:

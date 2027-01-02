@@ -1,6 +1,6 @@
 {
   "setup": "ready",
-  "keySource": "environment",
+  "hosted": "on",
   "providerName": "Composio",
   "accountLimit": 5,
   "connectors": [
@@ -29,6 +29,15 @@
       "summary": "Check availability and manage events.",
       "logoUrl": "https://assets.example.test/connectors/googlecalendar.svg",
       "category": "Calendar",
+      "addAccount": "allowed",
+      "accounts": []
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "summary": "Read channels and post workspace messages.",
+      "logoUrl": "https://assets.example.test/connectors/slack.svg",
+      "category": "Communication",
       "addAccount": "allowed",
       "accounts": []
     }

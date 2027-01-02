@@ -344,17 +344,16 @@ pub struct SendRefused(pub String);
 pub enum SetupStatus {
     Ready,
     NotSetUp,
-    KeyRejected,
     Unreachable,
 }
 
-/// Where the active provider key came from.
+/// Whether hosted connectors are active or available on this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum KeySource {
-    Page,
-    Environment,
-    None,
+pub enum HostedState {
+    On,
+    NeedsPlan,
+    Off,
 }
 
 /// Definite provider refusal classes issued before running an action (design 7.8).
@@ -384,6 +383,10 @@ pub enum RejectKind {
     NotPrepared,
     /// Connector has no provider-managed sign-in flow.
     NoManagedAuth,
+    /// Hosted relay refused before forwarding because connectors are paused or unavailable (503).
+    ServiceUnavailable,
+    /// Hosted relay refused before forwarding with another confirmed `x-neo-delivery: not_sent` status.
+    RelayRefused,
 }
 
 /// Classified local or definite provider refusals.
@@ -392,10 +395,8 @@ pub enum Refusal {
     /// Bad input shape, missing account, unknown action, schema mismatch, or reused key with
     /// different input. Maps to `INVALID_INPUT` (`not_sent`).
     InvalidInput,
-    /// No provider key is saved. Maps to `UNSUPPORTED` (`not_sent`).
+    /// Hosted connectors are not active on this computer. Maps to `UNSUPPORTED` (`not_sent`).
     NotConfigured,
-    /// Project key rejected (401 on project-level accounts list). Maps to `UNSUPPORTED`.
-    KeyRejected,
     /// Feature gated to a higher plan tier. Maps to `UNSUPPORTED` / HTTP 403 `not_entitled`.
     PlanRequired(PlanRefusal),
     /// Held action (until handled by `FILE_READS`) or provider meta action. Maps to `UNSUPPORTED`.
@@ -412,15 +413,18 @@ pub enum Refusal {
     /// it is retryable `not_sent`.
     NotLeftComputer { marked_sent: bool },
     /// Provider refused before running. Definite failure (`done` when `marked_sent`, retryable
-    /// for a reviewed read).
-    ProviderRefused { kind: RejectKind, marked_sent: bool },
+    /// for a reviewed read), except when `confirmed_not_sent` carries a hosted relay's
+    /// `x-neo-delivery: not_sent` confirmation through as `not_sent`.
+    ProviderRefused {
+        kind: RejectKind,
+        marked_sent: bool,
+        confirmed_not_sent: bool,
+    },
     /// Reviewed read failed with an unclear provider error (retryable `HOST_ERROR`, not marked sent).
     ProviderUnclear,
     /// Reviewed read reply exceeded 1 MB (`HOST_ERROR`: narrow the input).
     ReplyTooLarge,
-    /// Working key belongs to a different project while local accounts exist (HTTP 409).
-    DifferentProject { account_count: usize },
-    /// Provider could not be reached when verifying a key (HTTP 503).
+    /// Hosted relay could not be reached (HTTP 503).
     ProviderUnreachable,
     /// A connect request is currently open, blocking key changes, other connects, or label conflicts (HTTP 409).
     RequestOpen,

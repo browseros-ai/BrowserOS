@@ -31,7 +31,6 @@ import type {
   RecordFeedbackInviteRequest,
   RecordingMetadata,
   ResolveHelpResponse,
-  SaveConnectorsSetupRequest,
   SessionDetail,
   SessionList,
   SessionScreenshotList,
@@ -653,19 +652,6 @@ export class ClawApiClient {
         headers,
       }),
     )
-  }
-
-  /** The provider key is sent once and never comes back in any reply. */
-  async saveConnectorsSetup(
-    body: SaveConnectorsSetupRequest,
-  ): Promise<ConnectorsOverview> {
-    return this.unwrap(
-      await this.client.PUT('/api/v1/connectors/setup', { body }),
-    )
-  }
-
-  async removeConnectorsSetup(): Promise<ConnectorsOverview> {
-    return this.unwrap(await this.client.DELETE('/api/v1/connectors/setup'))
   }
 
   async createConnectorRequest(

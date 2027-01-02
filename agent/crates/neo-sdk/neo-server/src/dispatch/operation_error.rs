@@ -415,6 +415,9 @@ pub(crate) enum Answer {
     Definite,
     /// The write may have happened: `unknown` if the op was sent.
     Ambiguous,
+    /// A trusted boundary (for example a relay returning `x-neo-delivery: not_sent`) confirmed
+    /// that no upstream side effect was sent even though the host had already armed its send latch.
+    ConfirmedNotSent,
 }
 
 /// A leaf's failure. `answer` is `None` when the leaf did not classify it, and the door then
@@ -443,6 +446,15 @@ impl LeafError {
         Self {
             error,
             answer: Some(Answer::Ambiguous),
+        }
+    }
+
+    /// A trusted upstream boundary confirmed nothing was sent, even after the host armed its latch.
+    #[must_use]
+    pub(crate) fn confirmed_not_sent(error: OperationError) -> Self {
+        Self {
+            error,
+            answer: Some(Answer::ConfirmedNotSent),
         }
     }
 
