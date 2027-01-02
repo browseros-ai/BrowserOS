@@ -575,6 +575,7 @@ async fn scan(
         .collect();
     let mut active_children = FuturesUnordered::new();
     let mut child_complete = true;
+    let mut plain_timeout = false;
     loop {
         if Instant::now() >= deadline {
             if !pending_children.is_empty() {
@@ -621,6 +622,17 @@ async fn scan(
                             Ok((index, Some(probe), ok_complete))
                         }
                         Err(error @ (PageError::Closed | PageError::Cancelled)) => Err(error),
+                        // A frame outside every CAPTCHA host that answers too slowly (an ad, a
+                        // chat widget on a slow exit) leaves the scan complete: each vendor frame
+                        // nested in it is a frame of its own, scanned and judged by its own host.
+                        // A frame with no web address yet (about:blank) may still become one.
+                        Err(PageError::Timeout)
+                            if (frame.url.starts_with("https://")
+                                || frame.url.starts_with("http://"))
+                                && frame_kind(&frame.url).is_none() =>
+                        {
+                            Ok((index, None, true))
+                        }
                         Err(_) => Ok((index, None, false)),
                     }
                 });
@@ -631,6 +643,7 @@ async fn scan(
         };
         let (index, probe, ok_complete) = outcome?;
         child_complete &= ok_complete;
+        plain_timeout |= probe.is_none() && ok_complete;
         child_probes[index] = probe;
     }
     complete &= child_complete;
@@ -933,6 +946,11 @@ async fn scan(
         for (index, widget) in active_indices.into_iter().zip(active_widgets) {
             widgets.insert(index, widget);
         }
+    }
+    // A page showing no CAPTCHA Neo knows is never called clear while a frame went unread: the
+    // slow frame may be a check Neo cannot name (DataDome's, for one).
+    if plain_timeout && widgets.is_empty() {
+        complete = false;
     }
     Ok((widgets, complete))
 }
@@ -1538,7 +1556,9 @@ mod tests {
             match scan(&page).await {
                 Ok(result) => {
                     assert!(!matches!(error, PageError::Closed | PageError::Cancelled));
-                    assert!(!result.complete);
+                    // A plain frame that only ran out of time is not a CAPTCHA host's: the
+                    // scan stays complete. Any other failure leaves it incomplete.
+                    assert_eq!(result.complete, error == PageError::Timeout);
                     assert_eq!(result.challenges[0].state, ChallengeState::Active);
                 }
                 Err(found) => {
@@ -4100,7 +4120,8 @@ roots.push(el('div', {{id: 'box'}}, [
             .insert(hung.frame_id.clone(), Duration::from_secs(10));
 
         let result = detect(&page, Duration::from_secs(2)).await?;
-        assert!(!result.complete);
+        // The hung frame is an ad, outside every CAPTCHA host: the scan stays complete.
+        assert!(result.complete);
         assert_eq!(result.outcome, ScanOutcome::Detected);
         assert_eq!(result.challenges.len(), 1);
         assert_eq!(result.challenges[0].kind, CaptchaKind::RecaptchaV2);
@@ -4164,6 +4185,88 @@ roots.push(el('div', {{id: 'box'}}, [
                 .map(|f| f.frame_id.as_str()),
             Some("tiles")
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_slow_frame_outside_every_captcha_host_keeps_the_scan_complete()
+    -> Result<(), PageError> {
+        let mut page = FakePage::new(json!([widget("recaptcha_v3", "widget_only")]));
+        let ad = frame("ad", "https://ads.example.test/slot");
+        page.frames.push(ad.clone());
+        page.frame_delays
+            .insert(ad.frame_id.clone(), Duration::from_secs(3));
+        let started = tokio::time::Instant::now();
+        let result = detect(&page, Duration::from_secs(5)).await?;
+        assert!(result.complete);
+        assert_eq!(result.challenges.len(), 1);
+        assert_eq!(result.challenges[0].kind, CaptchaKind::RecaptchaV3);
+        assert_eq!(result.challenges[0].state, ChallengeState::WidgetOnly);
+        // No longer than before: the slow frame still gets only its own child budget.
+        assert!(started.elapsed() <= CHILD_SCAN_TIMEOUT + Duration::from_millis(50));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_slow_frame_on_a_captcha_host_or_with_no_address_leaves_the_scan_incomplete()
+    -> Result<(), PageError> {
+        for url in [
+            "https://www.google.com/recaptcha/api2/anchor?k=key",
+            "https://www.recaptcha.net/recaptcha/enterprise/bframe?k=key",
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2/av0/rcv/id/key/light/normal",
+            "https://newassets.hcaptcha.com/captcha/v1/hcaptcha.html#frame=checkbox",
+            "https://static.geetest.com/v4/index.html",
+            "https://key.token.awswaf.com/captcha",
+            "https://client-api.arkoselabs.com/fc/gc/",
+            // Not committed yet: the frame may still load a CAPTCHA.
+            "about:blank",
+            "",
+        ] {
+            let mut page = FakePage::new(json!([widget("recaptcha_v3", "widget_only")]));
+            let vendor = frame("vendor", url);
+            page.frames.push(vendor.clone());
+            page.frame_delays
+                .insert(vendor.frame_id.clone(), Duration::from_secs(3));
+            let result = detect(&page, Duration::from_secs(5)).await?;
+            assert!(!result.complete, "{url}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_slow_captcha_frame_inside_a_slow_plain_frame_leaves_the_scan_incomplete()
+    -> Result<(), PageError> {
+        let mut page = FakePage::new(json!([widget("recaptcha_v3", "widget_only")]));
+        let outer = frame("login", "https://auth.example.test/embed");
+        let inner = frame(
+            "anchor",
+            "https://www.google.com/recaptcha/api2/anchor?k=key",
+        );
+        page.frames.extend([outer.clone(), inner.clone()]);
+        page.parent_ids
+            .insert(inner.frame_id.clone(), outer.frame_id.clone());
+        for id in [&outer.frame_id, &inner.frame_id] {
+            page.frame_delays.insert(id.clone(), Duration::from_secs(3));
+        }
+        let result = detect(&page, Duration::from_secs(5)).await?;
+        assert!(!result.complete);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_page_with_no_known_captcha_and_a_slow_frame_is_never_clear()
+    -> Result<(), PageError> {
+        let mut page = FakePage::new(json!([]));
+        let unknown = frame(
+            "check",
+            "https://geo.captcha-delivery.com/captcha/?initialCid=x",
+        );
+        page.frames.push(unknown.clone());
+        page.frame_delays
+            .insert(unknown.frame_id.clone(), Duration::from_secs(3));
+        let result = detect(&page, Duration::from_secs(5)).await?;
+        assert!(!result.complete);
+        assert_eq!(result.outcome, ScanOutcome::Unknown);
         Ok(())
     }
 }
