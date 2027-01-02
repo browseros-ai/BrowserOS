@@ -528,7 +528,7 @@ impl SolveDriver for LiveDriver {
         match challenge.kind {
             CaptchaKind::RecaptchaV2 => recaptcha::solve(ctx, challenge).await,
             CaptchaKind::Turnstile => turnstile::solve(ctx, challenge).await,
-            CaptchaKind::CloudflareChallenge => cloudflare::observe(ctx).await,
+            CaptchaKind::CloudflareChallenge => cloudflare::observe(ctx, challenge).await,
             CaptchaKind::Geetest => geetest::solve(ctx, challenge).await,
             CaptchaKind::AwsWaf => aws_waf::solve(ctx, challenge).await,
             CaptchaKind::Arkose => arkose::solve(ctx, challenge).await,

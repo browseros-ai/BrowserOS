@@ -175,7 +175,7 @@ async fn guard<P: CaptchaPage, B: CaptchaBackend>(
     Ok(())
 }
 
-async fn checked<T, P: CaptchaPage, B: CaptchaBackend>(
+pub(super) async fn checked<T, P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     future: impl Future<Output = Result<T, PageError>>,
 ) -> Result<T, PageError> {
@@ -300,7 +300,7 @@ async fn wait_token<P: CaptchaPage, B: CaptchaBackend>(
     }
 }
 
-async fn checkbox<P: CaptchaPage, B: CaptchaBackend>(
+pub(super) async fn checkbox<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     challenge: &Challenge,
 ) -> Result<Option<Rect>, PageError> {
@@ -338,7 +338,7 @@ async fn checkbox<P: CaptchaPage, B: CaptchaBackend>(
     Ok(None)
 }
 
-fn checkbox_click_point(rect: Rect) -> Option<(f64, f64)> {
+pub(super) fn checkbox_click_point(rect: Rect) -> Option<(f64, f64)> {
     let (x, y) = rect.center();
     let x = x + rand::random_range(-1.0..=1.0) * (rect.width * 0.1).min(1.5);
     let y = y + rand::random_range(-1.0..=1.0) * (rect.height * 0.1).min(1.5);
