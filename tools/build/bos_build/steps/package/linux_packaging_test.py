@@ -4,7 +4,9 @@
 import hashlib
 import os
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +21,7 @@ from bos_build.steps.package.linux_packaging import (
     build_linux_artifacts,
     require_linux_artifacts,
 )
+from bos_build.steps.package.linux_packaging.policy import write_asset
 from bos_build.steps.package.linux_packaging.system import SubprocessLinuxToolchain
 
 
@@ -963,6 +966,36 @@ class LinuxArtifactBuildTest(unittest.TestCase):
         )
         self.assertIn("Agents &amp; privacy", metainfo)
         self.assertIn("Use &lt;tools&gt; &amp; browse.", metainfo)
+
+
+class AppRunLifetimeTest(unittest.TestCase):
+    def test_apprun_outlives_helpers_and_keeps_the_browser_exit_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir = Path(tmp) / "AppDir"
+            browser = appdir / "opt/browser/browser"
+            browser.parent.mkdir(parents=True)
+            # The "browser" exits at once and leaves a helper that is still
+            # running from the payload, like a Chromium zygote or crashpad.
+            # A copied binary, so /proc/<pid>/exe resolves inside the payload.
+            helper = browser.parent / "helper"
+            shutil.copy2(shutil.which("sleep") or "/bin/sleep", helper)
+            browser.write_text(
+                f"#!/bin/sh\n{helper} 1 &\nexit 7\n",
+                encoding="utf-8",
+            )
+            browser.chmod(0o755)
+            apprun = write_asset(
+                appdir / "AppRun",
+                "apprun",
+                {"APP_DIR": "/opt/browser", "BROWSER_NAME": "browser"},
+            )
+
+            started = time.monotonic()
+            result = subprocess.run([str(apprun)], check=False, timeout=30)
+            elapsed = time.monotonic() - started
+
+            self.assertEqual(result.returncode, 7)
+            self.assertGreaterEqual(elapsed, 0.9)
 
 
 if __name__ == "__main__":

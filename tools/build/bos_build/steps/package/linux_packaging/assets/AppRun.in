@@ -1,6 +1,33 @@
 #!/bin/sh
 THIS="$(readlink -f "$0")"
 HERE="$(dirname "$THIS")"
-export LD_LIBRARY_PATH="${HERE}@@APP_DIR@@${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ROOT="${HERE}@@APP_DIR@@"
+export LD_LIBRARY_PATH="${ROOT}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CHROME_WRAPPER="$THIS"
-exec "${HERE}@@APP_DIR@@/@@BROWSER_NAME@@" "$@"
+
+# The AppImage runtime unmounts this payload as soon as AppRun exits. Chromium
+# helpers (zygotes, crashpad handler) can outlive the main process, and their
+# executable pages vanish with the mount (SIGBUS). So stay as the parent and
+# keep the mount until every process running from it is gone.
+"${ROOT}/@@BROWSER_NAME@@" "$@" <&0 &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+status=0
+while :; do
+  wait "$child"
+  status=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+trap '' TERM INT HUP
+
+payload_running() {
+  ls -l /proc/[0-9]*/exe 2>/dev/null | grep -qF -- "-> ${ROOT}/"
+}
+
+# shortcut: bounded 10s wait, so a stuck helper cannot hang the AppImage; raise if helpers need longer to flush.
+waited=0
+while [ "$waited" -lt 50 ] && payload_running; do
+  sleep 0.2
+  waited=$((waited + 1))
+done
+exit "$status"
